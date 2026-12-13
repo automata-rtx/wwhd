@@ -4840,6 +4840,7 @@ BOOL daPy_lk_c::execute() {
     u32 sp8y = lk_fbits(current.pos.y);
     u32 sp8x = lk_fbits(current.pos.x);
     mAcch.m_flags = acf & ~0x20u; /* mAcch.ClrGroundHit() */
+    lkT60Land::forkJumpBreak(speed.y, lkT60_frameTag()); /* FORK (d_a_player_landline_t60.h): a jump begun mid-frame */
     const bool lkT60Seg = lkT60Land::begin(acf, old.pos, current.pos, lkT60_frameTag(),
                                                    (mModeFlg & LinkPoseConstants::ModeFlg_SWIM) != 0); /* true60 (d_a_player_landline_t60.h) */
     lkT60Land::segHist(mAcch, lkT60Seg); /* true60 (d_a_player_landline_t60.h): A's input history */

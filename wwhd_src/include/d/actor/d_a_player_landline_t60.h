@@ -245,6 +245,32 @@ static inline bool segHistOff() {
     return true;
 #endif
 }
+/* FORK (docs/fork/hfr-play-issues.md 3): a jump begun mid-frame. The frame-segment forms above (the widened
+ * grounded-frame segment, SNAPSEG, the wall segment, LANDHIST) put the tick30 check at A's height from the frame-start
+ * record: the frame-start y + the frame-start speed.y + gravity. A jump whose init runs on a later step (side hop, back
+ * flip, jump attack: speed.y set > 0 on the tick30 step) has no such frame: the check then found the floor under A's
+ * height and landed Link on flat ground (downhill the floor was out of reach and the jump went on). Form: on a step after
+ * the first, when Link rises (speed.y after posMove > 0) while the record has him at rest or falling (sy <= 0), the
+ * frame's record is dropped: the rest of the frame takes the steps' own checks (the per-step form). Call before begin().
+ * Switch WWHD_FORK_LIFTOFF_JUMP=0: upstream's forms. dt 1: never. */
+static inline bool forkJumpOn() {
+    static const bool on = [] {
+        const char* e = getenv("WWHD_FORK_LIFTOFF_JUMP");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+static inline void forkJumpBreak(f32 vy, uint32_t tag) {
+    Rec& r = s_rec;
+    if (t60::dt() == 1.0f || t60::first_step() || !r.valid || r.tag != tag || !forkJumpOn())
+        return;
+    if (!(vy > 0.0f) || r.sy > 0.0f)
+        return;
+    r.valid = false;
+    r.snapped = false;
+    g_lkT60WallSeg = false;
+    g_lkT60WallSegAll = false;
+}
 /* right after begin(), before mAcch.CrrPos (seg: begin()'s result) */
 template <class A> static inline void segHist(A& acch, bool seg) {
     Rec& r = s_rec;
