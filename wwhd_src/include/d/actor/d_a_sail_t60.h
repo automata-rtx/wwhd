@@ -22,6 +22,7 @@
 #pragma once
 #include "d/actor/d_a_ship_t60.h"
 #include "d/t60_draw_words.h"
+#include <cstdlib> /* FORK: getenv (sail60_forkFrameEnd) */
 
 /* a per-frame rate change for a step of dt */
 static inline f32 sail60_rate(f32 perFrame) {
@@ -174,11 +175,35 @@ static inline s32 sail60_wobbleAdd(Sail60Add& c, const void* owner, s32 perFrame
 /* (2026-11-23): the packet's update reads mMtx (from the place of the sail's newest
  * step) and the cloth vertices in use (mPos[mCurArr], 0x54 points); the stick (a J3DModel) and the ship are drawn at
  * the world's time. Around the update both go to the port (d/t60_draw_words.h): the step at the world's time. */
+/* FORK (docs/fork/hfr-play-issues.md, round 3; seen in play: the King of Red Lions' sail flickers / looks 30 Hz while
+ * the boat, Link and the camera are smooth): the cloth's earlier steps are extrapolated pictures (kFloats drew them as
+ * they are: uneven within a frame), and the normals (mNrm / mBackNrm, the toon lighting) were not in the bracket at all:
+ * drawn at the newest step, 3 steps ahead of the positions at N 4, with the wobble phase's uneven per-step shares
+ * (sail60_wobbleAdd: the tick30 step takes the rest at a new random draw). Toon bands flip on small normal changes.
+ * Here positions and both normal sets are drawn between their exact frame ends at W (kFrameEnd: the port's form made
+ * for this cloth). Draw only. WWHD_FORK_SAIL_FRAMEEND=0: upstream's bracket. */
+static inline bool sail60_forkFrameEnd() {
+    static const bool on = [] {
+        const char* e = getenv("WWHD_FORK_SAIL_FRAMEEND");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
 template <class A, class P> static inline void sail60_drawBegin(A* a, P* p) {
     t60dw::begin(gabi::ea(a), &p->mMtx, 48, t60dw::kMatrix);
+    if (sail60_forkFrameEnd()) {
+        t60dw::begin(gabi::ea(a), p->getPos(), 0x54 * 12, t60dw::kFrameEnd);
+        t60dw::begin(gabi::ea(a), p->getNrm(), 0x54 * 12, t60dw::kFrameEnd);
+        t60dw::begin(gabi::ea(a), p->getBackNrm(), 0x54 * 12, t60dw::kFrameEnd);
+        return;
+    }
     t60dw::begin(gabi::ea(a), p->getPos(), 0x54 * 12, t60dw::kFloats);
 }
 template <class P> static inline void sail60_drawEnd(P* p) {
+    if (sail60_forkFrameEnd()) {
+        t60dw::end(p->getBackNrm());
+        t60dw::end(p->getNrm());
+    }
     t60dw::end(p->getPos());
     t60dw::end(&p->mMtx);
 }
