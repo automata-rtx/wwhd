@@ -95,6 +95,15 @@ static inline bool lkT60_liftOffNegCtrl() {
     return nc;
 }
 
+/* FORK: switch for the rising-jump exception in lkT60_liftOffStep (default on) */
+static inline bool lkT60_forkLiftOffJump() {
+    static const bool on = [] {
+        const char *e = getenv("WWHD_FORK_LIFTOFF_JUMP");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+
 struct LkT60LiftOff {
     uint32_t stamp;
     f32 y0, sy;
@@ -149,6 +158,11 @@ static inline bool lkT60_liftOffStep(bool ground, bool skip, f32 gh, f32 &y, f32
     }
     s.valid = false;
     if (ground || skip || !s.grounded0 || !s.earlierGround)
+        return false;
+    /* FORK (docs/fork/hfr-play-issues.md 3): a jump begun on this step (side hop, back flip, jump attack: their init
+     * sets speed.y > 0 on the tick30 step) is no lift-off: A's lift-off frame starts at rest and always falls. Without
+     * this the rule put the jump back on the ground. Switch WWHD_FORK_LIFTOFF_JUMP=0: upstream's rule. */
+    if (vy > 0.0f && lkT60_forkLiftOffJump())
         return false;
     const f32 ya = s.y0 + s.sy;
     if (gh != -1000000000.0f && !(gh - ya < -30.1f)) {
