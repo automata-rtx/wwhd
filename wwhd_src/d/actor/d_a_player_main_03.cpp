@@ -393,6 +393,24 @@ BOOL daPy_lk_c::procCrouchDefense_init() {
     return TRUE;
 }
 
+/* FORK: lkT60_posAdd gives a tick30 launch the whole horizontal move. Give
+ * gravity and height the same interval on this one step, before CrrPos. */
+static const daPy_lk_c* s_forkHopPlayer;
+static uint32_t s_forkHopStep;
+static inline void forkNoteHop(const daPy_lk_c* player) {
+    s_forkHopPlayer = nullptr;
+    if (t60::dt() == 1.0f || !t60::tick30() || lkT60_move6c3Off() || !lkT60_forkLiftOffJump())
+        return;
+    static const bool enabled = [] {
+        const char* e = getenv("WWHD_FORK_HOP_ARC");
+        return !e || e[0] != '0';
+    }();
+    if (enabled) {
+        s_forkHopPlayer = player;
+        s_forkHopStep = t60_step_counter();
+    }
+}
+
 /* 023EE5B0 */
 BOOL daPy_lk_c::procSideStep_init(int dir) {
 
@@ -411,6 +429,7 @@ BOOL daPy_lk_c::procSideStep_init(int dir) {
     gravity = -2.4f;
     mProcVar6 = 0;
     speed.y = 30.0f * cM_ssin(0x1838);
+    forkNoteHop(this); /* FORK */
     LinkActionVoiceStart(this, 5);
     return TRUE;
 }
@@ -4835,17 +4854,22 @@ void daPy_lk_c::posMoveFromFootPos() {
     }
     f32 oldY = speed.y;
     f32 sy;
+    /* FORK: consume the launch once. All later steps use their normal dt. */
+    const bool forkLaunch = dt != 1.0f && s_forkHopPlayer == this && s_forkHopStep == t60_step_counter() &&
+                            mCurProc == LinkActionConstants::daPyProc_SIDE_STEP_e && oldY > 0.0f;
+    if (s_forkHopPlayer == this) s_forkHopPlayer = nullptr;
+    const f32 verticalDt = forkLaunch ? 1.0f : dt;
     /* true60: gravity per step x dt (the fall-speed limit stays a speed) */
     if (checkHeavyStateOn()) {
         f32 lim = maxFallSpeed * 1.5f;
-        sy = dt != 1.0f ? (f32)(speed.y + gravity * 2.25f * dt) : gabi::fmadds(gravity, 2.25f, speed.y);
+        sy = verticalDt != 1.0f ? (f32)(speed.y + gravity * 2.25f * verticalDt) : gabi::fmadds(gravity, 2.25f, speed.y);
         speed.y = sy;
         if (sy < lim) {
             sy = lim;
             speed.y = sy;
         }
     } else {
-        sy = dt != 1.0f ? (f32)(speed.y + gravity * dt) : speed.y + gravity;
+        sy = verticalDt != 1.0f ? (f32)(speed.y + gravity * verticalDt) : speed.y + gravity;
         f32 lim = maxFallSpeed;
         speed.y = sy;
         if (sy < lim) {
@@ -4870,7 +4894,7 @@ void daPy_lk_c::posMoveFromFootPos() {
             dvy = dvy + rise;
         }
         const double v[3] = {(double)(f32)(mv->x * dt),
-                             lkT60_swimRiseAdd((double)(f32)(mv->y * dt + dvy * (1.0f - dt) * 0.5f), mv == &speed),
+                             lkT60_swimRiseAdd((double)(f32)(mv->y * verticalDt + dvy * (1.0f - verticalDt) * 0.5f), mv == &speed),
                              (double)(f32)(mv->z * dt)};
         f32 q[3];
         /* true60 (d_a_player_posadd_t60.h): the step's speed as a whole frame's move, for the tick30 step */
