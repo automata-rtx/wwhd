@@ -1410,9 +1410,13 @@ BOOL daPy_lk_c::checkNextMode(int noStick) {
         }
     } else {
         mDirection = 4; /* DIR_NONE */
-        int dir = getDirectionFromCurrentAngle();
+        /* FORK: MOVE has only turned partway on early steps. Use the same full-frame
+         * heading as its velocity for the reversal decision, leaving the pose alone. */
+        const bool moveStep = mCurProc == LinkActionConstants::daPyProc_MOVE_e && t60::dt() != 1.0f;
+        const s16 heading = moveStep ? lkT60_moveHeading(current.angle.y) : (s16)current.angle.y;
+        int dir = moveStep ? getDirectionFromAngle((s16)(mMoveTargetAngleY - heading)) : getDirectionFromCurrentAngle();
         if (!(std::fabs((f32)mNormalSpeed) > 0.001f)) {
-            if (cLib_distanceAngleS(mMoveTargetAngleY, current.angle.y) > 0x7800 && mStickDistance > 0.05f) {
+            if (cLib_distanceAngleS(mMoveTargetAngleY, heading) > 0x7800 && mStickDistance > 0.05f) {
                 r = procWaitTurn_init();
                 if (!r && !dComIfGp_event_runCheck() &&
                     mDemo.mDemoType == 0 /* !checkPlayerDemoMode() */) {
@@ -1422,7 +1426,7 @@ BOOL daPy_lk_c::checkNextMode(int noStick) {
                 r = changeWaitProc();
             }
         } else {
-            s16 angleY = current.angle.y;
+            s16 angleY = heading;
             if (mCurProc == LinkActionConstants::daPyProc_MOVE_TURN_e && angleY != shape_angle.y) {
                 r = procMoveTurn_init(0);
             } else if (cLib_distanceAngleS(mMoveTargetAngleY, angleY) > 0x7800 && mStickDistance > 0.05f) {

@@ -1443,7 +1443,14 @@ void daPy_lk_c::setHangShapeOffset() {
 
 /* 024285AC */
 BOOL daPy_lk_c::procHangClimb_init(f32 param_0) {
-    if (mAcch.m_flags & dBgS_Acch::ROOF_HIT) {
+    /* FORK: the high-rate wall climb tests a new ledge mid-frame. ROOF_HIT
+     * describes the old position. Check standing clearance at the candidate
+     * instead, using the same height as checkNotCrawlStand. */
+    if (lkT60Climb_on() && (mCurProc == player_move::daPyProc_CLIMB_MOVE_UP_DOWN_e ||
+                            mCurProc == player_move::daPyProc_CLIMB_MOVE_SIDE_e)) {
+        if (checkNotCrawlStand(&current.pos))
+            return FALSE;
+    } else if (mAcch.m_flags & dBgS_Acch::ROOF_HIT) {
         return FALSE;
     }
     commonProcInit(player_move::daPyProc_HANG_CLIMB_e);
@@ -1961,6 +1968,9 @@ void daPy_lk_c::checkBgClimbMove() {
         current.pos.y = roof;
     }
 
+    /* FORK: both the line and the ground search must respect the roof clamps above. */
+    if (lkT60Climb_on() && current.pos.y + 125.0f < local_68->y)
+        local_68->y = current.pos.y + 125.0f;
     local_5c->y = local_68->y;
     local_5c->x = gabi::fmadds(100.0f, dVar7, local_68->x);
     local_5c->z = gabi::fmadds(100.0f, dVar6, local_68->z);
@@ -1984,10 +1994,17 @@ void daPy_lk_c::checkBgClimbMove() {
     if (gc != -1000000000.0 && !(gc < (f64)(f32)(local_68->y - 30.0f))) {
         cM3dGPla* tri = playerMoveTriPla(playerMoveGroundPoly(this));
         if (tri != 0 && !(tri->mNormal.y < 0.5f)) { /* cBgW_CheckBGround (HD: NULL check) */
+            /* FORK: keep the wall position until the pull-up has been accepted.
+             * local_5c is the probe, so reuse local_68 for the rollback. */
+            if (lkT60Climb_on())
+                local_68->copy(current.pos);
             current.pos.y = (f32)gc;
             current.pos.x = gabi::fnmsubs(3.0f, dVar7, local_5c->x);
             current.pos.z = gabi::fnmsubs(3.0f, dVar6, local_5c->z);
-            procHangClimb_init(0.0f);
+            if (!procHangClimb_init(0.0f) && lkT60Climb_on()) {
+                current.pos.copy(*local_68.get());
+                setClimbShapeOffset();
+            }
             return;
         }
     }

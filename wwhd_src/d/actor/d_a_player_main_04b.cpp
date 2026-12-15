@@ -1890,43 +1890,9 @@ BOOL daPy_lk_c::procMove() {
     return TRUE;
 }
 
-/* FORK: a sustained sweep can outrun the normal 0xBB8 turn cap and
- * enter MOVE_TURN (>135 degrees behind). Recognise two consecutive
- * strong stick samples turning the same way. Keep one decision for
- * all shares of a frame, including the heading and speed predictors. */
-static inline bool forkCircleTurn(daPy_lk_c* player) {
-    static const bool enabled = [] {
-        const char* e = getenv("WWHD_FORK_CIRCLE");
-        return !e || e[0] != '0';
-    }();
-    if (!enabled || t60::dt() == 1.0f || t60::steps() < 2)
-        return false;
-    static const daPy_lk_c* owner;
-    static uint32_t stamp, steps;
-    static int previous;
-    static bool active;
-    const uint32_t now = t60_step_counter();
-    if (t60::first_step() && (owner != player || stamp != now)) {
-        const int delta = (s16)(player->mStickAngle - player->mOldStickAngle);
-        const int mag = delta < 0 ? -delta : delta;
-        const bool sweep = mag >= 0x900 && mag <= 0x2000 && player->mStickDistance >= 0.8f &&
-                           player->mOldStickDistance >= 0.8f && player->mDemo.mDemoType == 0 &&
-                           !dComIfGp_event_runCheck() && !lk_checkAttentionLock(player);
-        const int dir = sweep ? (delta > 0 ? 1 : -1) : 0;
-        active = owner == player && now - stamp == steps && dir != 0 && dir == previous;
-        previous = dir;
-        owner = player;
-        stamp = now;
-        steps = t60::steps();
-    }
-    return active && owner == player && now - stamp < steps;
-}
-
 /* 0241650C */
 void daPy_lk_c::setSpeedAndAngleNormal(s16 maxAngleStep) {
     f32 acceleration = 0.0f;
-    const bool circle = mCurProc == player04b::daPyProc_MOVE_e && forkCircleTurn(this); /* FORK */
-    const s16 chase = circle ? 2 : 5;
     if (mStickDistance > 0.05f) {
         f32 st = mStickDistance;
         f32 stickRateSquared = st * st;
@@ -1983,17 +1949,16 @@ void daPy_lk_c::setSpeedAndAngleNormal(s16 maxAngleStep) {
                     minAngleStep = 1;
                 }
             }
-            if (circle) angleStep = 0x2000; /* FORK: up to 45 degrees per frame */
-            cLib_addCalcAngleS(&current.angle.y, mMoveTargetAngleY, chase, angleStep, minAngleStep);
+            cLib_addCalcAngleS(&current.angle.y, mMoveTargetAngleY, 5, angleStep, minAngleStep);
             if (lkT60_headingNoteStep()) /* true60 (d_a_player_heading_t60.h): the frame's whole turn */
-                lkT60_headingNote(cosStartAngle, lkT60_moveCosAngle(cosStartAngle, current.angle.y, mMoveTargetAngleY, angleStep, minAngleStep, chase));
+                lkT60_headingNote(cosStartAngle, lkT60_moveCosAngle(cosStartAngle, current.angle.y, mMoveTargetAngleY, angleStep, minAngleStep));
             cosMaxStep = angleStep;
             cosMinStep = minAngleStep;
         }
         if (cosPart) {
             /* true60 (d_a_player_movecos_t60.h): on the frame's first step the angle after the frame's whole turn */
             s16 cosAngle = lkT60_moveCosStep() ? lkT60_moveCosAngle(cosStartAngle, current.angle.y, mMoveTargetAngleY,
-                                                                      cosMaxStep, cosMinStep, chase)
+                                                                      cosMaxStep, cosMinStep)
                                                : (s16)current.angle.y;
             f32 c = cM_scos((u16)(mMoveTargetAngleY - cosAngle));
             f32 half = mMaxNormalSpeed * 0.5f;
@@ -2042,7 +2007,7 @@ void daPy_lk_c::setSpeedAndAngleNormal(s16 maxAngleStep) {
         if (lkOfFrame && lkSn.snapped && lkSn.lastStep + 1 == lkNow && (s16)shape_angle.y == lkSn.snapY)
             shape_angle.y = lkSn.easeY;
         s16 angleStep = lkOfFrame && t60::tick30() ? lkSn.startY : (s16)shape_angle.y;
-        cLib_addCalcAngleS(&shape_angle.y, mMoveTargetAngleY, chase, circle ? 0x2000 : (s16)(maxAngleStep << 1), 200);
+        cLib_addCalcAngleS(&shape_angle.y, mMoveTargetAngleY, 5, (s16)(maxAngleStep << 1), 200);
         s16 cur = current.angle.y;
         s32 temp = (s16)(angleStep - cur);
         s32 temp2 = (s16)(shape_angle.y - cur);
