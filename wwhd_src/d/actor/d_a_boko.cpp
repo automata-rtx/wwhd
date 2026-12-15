@@ -1061,8 +1061,14 @@ BOOL daBoko_c::procCarry() {
 BOOL daBoko_c::execute() {
   /* true60: the whole frame on the tick30 step (end at every return; d_a_boko_t60.h) */
   t60w::Guard<daBoko_c> t60g(this, boko_t60::ops());
-  if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation; held: the carrier's hand) */
+  if (t60g.skip) {
+    /* FORK: procCarry and procMove_init keep CARRY set during flight and
+     * bounces. No hand updates the model then. Exclude these repeated poses
+     * from draw history, preserving heldPicture's normal latch bookkeeping. */
+    if ((mNowMode == Mode_THROW_e || mNowMode == Mode_MOVE_e) && boko_t60::held(this))
+      t60w_picture_step(gabi::ea(this));
     return boko_t60::heldPicture(this);
+  }
   t60g.model = true;
   s16 delay = s16(this->mSpawnDelay);
   if (delay) {
