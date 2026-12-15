@@ -83,6 +83,33 @@ static const be<u16>* const aura_model_joint = gabi::at<be<u16>>(0x10035AA0);
 #include "d/actor/d_a_player_lavarel_t60.h" /* true60 */
 #include "d/t60_whole_carrier.h"
 
+/* FORK (docs/fork/hfr-play-issues.md, round 4): the baton's note flag (daPyRFlg0_TACT_INPUT, set by procTactWait's
+ * judge on the frame's first step) held over the frame's later steps. execute clears mResetFlg0 on every step, so the
+ * metronome (dMetronome_c::melodyShow, once a frame) never saw a note: no direction icons, and the song never
+ * recognised. As at 30 Hz the flag now lasts the rest of the frame. Switch WWHD_FORK_TACT_NOTE (default 1). */
+static struct {
+    uint32_t tag;
+    s32 proc;
+    bool valid;
+} s_forkTactNote;
+static inline void forkTactNote(be<u32>& flags, s32 proc) {
+    constexpr u32 kTactInput = 0x01000000u; /* daPyRFlg0_TACT_INPUT */
+    static const bool on = [] { const char* e = getenv("WWHD_FORK_TACT_NOTE"); return !e || e[0] != '0'; }();
+    if (t60::dt() == 1.0f || !on)
+        return;
+    const uint32_t tag = lkT60_frameTag();
+    if ((u32)flags & kTactInput) {
+        s_forkTactNote.tag = tag, s_forkTactNote.proc = proc, s_forkTactNote.valid = true;
+        return;
+    }
+    if (t60::first_step()) {
+        s_forkTactNote.valid = false;
+        return;
+    }
+    if (s_forkTactNote.valid && s_forkTactNote.tag == tag && s_forkTactNote.proc == proc)
+        flags = (u32)flags | kTactInput;
+}
+
 static cXyz l_debug_keep_pos;
 static csXyz l_debug_shape_angle;
 static csXyz l_debug_current_angle;
@@ -4787,6 +4814,7 @@ BOOL daPy_lk_c::execute() {
         lkT60ShipRide_held(this); /* true60: a held ship body still rides the ship */
         mResetFlg0 = mResetFlg0 | lkT60AtHold::held(lkT60_frameTag(), mCurProc); /* true60 */
     }
+    forkTactNote(mResetFlg0, mCurProc); /* FORK */
     /* true60 (positional flush, d_a_player_maba_t60.h): the first step marks the body's end; the tick30 step makes the
      * body's unmatched noted draws here (inits: where the procedure called them) */
     lkT60Maba::body_end(b);
