@@ -56,17 +56,13 @@ BOOL fpcEx_Execute(base_process_class* i_proc) {
 #if defined(GABI_GAME_BUILD) && GABI_T60
     if (wwhd_t60_pic_window()) /* debug check (WWHD_T60_PIC_RESET): no execute inside the draw window */
         wwhd_t60_pic_warn((int)i_proc->mProfName);
-    // FORK: On the first 30 Hz execute after substeps, advance the snapshot clock without
-    // recording an actor. Resuming substeps then uses live old.pos across the gap.
-    static bool hadSubsteps = false;
-    if (t60::steps() > 1) {
-        hadSubsteps = true;
-    } else if (hadSubsteps && t60::first_step()) {
-        wwhd_t60_fs_exec(0, false, false);
-        hadSubsteps = false;
-    }
 #endif
     if (t60::steps() == 1) {
+#if defined(GABI_GAME_BUILD) && GABI_T60
+        // FORK: fs_exec advances its clock once per frame, even with no actors
+        // recorded. The next high-rate frame will then use live old.pos.
+        wwhd_t60_fs_exec(0, false, false);
+#endif
         // FORK: On a fallback frame the scene and Link share this one read.
         if (t60_frame_work_proc(i_proc->mProfName)) {
             BOOL ret = fpcBs_Execute(i_proc);
