@@ -40,7 +40,7 @@ static inline int lkT60_anmRemaining() {
         return (int)t60::steps() - 1;
     }
     uint32_t idx = t60_step_counter() - s_lkT60AnmFirst;
-    if (idx >= t60::steps()) {
+    if (idx != t60::step() - 1u) { /* FORK: require this frame's first play after a rate change */
         return -1;
     }
     return (int)t60::steps() - 1 - (int)idx;

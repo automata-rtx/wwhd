@@ -558,7 +558,8 @@ BOOL daPy_lk_c::dProcBottleOpenFairy() {
     } else if (lkT60_endRate(&frameCtrl) < 0.01f) {
         dComIfGp_evmng_cutEnd(mStaffIdx);
     } else if (playerDemoView(this).mpBottleContentsModel != nullptr) {
-        if (!(frameCtrl.getFrame() < 0.0f)) { /* HD: HIO field_0x58 folded */
+        /* FORK: BINOPENB starts at zero but cannot release the fairy on its setup frame. */
+        if (!lkT60_anmSetPending(gabi::ea(&frameCtrl)) && !(frameCtrl.getFrame() < 0.0f)) { /* HD: HIO field_0x58 folded */
             playerDemoView(this).mpBottleContentsModel = nullptr;
             u32 btn;
             if (dComIfGp_event_getTalkXYBtn() == 1 /* dTalkBtn_X_e */) {

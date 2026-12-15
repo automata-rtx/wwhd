@@ -4,6 +4,7 @@
 #include "f_pc/f_pc_t60_exec_proc.h"
 #include "d/d_com_inf_game.h"
 #include "f_pc/f_pc_t60.h"
+#include "sead/InputState_t60.h"  // FORK: late UI presses end with the scene
 #define WWHD_T60_FRAME_START_IMPL /* the process-order read rule: the one definition of the frame-start table */
 #include "f_pc/f_pc_t60_frame_start.h"
 #define WWHD_T60_PICTURE_IMPL /* the one definition of the picture table (WWHD_T60_PIC_RESET) */
@@ -47,14 +48,31 @@ BOOL fpcEx_IsExist(u32 i_id) {
 /* 025DE58C */
 BOOL fpcEx_Execute(base_process_class* i_proc) {
     if (i_proc->mInitState != 2 || fpcPause_IsEnable(i_proc, 1) == 1) {
+        if (t60_frame_work_proc(i_proc->mProfName))
+            wwhd_t60_input_after_scene();  // FORK: skipped scene still ends the UI read
         return FALSE;
     }
     T60_EXEC_LOGIC(i_proc);
 #if defined(GABI_GAME_BUILD) && GABI_T60
     if (wwhd_t60_pic_window()) /* debug check (WWHD_T60_PIC_RESET): no execute inside the draw window */
         wwhd_t60_pic_warn((int)i_proc->mProfName);
+    // FORK: On the first 30 Hz execute after substeps, advance the snapshot clock without
+    // recording an actor. Resuming substeps then uses live old.pos across the gap.
+    static bool hadSubsteps = false;
+    if (t60::steps() > 1) {
+        hadSubsteps = true;
+    } else if (hadSubsteps && t60::first_step()) {
+        wwhd_t60_fs_exec(0, false, false);
+        hadSubsteps = false;
+    }
 #endif
     if (t60::steps() == 1) {
+        // FORK: On a fallback frame the scene and Link share this one read.
+        if (t60_frame_work_proc(i_proc->mProfName)) {
+            BOOL ret = fpcBs_Execute(i_proc);
+            wwhd_t60_input_after_scene();
+            return ret;
+        }
         return fpcBs_Execute(i_proc);
     }
     t60_pystat_line(t60::steps()); /* true60 (f_pc_t60_pystat.h): the step's line starts with the frame-start status words */
@@ -76,6 +94,7 @@ BOOL fpcEx_Execute(base_process_class* i_proc) {
         t60_cull_exec(false);
         t60_set_dt(previousDt);
         t60_frame_work_end(t60Tick);
+        wwhd_t60_input_after_scene();  // FORK: only real edges reach actors
         return ret;
     }
     // (a converted process coupled to an unconverted carrier this frame runs as an unconverted one: t60_held)

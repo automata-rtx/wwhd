@@ -1,6 +1,7 @@
 // WWHD controller input state. All behavior and layouts reconstructed from the binary.
 #include "sead/InputState.h"
 #include "true60.h"
+#define WWHD_FORK_INPUT_IMPL  // FORK: one table for controller reads and scene cleanup
 #include "sead/InputState_t60.h"
 
 void* allocateInputObject(u32 size);
@@ -33,6 +34,7 @@ sead::InputState* constructInputState(sead::InputState* state, s32 buttons,
                                            s32 stickBit, s32 crossBit, u32 directionFlags) {
     state = inputStorage(state, sizeof(sead::InputState));
     if (state == NULL) return NULL;
+    sead_t60::latePressReset(gabi::ea(state));  // FORK: reused controller address
     clearInputWord(&state->mRelease);
     clearInputWord(&state->mTrigger);
     clearInputWord(&state->mRepeat);
@@ -121,6 +123,7 @@ u32 sead::InputState::isIdle() {
 /* 0273C62C */
 void sead::InputState::clear() {
     s32 count = mButtonCount;
+    sead_t60::latePressReset(gabi::ea(this));  // FORK: disconnected mapping
     mRelease = 0;
     mTrigger = 0;
     mButtons = 0;
@@ -300,7 +303,7 @@ static void t60_updateLater(sead::InputState* state, u32 previous, u32 buttons, 
     const u32 press = buttons & ~previous;
     const u32 release = previous & ~buttons;
     /* (InputState_t60.h: the carried later presses of the previous frame leave the union first) */
-    state->mRelease = ((u32)state->mRelease & ~sead_t60::latePressLater(gabi::ea(state))) | press;
+    state->mRelease = ((u32)state->mRelease & ~sead_t60::latePressLater(gabi::ea(state), press)) | press;
     state->mTrigger = (u32)state->mTrigger | release;
     u32 pointer = state->mPointerState;
     if (previousPointer == 0 && (pointer & 1) != 0) pointer |= 2;
@@ -335,12 +338,11 @@ void sead::InputState::update(u32 previous, u32 previousPointer) {
         mPointer.mY = gabi::ftoi(laterY);
         return;
     }
-    /* true60 (InputState_t60.h): the press word the previous frame left, for the later presses it carries */
-    const u32 t60Union = t60::steps() > 1 ? (u32)mRelease : 0u;
+    // FORK: The read precedes pass_begin. Only actual later reads queued presses for the UI.
     mTrigger = previous & ~buttons;
     s32 count = mButtonCount;
     mRelease = buttons & ~previous;
-    const u32 t60Carry = t60::steps() > 1 ? sead_t60::latePressFirst(gabi::ea(this), t60Union, (u32)mRelease) : 0u;
+    const u32 t60Carry = sead_t60::latePressFirst(gabi::ea(this), mRelease);
     mRepeat = 0;
     for (s32 index = 0; index < count; ++index) {
         u32 bit = buttonBit(index);

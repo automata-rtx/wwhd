@@ -4775,7 +4775,7 @@ BOOL daPy_lk_c::execute() {
     /* true60 (the first-step AI-timer rule for Link): the combo window counts on the frame's first step, before the procedure, as in
      * the 30 Hz update (a window set by a procedure later in the frame is first counted on the next frame's first step;
      * on the tick30 step it lost a frame whenever the set came before the frame's last step) */
-    if (t60::first_step()) {
+    if (lk_t60FirstExec()) { /* FORK: held Link executes only on the final step at dt 1. */
         s16 t = mCutComboTimer; /* mCutComboTimer */
         if (t > 0) {
             mCutComboTimer = (s16)(t - 1);

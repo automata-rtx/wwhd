@@ -40,6 +40,12 @@ static inline bool lkT60_fallFaceNegCtrl() {
 /* procFall's fall-face test runs on the frame's first step; every call at dt 1 or under the NC */
 static inline bool lkT60_fallFaceStep() { return lkT60_fallFaceNegCtrl() || lkT60_countStep(); }
 
+/* FORK: Only steps already taken in this frame can have written a live latch.
+ * Using the planned total admits the previous frame after a 60 -> 120 recovery. */
+static inline bool lkT60_thisFrame(uint32_t stamp) {
+    return t60_step_counter() - stamp < t60::step();
+}
+
 static inline void lkT60_counted(int32_t key, int site, int32_t value) {
     if (t60::dt() == 1.0f) {
         return;
@@ -56,7 +62,7 @@ static inline bool lkT60_countHeld(int32_t key, int site, int32_t value) {
         return false;
     }
     const LkT60CountLatch& l = s_lkT60Count[site];
-    return l.valid && t60_step_counter() - l.stamp < t60::steps() && l.key == key && l.value == value;
+    return l.valid && lkT60_thisFrame(l.stamp) && l.key == key && l.value == value;
 }
 
 /* `if (v > 0) { count } else { end }`: the count branch, held over the frame after the first step's count */
@@ -127,7 +133,7 @@ static inline f32 lkT60_rateHoldBegin(FC* fc, int slot) {
         h.stamp = now, h.ea = ea, h.rate = fc->mRate, h.valid = true;
         return __builtin_nanf("");
     }
-    if (!h.valid || h.ea != ea || now - h.stamp >= t60::steps()) {
+    if (!h.valid || h.ea != ea || !lkT60_thisFrame(h.stamp)) {
         return __builtin_nanf("");
     }
     const f32 cur = fc->mRate;
@@ -146,7 +152,7 @@ static inline void lkT60_rateHoldEnd(FC* fc, int slot, f32 put) {
         return;
     }
     LkT60RateHold& h = s_lkT60RateHold[slot];
-    if (!h.valid || h.ea != gabi::ea(fc) || t60_step_counter() - h.stamp >= t60::steps()) {
+    if (!h.valid || h.ea != gabi::ea(fc) || !lkT60_thisFrame(h.stamp)) {
         return;
     }
     const f32 now = fc->mRate;
@@ -167,7 +173,7 @@ static inline f32 lkT60_rateHeld(FC* fc, int slot) {
         return __builtin_nanf("");
     }
     const LkT60RateHold& h = s_lkT60RateHold[slot];
-    if (!h.valid || h.ea != gabi::ea(fc) || t60_step_counter() - h.stamp >= t60::steps()) {
+    if (!h.valid || h.ea != gabi::ea(fc) || !lkT60_thisFrame(h.stamp)) {
         return __builtin_nanf("");
     }
     const f32 cur = fc->mRate;
@@ -237,7 +243,7 @@ static inline bool lkT60_chaseHeld(int site, const void* field, const P* curProc
         return false;
     }
     const LkT60ChaseLatch& l = s_lkT60Chase[site];
-    return l.valid && t60_step_counter() - l.stamp < t60::steps() && l.ea == gabi::ea(field) &&
+    return l.valid && lkT60_thisFrame(l.stamp) && l.ea == gabi::ea(field) &&
            l.proc == (int32_t)*curProc;
 }
 /* before the chase: on the frame's first step the chase runs at dt 1 (the whole frame) */
@@ -438,7 +444,7 @@ static inline bool lkT60_demoWalkHeld(bool* stop, bool* release) {
     if (t60::dt() == 1.0f || t60::first_step())
         return false;
     const LkT60DemoWalk& h = s_lkT60DemoWalk;
-    if (!h.valid || t60_step_counter() - h.stamp >= t60::steps())
+    if (!h.valid || !lkT60_thisFrame(h.stamp))
         return false;
     *stop = h.stop;
     *release = h.release;

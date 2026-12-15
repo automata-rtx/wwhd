@@ -743,13 +743,16 @@ BOOL daHookshot_c::procShot() {
             mRebound = true;
         }
     }
-    cXyz* cpsStart = &current.pos;
-    if (t60c::on() && t60c::end() && hs60::cpsFromStart(this, mv)) /* true60: the tick30 capsule over the frame's segment */
-        cpsStart = mv;
-    cps_SetStartEnd(c, cpsStart, sp8C, 5.0f);
-    cps_CalcAtVec(c);
-    dComIfG_Ccsp_Set(gabi::at<void>(c));
-    dComIfG_Ccsp_SetMass(c, 1);
+    // FORK: Move checks every step. Only submit the flying tip's full sweep after the wall check.
+    if (t60c::end()) {
+        cXyz* cpsStart = &current.pos;
+        if (t60c::on() && hs60::cpsFromStart(this, mv))
+            cpsStart = mv;
+        cps_SetStartEnd(c, cpsStart, sp8C, 5.0f);
+        cps_CalcAtVec(c);
+        dComIfG_Ccsp_Set(gabi::at<void>(c));
+        dComIfG_Ccsp_SetMass(c, 1);
+    }
     current.pos.copy(*sp8C);
     if (!crossed && t60c::on()) {
         const f32 fx = mMoveVec.x * 15.0f, fy = mMoveVec.y * 15.0f, fz = mMoveVec.z * 15.0f;

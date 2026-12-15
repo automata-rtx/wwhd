@@ -4071,6 +4071,9 @@ BOOL daPy_lk_c::procTactPlay() {
     }
     if (mProcVar0 != 0) {
         if (mProcVar4 != 0) {
+            /* FORK: noMsg consumes the song-end flag on the next original update. */
+            if (!lkT60_countStep())
+                return TRUE;
             Link07::gameInfo()->play.mMetronome = 0; /* dComIfGp_setMetronomeOff() */
             dComIfGp_evmng_cutEnd(mStaffIdx);
             return TRUE;
@@ -5517,7 +5520,8 @@ BOOL daPy_lk_c::procBottleOpen() {
                 item = mEquipItem;
                 BOOL empty;
                 if (item == 0x57) {
-                    empty = !(frameCtrl.getFrame() < 0.0f); /* HD: HIO folded */
+                    /* FORK: keep the fairy bottled while BINOPENB is pending at frame zero. */
+                    empty = !lkT60_anmSetPending(gabi::ea(&frameCtrl)) && !(frameCtrl.getFrame() < 0.0f); /* HD: HIO folded */
                 } else if (item == 0x59) {
                     empty = FALSE;
                 } else {

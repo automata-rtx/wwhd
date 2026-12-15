@@ -69,6 +69,9 @@ static daobj_stairHIO_c *daobj_stairHIO_c_ct(daobj_stairHIO_c *h) {
 /* 023905F4 */
 static void ride_call_back(dBgW *i_arg0, fopAc_ac_c *i_arg1,
                            fopAc_ac_c *i_arg2) {
+  // FORK: Only the rider's frame-end contact can start a collapse.
+  if (t60objw::cbSkip())
+    return;
   daObj_Stair_c *i_this = (daObj_Stair_c *)i_arg1;
   // HD: profile checks tolerate a null actor.
   if (i_arg2 != nullptr && (s16)i_arg2->mProfName == fpcNm_PLAYER_e &&

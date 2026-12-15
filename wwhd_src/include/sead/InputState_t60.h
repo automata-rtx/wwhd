@@ -1,32 +1,26 @@
-/* InputState_t60.h (WWHD, true 60 build; 2026-11-24: a press landing on an
- * in-between step is lost by the message flow). Decomp build only. Included by
- * sead/InputState.cpp only (host state of that unit).
- *
- * The frame-level work (the first-step frame-level rule, WWHD_T60_SCENE_FIRST: the play scene's execute, which runs the HD in-game UI's
- * screens, the message windows among them) runs on the frame's FIRST step and reads the controller's press word as the
- * frame's first read left it. A press that arrives on a later step of frame f (per-step input: the GamePad is read on every
- * step; WWHD_T60_TEST_INPUT_STEP=0.5 puts every scripted press there) is added to frame f's press union for the
- * tick30-only code, but the frame-level work of frame f has already run, and frame f + 1's first read starts a new word
- * (the button is held by then: no edge). The message window never saw it: an event route with the aid, the presses from
- * 8 s on did not advance the message-only window (hdScreenMsgOnly2_c::continueExecute's decide, its 0x80B advance sound),
- * the event never gave Link DEMO_TOOL (A frame 477), link 52 / camera 81 off; without the aid strict yes.
- * Form (the mixed-pair hit-flag rule (2): the press acts, at the latest at the next step that reads it): the frame's first read adds
- * the presses that arrived on the previous frame's later steps (its union less its own first read's presses) to its
- * press word, so the frame-level work on the first step sees them once; the frame's first later read takes them out of
- * the union again before adding its own edges, so the tick30-only code (which saw them in the previous frame's union)
- * does not see them twice, and converted code keeps its own step edges (t60_in_edges gets the first read's own presses).
- * N = 1 and the verification harness (no later reads): the carried set is always empty, the original. Negative control
- * WWHD_T60_LATEPRESS_NEGCTRL=1 (game build). Host memory, a few controller states. */
+/* FORK: With scene-first scheduling the UI has already run when a later read
+ * detects a press. Queue that edge for the next scene, outside the normal
+ * per-step edges and tick30 union. Input is sampled before pass_begin, so
+ * t60::steps() at read time cannot identify a single-step fallback.
+ * InputState.cpp owns the table even in fast builds that localize hidden symbols. */
 #pragma once
-#include "true60.h"
+#include "f_pc/f_pc_t60.h"
+
+#if defined(GABI_GAME_BUILD) && GABI_T60
+extern "C" __attribute__((visibility("default"))) void wwhd_t60_input_after_scene();
+#else
+static inline void wwhd_t60_input_after_scene() {}
+#endif
+
+#ifdef WWHD_FORK_INPUT_IMPL
 #include <cstdlib>
 
 namespace sead_t60 {
 struct LatePress {
-    u32 ea;        /* the InputState's guest address */
-    u32 firstPress; /* the presses of its last first read (without the carried set) */
-    u32 carried;    /* the carried set added at the last first read, until the frame's first later read */
-    bool valid;
+    u32 ea;
+    u32 pending;  // actual presses after the scene ran
+    u32 carried;  // UI-only bits added to the first read
+    u32 stamp;    // only write back to states sampled on this step
 };
 static LatePress s_late[16];
 
@@ -38,46 +32,52 @@ static inline bool latePressNegctrl() {
     return false;
 #endif
 }
-static inline LatePress* latePressRec(u32 ea) {
-    LatePress* free = nullptr;
-    for (LatePress& r : s_late) {
-        if (r.valid && r.ea == ea)
-            return &r;
-        if (!r.valid && !free)
-            free = &r;
-    }
-    if (free) {
-        free->ea = ea;
-        free->firstPress = 0;
-        free->carried = 0;
-        free->valid = true;
-        free->carried = 0;
-        return free;
-    }
-    return nullptr;
+static inline void latePressReset(u32 ea) {
+    for (LatePress& r : s_late)
+        if (r.ea == ea) r = {};
 }
-/* the frame's first read, before its press word is written: union = the press word the previous frame left (its first
- * read's presses + its later steps' presses); press = this read's own presses. Returns the presses to carry (0: none). */
-static inline u32 latePressFirst(u32 ea, u32 unionWord, u32 press) {
-    if (latePressNegctrl() || t60::steps() <= 1)
-        return 0;
-    LatePress* r = latePressRec(ea);
-    if (!r)
-        return 0;
-    const u32 carry = unionWord & ~(r->firstPress | r->carried);
-    r->firstPress = press;
-    r->carried = carry & ~press;
-    return r->carried;
-}
-/* the frame's later read, before it adds its edges: the carried set leaves the union (once per frame) */
-static inline u32 latePressLater(u32 ea) {
+
+static inline u32 latePressFirst(u32 ea, u32 press) {
     for (LatePress& r : s_late) {
-        if (r.valid && r.ea == ea) {
-            const u32 c = r.carried;
-            r.carried = 0;
-            return c;
-        }
+        if (r.ea != ea) continue;
+        // A real re-press on this step belongs to gameplay too.
+        const u32 carry = r.pending & ~press;
+        r = {carry ? ea : 0u, 0, carry, t60_step_counter()};
+        return carry;
     }
     return 0;
 }
+
+static inline u32 latePressLater(u32 ea, u32 press) {
+    if (!t60_scene_first() || latePressNegctrl()) return 0;
+    LatePress* free = nullptr;
+    for (LatePress& r : s_late) {
+        if (r.ea == ea) {
+            // Also remove a carry if the scene was skipped this frame.
+            const u32 carried = r.carried;
+            r.carried = 0;
+            r.pending |= press;
+            return carried;
+        }
+        if (!r.ea && !free) free = &r;
+    }
+    if (free && press) *free = {ea, press, 0, 0};
+    return 0;
+}
 } // namespace sead_t60
+
+#if defined(GABI_GAME_BUILD) && GABI_T60
+// FORK: A 4 -> 1 transition has no later read to strip the UI-only bits
+// before dt=1 actors run. Leave current presses and any UI edits intact.
+extern "C" __attribute__((visibility("default"))) void wwhd_t60_input_after_scene() {
+    for (sead_t60::LatePress& r : sead_t60::s_late) {
+        if (!r.carried) continue;
+        if (r.stamp == t60_step_counter()) {
+            be<u32>& word = *gabi::at<be<u32>>(r.ea); // InputState.mRelease at +0
+            word = (u32)word & ~r.carried;
+        }
+        r = {};
+    }
+}
+#endif
+#endif // WWHD_FORK_INPUT_IMPL

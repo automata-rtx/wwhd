@@ -54,7 +54,7 @@ static inline void lkT60_headingNote(s16 start, s16 whole) {
  * chase runs its first step at dt 1, rule (a)) */
 static inline s16 lkT60_headingWhole(s16 angle) {
     const LkT60MoveHeading& h = g_lkT60MoveHeading;
-    if (t60::steps() <= 1 || t60::tick30() || !h.valid || t60_step_counter() - h.stamp >= t60::steps())
+    if (t60::steps() <= 1 || t60::tick30() || !h.valid || t60_step_counter() - h.stamp >= t60::step()) /* FORK: reject a shorter previous frame */
         return angle;
     const s32 S = (s16)(h.whole - h.start), o = (s16)(angle - h.start);
     if (S == 0)
