@@ -35,6 +35,7 @@
 #include "d/d_camera_key_t60.h"
 #include "d/d_camera_run_t60.h"
 #include "d/d_camera_subjbase_t60.h"
+#include "d/d_camera_delta_t60.h" // FORK
 
 namespace camera_follow_whole_t60 {
 constexpr u32 kFollowAlg = 1; /* dCamAlg_FOLLOW_CAMERA_e (d_camera_mode.h) */
@@ -81,6 +82,7 @@ static inline bool hungWholeOn() {
  * frame-end Link, the stick read in A's place (the run's step words). NC WWHD_T60_SUBJWHOLE_NEGCTRL=1 (per step, as before). */
 constexpr u32 kSubjectAlg = 4;
 static inline bool subjWholeOn() {
+    if (camera_delta_t60::liveAim()) return false; // FORK: retain each aiming step
     static int s = -1;
     if (s < 0) {
         const char* e = getenv("WWHD_T60_SUBJWHOLE_NEGCTRL");
@@ -114,6 +116,7 @@ static inline bool towerWholeOn() {
  * centre exact) the manual camera in the same whole form. NC WWHD_T60_MANUALWHOLE_NEGCTRL=1 (per step, as before). */
 constexpr u32 kManualAlg = 10;
 static inline bool manualWholeOn() {
+    if (camera_delta_t60::elapsed() > 0) return false; // FORK: retain each orbit step
     static int s = -1;
     if (s < 0) {
         const char* e = getenv("WWHD_T60_MANUALWHOLE_NEGCTRL");
@@ -140,6 +143,7 @@ static inline void noteFrame(uint32_t objEa, uint32_t comEa, u32 alg) {
     f.comEa = comEa;
     f.restoredStep = 0xFFFFFFFFu;
     f.switchIn = false;
+    camera_delta_t60::beginFrame(); // FORK
     f.follow = alg == kFollowAlg || alg == kLockonAlg /* lock-on (see kLockonAlg) */ ||
                alg == kRideAlg /*: ride candidate (see kRideAlg) */ ||
                (alg == kHungAlg && hungWholeOn()) /* M2f: hung (see kHungAlg) */ ||

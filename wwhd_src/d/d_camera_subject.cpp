@@ -10,6 +10,7 @@
 #include "d/d_camera_key_t60.h"
 #include "d/d_camera_subjbase_t60.h" /* true60 */
 #include "true60.h"
+#include "d/d_camera_delta_t60.h" // FORK
 #include <cstdlib>
 #include "d/d_camera_run_t60.h"
 using namespace subjectDetail;
@@ -179,6 +180,8 @@ bool dCamera_c::CalcSubjectAngle(s16* outV, s16* outU) {
         mag = 0.0f * mag2;
     }
     bool big = 0.1f < mag;
+    // FORK: gyro and mouse deliver integrated deltas. Only stick input is a rate.
+    const f32 inputDt = camera_delta_t60::rateStep(big);
     f32 x, y;
     if (big) {
         u32 opt = subject_getAimOptions(gabi::ea(dComIfGs_info()) + sizeof(dSv_info_c));
@@ -262,7 +265,7 @@ bool dCamera_c::CalcSubjectAngle(s16* outV, s16* outU) {
         }
         m384 = -(yaw * k); /* (the yaw share is the stick's position, not a rate: unchanged) */
         /* true60: the pitch share moves by the stick's per-frame rate; a step of dt moves dt of it */
-        f32 m388 = gabi::fmadds(t60::dt() == 1.0f ? pitch : pitch * t60::dt(), k, work->m388);
+        f32 m388 = gabi::fmadds(inputDt == 1.0f ? pitch : pitch * inputDt, k, work->m388);
         work->m384 = m384;
         work->m388 = m388;
         if (m384 > 1.0f) {
@@ -282,10 +285,18 @@ bool dCamera_c::CalcSubjectAngle(s16* outV, s16* outU) {
         }
     }
     /* true60: the player's call turns him by the share per call; at N steps dt of it (the camera's call: the whole offset) */
-    const f32 uShare = (t60::dt() == 1.0f || s_subjectCameraCall()) ? m384 : m384 * t60::dt();
-    subject_angleFromDegrees(a.get(), yawMax * uShare);
+    const f32 uShare = camera_delta_t60::yawShare(m384, inputDt, s_subjectCameraCall()); // FORK
+    // FORK: retain fractional yaw only for a continuing player-controlled turn.
+    f32 yawDegrees = yawMax * uShare;
+    auto* carry = big && res && !s_subjectCameraCall() && yawDegrees != 0.0f && camera_delta_t60::elapsed() > 0
+                      ? camera_delta_t60::aimFor(subject_t60::slotOf(gabi::ea(this))) : nullptr;
+    if (carry)
+        yawDegrees += carry->take(t60_step_counter(), (s16)work->m3BA);
+    subject_angleFromDegrees(a.get(), yawDegrees);
     subject_angleFromDegrees(b.get(), pitchMax * work->m388);
     subject_shortPlusAngle(c.get(), (s16)*a, &work->m3BA);
+    if (carry)
+        carry->save(t60_step_counter(), yawDegrees, (s16)*a, (s16)*c);
     *(be<s16>*)outU = (s16)*c;
     *(be<s16>*)outV = (s16)*b;
     work->m37D = 0;
@@ -539,7 +550,9 @@ bool dCamera_c::subjectCamera(s32 style) {
             subject_angleFromShort(tmp.get(), (s16)mpPlayerActor.get()->shape_angle.y.get());
         /* true60 (d_camera_subjbase_t60.h): the offset from the frame's first player call's base */
         int16_t t60Base;
-        const bool t60UseBase = subject_t60::frameBase(gabi::ea(this), &t60Base);
+        // FORK: a live view follows the facing before this step's turn.
+        const bool t60UseBase = !(t60::dt() != 1.0f && camera_delta_t60::liveAim()) &&
+                                subject_t60::frameBase(gabi::ea(this), &t60Base);
         const s16 t60Live = (s16)work->m3BA;
         if (t60UseBase)
             work->m3BA = t60Base;
@@ -644,15 +657,17 @@ bool dCamera_c::subjectCamera(s32 style) {
         subject_angleAdd(baseYaw, t12, angU);
         subject_globeVal(g.get(), p10, angV.get(), t12.get());
         f32 rr = mViewCache.mDirection.mRadius;
+        const f32 angleDt = camera_delta_t60::rateStep(camera_delta_t60::liveAim()); // FORK
+        const f32 angleEase = angleDt == 1.0f ? p20 : t60_ratio(p20, angleDt);
         const f32 e20 = sjR(p20); /* true60: the per-frame ease per step */
         mViewCache.mDirection.mRadius = gabi::fmadds(g->mRadius - rr, e20, rr);
         subject_angleSubtract(&g->mV, t2c, &mViewCache.mDirection.mV);
         /* the port's points (port_hooks.h): the ease factor of V (@02508380) and U (@025083C4) */
-        subject_angleMultiply(t2c, t2a, PORT_CAMERA_EASE(0x02508380, this, e20, t2c.get(), angV.get()));
+        subject_angleMultiply(t2c, t2a, PORT_CAMERA_EASE(0x02508380, this, angleEase, t2c.get(), angV.get()));
         subject_angleAdd(&mViewCache.mDirection.mV, t12, t2a);
         mViewCache.mDirection.mV = subjectAngleShortValue(tmp, *t12);
         subject_angleSubtract(&g->mU, t12, &mViewCache.mDirection.mU);
-        subject_angleMultiply(t12, t2a, PORT_CAMERA_EASE(0x025083C4, this, e20, t12.get(), angU.get()));
+        subject_angleMultiply(t12, t2a, PORT_CAMERA_EASE(0x025083C4, this, angleEase, t12.get(), angU.get()));
         subject_angleAdd(&mViewCache.mDirection.mU, t2c, t2a);
         mViewCache.mDirection.mU = subjectAngleShortValue(tmp, *t2c);
         if (work->m3A8 < 10 && sjFrameEnd()) /* true60: counts 30 Hz frames */

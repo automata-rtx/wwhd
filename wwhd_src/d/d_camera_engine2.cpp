@@ -10,6 +10,7 @@
 #include "gc_api/JSystem/JUTAssert.h"
 #include "port_hooks.h"
 #include "true60.h"
+#include "d/d_camera_delta_t60.h" // FORK
 #include "d/d_camera_ride_t60.h"
 
 /* true60 (the per-step smoothing rule, 4, mode-start-once): the engine-2 camera modes at N steps per 30 Hz frame (the converted
@@ -1284,6 +1285,10 @@ static inline int manBlendWay(int way, bool first) {
  * of their current value (the target is that plus the add): their later steps' copies have moved, the decision and the
  * limit stay the frame's. dt = 1: limited_range_addition itself. */
 static inline bool manRangeAdd(int slot, be<f32> *p, f32 add, f32 lo, f32 hi, bool first) {
+    // FORK: react to a reversal at a limit on the very next stick sample.
+    const f32 live = camera_delta_t60::elapsed();
+    if (live > 0.0f)
+        return rangeAdd(p, add * live, lo, hi);
     const f32 dt = t60::dt();
     if (dt == 1.0f)
         return rangeAdd(p, add, lo, hi);
@@ -1312,10 +1317,16 @@ static inline bool manRangeAdd(int slot, be<f32> *p, f32 add, f32 lo, f32 hi, bo
 static camera_key_t60::PerCamArr<f32, 2> s_manCarry;
 static camera_key_t60::PerCamArr<s16, 2> s_manStored;
 static inline f32 manCarryIn(int slot, s16 now) {
+    if (camera_delta_t60::elapsed() > 0.0f) // FORK
+        return camera_delta_t60::orbit()[slot].take(t60_step_counter(), now);
     return !t60::first_step() && s_manStored()[slot] == now ? s_manCarry()[slot] : 0.0f;
 }
 static inline s16 manCarryOut(int slot, f32 deg) {
     const s16 v = (s16)gabi::ftoi(deg * 182.04445f);
+    if (camera_delta_t60::elapsed() > 0.0f) { // FORK
+        camera_delta_t60::orbit()[slot].save(t60_step_counter(), deg, v, v);
+        return v;
+    }
     if (t60::dt() != 1.0f) {
         gabi::Local<be<s16>> a;
         *a = v;
@@ -1370,6 +1381,11 @@ bool dCamera_c::manualCamera(s32 style) {
      * (PORT_CAMERA_*) gives its per-frame amounts on every step of the frame, which
      * the x dt here spreads over the steps. dt = 1: the original. */
     const f32 manDt = t60::dt();
+    // FORK: chaseF already multiplies by the simulation step. Replace that
+    // factor once, without changing the step used for world/collision logic.
+    const f32 live = camera_delta_t60::elapsed();
+    const f32 turnDt = live > 0.0f ? live : manDt;
+    const f32 chaseScale = turnDt / manDt;
     const bool manStart0 = e2Start(mCurStyleTimer, 5);
     const bool manFirst = manFrameFirst(); /* the frame's first step: its decisions (s_manBlocked ...) */
 #define manualStart (manDt == 1.0f ? mCurStyleTimer == 0 : manStart0)
@@ -1465,18 +1481,18 @@ bool dCamera_c::manualCamera(s32 style) {
     {
         be<f32> *smoothedTurn = &mSmoothedCStickX; // HD: third stick-filter float at 0x154.
         if (ax < 0.01f) {
-            cameraEngineChaseFloat(smoothedTurn, turn, 0.25f); /* cLib_chaseF (true60: it takes x dt itself) */
+            cameraEngineChaseFloat(smoothedTurn, turn, 0.25f * chaseScale); /* cLib_chaseF (true60: it takes x dt itself) */
             PORT_CAMERA_MANUAL_AT(0x02510448, this, yawStep);
         } else {
             f32 step = 0.1f;
             if ((f32)*smoothedTurn * turn < 0.0f)
                 step = 0.18f;
-            if (manDt != 1.0f) { /* true60: the frame's step (its first step's sign test); cLib_chaseF takes x dt */
+            if (manDt != 1.0f && live == 0.0f) { /* true60: the frame's step (its first step's sign test); cLib_chaseF takes x dt */
                 if (manFirst)
                     s_manChaseStep() = step;
                 step = s_manChaseStep();
             }
-            cameraEngineChaseFloat(smoothedTurn, turn, step);
+            cameraEngineChaseFloat(smoothedTurn, turn, step * chaseScale);
             PORT_CAMERA_MANUAL_AT(0x025104A0, this, yawStep);
         }
         ax = (f32)*smoothedTurn * 0.92f;
@@ -1633,7 +1649,7 @@ bool dCamera_c::manualCamera(s32 style) {
         f32 du = cameraEngineAngleDegree(&p->mDirection.mU);
         f32 nu;
         if (manDt != 1.0f) /* true60: the yaw x dt, its truncated remainder inside the frame */
-            nu = gabi::fmadds(ax, yawStep * manDt, du + manCarryIn(1, (s16)p->mDirection.mU));
+            nu = gabi::fmadds(ax, yawStep * turnDt, du + manCarryIn(1, (s16)p->mDirection.mU));
         else
             nu = gabi::fmadds(ax, yawStep, du);
         s16 sv = manCarryOut(0, *lat);
@@ -1648,11 +1664,13 @@ bool dCamera_c::manualCamera(s32 style) {
         f32 rr = mViewCache.mDirection.mRadius;
         mViewCache.mDirection.mRadius = gabi::fmadds(p->mDirection.mRadius - rr, e2R(rR), rr); /* true60: per-frame ratios */
         subtractCameraAngles(&p->mDirection.mV, t34, &mViewCache.mDirection.mV);
-        scaleCameraAngle(t34, t32, e2R(PORT_CAMERA_MANUAL(0x02510EA0, this, rV, 0.0f, 0.0f)));
+        const f32 easeV = PORT_CAMERA_MANUAL(0x02510EA0, this, rV, 0.0f, 0.0f);
+        scaleCameraAngle(t34, t32, live > 0 ? t60_ratio(easeV, turnDt) : e2R(easeV));
         addCameraAngles(&mViewCache.mDirection.mV, t30, t32);
         mViewCache.mDirection.mV = copyCameraAngle(tmp, *t30);
         subtractCameraAngles(&p->mDirection.mU, t30, &mViewCache.mDirection.mU);
-        scaleCameraAngle(t30, t32, e2R(PORT_CAMERA_MANUAL(0x02510EE4, this, rU, 0.0f, 0.0f)));
+        const f32 easeU = PORT_CAMERA_MANUAL(0x02510EE4, this, rU, 0.0f, 0.0f);
+        scaleCameraAngle(t30, t32, live > 0 ? t60_ratio(easeU, turnDt) : e2R(easeU));
         addCameraAngles(&mViewCache.mDirection.mU, t34, t32);
         mViewCache.mDirection.mU = copyCameraAngle(tmp, *t34);
         cameraEngineGlobeXyz(&mViewCache.mDirection, x.get());
