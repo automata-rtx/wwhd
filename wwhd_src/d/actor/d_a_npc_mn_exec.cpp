@@ -8,6 +8,7 @@
  */
 #include "d/actor/d_a_npc_mn.h"
 #include "d/t60_npc.h" /* true60: the NPC form, the whole frame on the tick30 step (the whole-frame form rule) */
+#include "d/actor/fork_npc.h"
 
 static MnExecuteInit l_execute_init[5] = {
     {
@@ -66,8 +67,13 @@ static inline bool mn_turnTo(daNpcMn_c* i_this, cXyz* pos) {
 /* 0229E41C */
 bool daNpcMn_c::_execute() {
     t60w::Guard<daNpcMn_c> t60g(this, t60npc::Logic<daNpcMn_c>::kOps); /* true60: whole frame on tick30, end at every return */
-    if (t60g.skip) /* true60: a step before the tick30 step: no logic (picture: frame interpolation) */
+    if (t60g.skip) {
+        if (hybridNpc::midpoint() && !dComIfGp_event_runCheck() &&
+            mMoveState == MOVE_PROC_WALK && !mTalkOrder && mTalk3State == TALK3_INIT && gravity == -9.0f)
+            hybridNpc::advance(this);
         return false;
+    }
+    const auto* walk = hybridNpc::decide(this);
     chkAttention();
     checkOrder();
     if (!dComIfGp_event_runCheck()  ||
@@ -89,8 +95,7 @@ bool daNpcMn_c::_execute() {
     } else {
         cLib_chaseF(&speedF, mTargetSpeedF, 0.1f);
     }
-    fopAcM_posMoveF(this, &mStts.m_cc_move);
-    mObjAcch.CrrPos(dComIfG_Bgsp());
+    hybridNpc::move(this, walk);
     gabi::Local<cXyz> center;
     center->x = current.pos.x;
     center->y = current.pos.y;

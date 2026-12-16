@@ -8,13 +8,21 @@
  */
 #include "d/actor/d_a_npc_roten.h"
 #include "d/actor/d_a_npc_roten_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule NPC form) */
+#include "d/t60_npc.h"
+#include "d/actor/fork_npc.h"
 
 // HD: the action tables use GHS eight-byte member pointers.
 
 /* 022D5580 */
 bool daNpcRoten_c::_execute() {
-    if (t60w::begin(this, roten_t60::kOps)) /* true60: a step before the tick30 step: the picture only */
+    const auto& ops = hybridNpc::pair() ? t60npc::Logic<daNpcRoten_c>::kOps : roten_t60::kOps;
+    if (t60w::begin(this, ops)) {
+        if (hybridNpc::midpoint() && !roten_dComIfGp_event_runCheck() &&
+            mExecuteMode == MODE_WALK && !mTalking)
+            hybridNpc::advance(this);
         return false;
+    }
+    const auto* walk = hybridNpc::decide(this);
     chkAttention();
     checkOrder();
     if (!roten_dComIfGp_event_runCheck() ||
@@ -27,8 +35,7 @@ bool daNpcRoten_c::_execute() {
     playTexPatternAnm();
     playAnm();
     speedF = mSpeedF;
-    fopAcM_posMoveF(this, &mStts.m_cc_move); /* mStts.GetCCMoveP() */
-    mObjAcch.CrrPos(dComIfG_Bgsp());
+    hybridNpc::move(this, walk);
     setCollision(npc_dat(mNpcNo).mCylRadius, 200.0f);
     setCollisionH();
     NpcDatStruct& dat = npc_dat(mNpcNo);
@@ -46,7 +53,7 @@ bool daNpcRoten_c::_execute() {
     lookBack();
     setCollisionB();
     setMtx();
-    t60w::end(this, roten_t60::kOps, true); /* true60: the frame's change kept for the next frame's picture */
+    t60w::end(this, ops, true); /* true60: the frame's change kept for the next frame's picture */
     return false;
 }
 /* 022D58F4 */

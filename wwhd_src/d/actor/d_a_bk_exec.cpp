@@ -9,6 +9,7 @@
  */
 #include "d/actor/d_a_bk_exec.h"
 #include "d/actor/d_a_bk_t60.h"
+#include "d/fork_contact.h"
 #include "c/c_damagereaction_bounce_t60.h" /* true60: the frame's bounce, for the shape copy */
 #include <unordered_map>
 #include "d/actor/d_a_bk_react5_t60.h" /* true60 */
@@ -1205,6 +1206,9 @@ BOOL daBk_Execute(bk_class* i_this) {
         i_this->mCoCyl.SetC(sp4C);
         dComIfG_Ccsp_Set(&i_this->mCoCyl);
         dCcMassS_Set(&i_this->mCoCyl, 3);
+    } else if (fork60::contact::midpoint() && !i_this->mNoHitTimer && !i_this->mJumpStep &&
+               i_this->dr.mAction >= 0 && i_this->dr.mAction <= 4) { // patrol through fight_run
+        fork60::contact::body(fork60::contact::Bokoblin, &i_this->mCoCyl, &i_this->dr.mStts, sp4C.get());
     }
 
     gabi::Local<cXyz> sp40;

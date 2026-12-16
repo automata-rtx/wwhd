@@ -8,6 +8,7 @@
  * physics (setHairAngle) is in d_a_npc_yw1_hair.cpp.
  */
 #include "d/actor/d_a_npc_yw1.h"
+#include "d/actor/fork_npc.h"
 #include "d/t60_npc.h" /* true60: the NPC form, the whole frame on the tick30 step (the whole-frame form rule) */
 
 enum Yw1State : s8 {
@@ -1282,8 +1283,13 @@ BOOL daNpc_Yw1_c::_draw() {
 /* 022FDADC */
 BOOL daNpc_Yw1_c::_execute() {
     t60w::Guard<daNpc_Yw1_c> t60g(this, t60npc::Logic<daNpc_Yw1_c>::kOps); /* true60: whole frame on tick30, end at every return */
-    if (t60g.skip) /* true60: a step before the tick30 step: no logic (picture: frame interpolation) */
+    if (t60g.skip) {
+        if (hybridNpc::midpoint() && !dComIfGp_event_runCheck() &&
+            mbInit && !mbAwaitRescue && !mbTalk && mStt == Yw1Walk)
+            hybridNpc::advance(this);
         return TRUE;
+    }
+    const auto* walk = hybridNpc::decide(this);
     if (mbInit == 0) {
         mHomeAngle.y = current.angle.y;
         *Yw1_view<be<u32>>(gabi::ea(&mHomePos.y)) = *Yw1_view<be<u32>>(gabi::ea(&current.pos.y));
@@ -1315,9 +1321,7 @@ BOOL daNpc_Yw1_c::_execute() {
         } else {
             Yw1_callAction(&mAction, this, nullptr);
         }
-        fopAcM_posMoveF(this, &mStts.m_cc_move);
-        play_animation();
-        mObjAcch.CrrPos(dComIfG_Bgsp());
+        hybridNpc::move(this, walk, [this] { play_animation(); });
     }
     eventOrder();
     mAngle.x = current.angle.x;

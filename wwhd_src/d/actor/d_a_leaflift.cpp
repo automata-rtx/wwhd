@@ -1,5 +1,6 @@
 /* Forest Haven lilypad lift. */
 #include "d/actor/d_a_leaflift.h"
+#include "d/actor/fork_surface.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
 // HD: keep the linkage area clear for the nonleaf guest callees used by this actor.
 template <class T> struct ProtectedLocal {
@@ -310,6 +311,26 @@ void daLlift_c::emitterCtrl() {
 }
 /* 021B3D04 */
 s32 daLlift_c::_execute() {
+    // FORK: only an established descent is predictable. De1 owns ascent.
+    // Boarding, tilt feedback, water emitters and the 270-unit decision
+    // remain on their original tick. Never preview the random wobble.
+    if (!fork60::step())
+        return 1;
+    fork60::surface::Step physical(this, fork60::enabled() && mbIsDescending &&
+        !mbPlayerRiding && !mbRiseWobble && mpBgW && mpBgW->ChkUsed());
+    if (physical.midpoint()) {
+        if (!physical.held) {
+            const f32 start = current.pos.y;
+            addCalc(&current.pos.y, f32(home.pos.y), 0.1f, 10.f, 5.f);
+            current.pos.y = start + (f32(current.pos.y) - start) * .5f;
+            set_mtx();
+            setMoveBGMtx();
+            mpModel->calc();
+            mpBgW->Move();
+            current.pos.y = start; // original MoveDownLift commits from here
+        }
+        return 1;
+    }
     t60w::Guard<daLlift_c> t60g(this, t60objw::Logic<daLlift_c>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
     if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
         return 1;
@@ -355,6 +376,10 @@ s32 daLlift_c::_execute() {
 }
 /* 021B4090 */
 s32 daLlift_c::MoveUpLift() {
+    // FORK: De1 calls this separately from _execute. A display pass
+    // cannot advance ascent, signal completion or start water particles.
+    if (!fork60::step())
+        return 0;
     f32 target = f32(home.pos.y) + 560.f, y = current.pos.y;
     mEmitterTimer = s32(u32(mEmitterTimer) + 1);
     if (y != target) {
@@ -395,6 +420,8 @@ s32 daLlift_c::checkEndDownLift() {
 }
 /* 021B3028 */
 static void rideCallBack(dBgW* bg, daLlift_c* a, fopAc_ac_c* other) {
+    if (!fork60::step()) // FORK: display passes cannot consume wobble RNG
+        return;
     if (t60objw::cbSkip()) /* true60: a rider's tilt counts once a frame, on the tick30 step */
         return;
     const f32 t60Prev = t60_set_dt(1.0f); /* true60: the counted call at dt 1, as plain calls (no scope object under the glue): A's once-a-frame eases (cLib) take the whole frame, not the rider's 1/N (kita cbBegin; half-ease audit, 2026-11-21) */

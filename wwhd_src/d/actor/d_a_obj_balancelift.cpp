@@ -2,6 +2,7 @@
  * HD: guest word copies, fused arithmetic, and callback ordering retain the verified behavior.
  */
 #include "d/actor/d_a_obj_balancelift.h"
+#include "d/fork_hybrid.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
 static daBalancelift_HIO_c l_HIO;
 static BalanceDebugTuning sDebugTuning;
@@ -45,6 +46,8 @@ s32 daObjBlift_ride_actor_check(fopAc_ac_c* actor) {
 }
 /* 0231AF88 */
 void ride_call_back(void* bg, daBalancelift_c* lift, fopAc_ac_c* rider) {
+    if (!fork60::step()) // FORK: neither shared weight nor pivot impulses on display passes
+        return;
     if (t60objw::cbSkip()) /* true60: a rider's weight counts once a frame, on the tick30 step */
         return;
 
@@ -393,6 +396,10 @@ BOOL daBalanceliftDelete(daBalancelift_c* lift) {
 
 /* 0231BCE4 */
 BOOL daBalanceliftExecute(daBalancelift_c* lift) {
+    // FORK: retain whole carrier timing. Both halves must consume the same
+    // signed weight before clearing it. Wind and hit impulses follow Move.
+    if (!fork60::step())
+        return 0;
     t60w::Guard<daBalancelift_c> t60g(lift, t60objw::Logic<daBalancelift_c>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
     if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
         return 0;

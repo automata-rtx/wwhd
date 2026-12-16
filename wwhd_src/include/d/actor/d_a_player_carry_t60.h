@@ -32,16 +32,22 @@ static inline void mark(const cXyz& pos, s16 shapeY) {
     s_mark.ay = shapeY;
 }
 /* after it: the change goes to the port (zero changes are not sent) */
-static inline void report(u32 actor, const cXyz& pos, s16 shapeY) {
+static inline void report(u32 actor, const cXyz& pos, s16 shapeY, bool physical = false) {
 #if defined(GABI_GAME_BUILD) && GABI_T60
     if (t60::steps() <= 1)
         return;
     const float dx = pos.x - s_mark.x, dy = pos.y - s_mark.y, dz = pos.z - s_mark.z;
     const int da = (s16)(shapeY - s_mark.ay);
-    if (dx != 0.0f || dy != 0.0f || dz != 0.0f || da != 0)
-        wwhd_t60_link_carry(actor, dx, dy, dz, da);
+    if (dx != 0.0f || dy != 0.0f || dz != 0.0f || da != 0) {
+        // FORK: tag the time of an actual physical step for link_root
+        // without adding a second displacement through carry_at.
+        if (physical)
+            wwhd_t60_link_carry(actor, 0.f, 0.f, 0.f, 0);
+        else
+            wwhd_t60_link_carry(actor, dx, dy, dz, da);
+    }
 #else
-    (void)actor, (void)pos, (void)shapeY;
+    (void)actor, (void)pos, (void)shapeY, (void)physical;
 #endif
 }
 }  // namespace lkT60Carry

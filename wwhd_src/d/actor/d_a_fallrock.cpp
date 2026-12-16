@@ -7,6 +7,7 @@
  * cking.rpx. "HD:" marks where WWHD's code differs from the GameCube source.
  */
 #include "d/actor/d_a_fallrock.h"
+#include "d/actor/d_a_projectile_hybrid.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
 // HD: GHS per-unit constructor and destructor vtables.
 const gc_tu_data gc_tu = {
@@ -112,21 +113,46 @@ void daFallRock_c::setParticle(int param_1, cXyz *pos) {
 // HD: daFallRock_c::execute() inlined
 /* 02131520 */
 static BOOL daFallRock_Execute(daFallRock_c *i_this) {
+    // FORK: advance free drops before the whole-frame guard. A landing
+    // is an edge in Acch. Don't clear it with a second ground check or
+    // advance past water before the original impact and attack window.
+    if (!fork60::step()) return TRUE;
+    const bool falling = hybridProjectile::falling(i_this);
+    const f32 lavaStart = falling ? hybridProjectile::held(i_this, 47, i_this->old.pos.y) : 0.f;
+    if (falling) {
+        if (t60::first_step() || !(i_this->mAcch.ChkGroundLanding() || i_this->mAcch.ChkWaterIn())) {
+            const f32 y = i_this->current.pos.y, vy = i_this->speed.y;
+            fopAcM_posMoveF(i_this, &i_this->mStts.m_cc_move);
+            hybridProjectile::dropHeight(i_this, y, vy);
+            i_this->mAcch.CrrPos(dComIfG_Bgsp());
+        }
+        i_this->shape_angle.x += (s16)t60c::share(daFallRock_c::m_rot_speed);
+        if (!t60::tick30()) {
+            i_this->set_mtx();
+            i_this->mCyl.SetC(&i_this->current.pos);
+            return TRUE;
+        }
+    }
     t60w::Guard<daFallRock_c> t60g(i_this, t60objw::Logic<daFallRock_c>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
     if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
         return TRUE;
     BOOL deleted = FALSE;
     i_this->field_0x614 = i_this->field_0x614 + 1;
 
-    fopAcM_posMoveF(i_this, &i_this->mStts.m_cc_move);
-    i_this->mAcch.CrrPos(dComIfG_Bgsp());
+    if (!falling) {
+        fopAcM_posMoveF(i_this, &i_this->mStts.m_cc_move);
+        i_this->mAcch.CrrPos(dComIfG_Bgsp());
+    }
 
     i_this->mFallDist = i_this->mFallDist + std::fabs((f32)i_this->speed.y);
     if (i_this->mFallDist > daFallRock_c::m_falllen) {
         deleted = fopAcM_delete(i_this);
     }
 
-    if (i_this->mAcch.ChkGroundLanding()) {
+    // FORK: one physical impact if a shallow pool overlaps the floor.
+    const bool liquid = falling && i_this->mAcch.ChkWaterIn();
+    const bool landed = i_this->mAcch.ChkGroundLanding();
+    if (landed && !liquid) {
         i_this->setParticle(0, &i_this->current.pos);
         fopAcM_seStart(i_this, JA_SE_OBJ_BREAK_ROCK, 0);
         if (deleted == FALSE) {
@@ -146,12 +172,13 @@ static BOOL daFallRock_Execute(daFallRock_c *i_this) {
     /* dBgS_ObjGndChk_Yogan chk (inline constructor: obj pass flag, group 4 = lava) */
     dBgS_ObjGndChk_Yogan chk;
     gabi::Local<cXyz> check_pos;
-    check_pos->set(i_this->old.pos.x, gabi::fmadds(120.0f, i_this->scale.x, i_this->old.pos.y),
+    // The lava ray must still begin above the whole descent.
+    check_pos->set(i_this->old.pos.x, gabi::fmadds(120.0f, i_this->scale.x, falling ? lavaStart : f32(i_this->old.pos.y)),
                    i_this->old.pos.z);
     chk.SetPos(check_pos.get());
 
     f32 height = dComIfG_Bgsp()->GroundCross(&chk);
-    if (height != -1000000000.0f /* -G_CM3D_F_INF */) {
+    if (height != -1000000000.0f && !(falling && (landed || liquid))) {
         f32 sx = i_this->scale.x;
         if (height > gabi::fmadds(120.0f, sx, i_this->current.pos.y)) {
             u32 se = sx < 1.3f ? JA_SE_OBJ_FALL_MAGMA_M : JA_SE_OBJ_FALL_MAGMA_L;
@@ -163,8 +190,9 @@ static BOOL daFallRock_Execute(daFallRock_c *i_this) {
             }
         }
     }
-    cLib_chaseAngleS(&i_this->shape_angle.x, (s16)(i_this->shape_angle.x + daFallRock_c::m_rot_speed),
-                     daFallRock_c::m_rot_speed);
+    if (!falling)
+        cLib_chaseAngleS(&i_this->shape_angle.x, (s16)(i_this->shape_angle.x + daFallRock_c::m_rot_speed),
+                         daFallRock_c::m_rot_speed);
 
     i_this->set_mtx();
     i_this->mCyl.SetC(&i_this->current.pos);

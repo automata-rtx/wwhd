@@ -10,6 +10,7 @@
  * difference from the GameCube build.
  */
 #include "d/actor/d_a_npc_uk.h"
+#include "d/actor/fork_npc.h"
 #include "d/t60_npc.h" /* true60: the NPC form, the whole frame on the tick30 step (the whole-frame form rule) */
 
 const gc_tu_data gc_tu = {
@@ -1816,8 +1817,15 @@ BOOL daNpc_Uk_c::_draw() {
 /* 022F1F98 */
 BOOL daNpc_Uk_c::_execute() {
     t60w::Guard<daNpc_Uk_c> t60g(this, t60npc::Logic<daNpc_Uk_c>::kOps); /* true60: whole frame on tick30, end at every return */
-    if (t60g.skip) /* true60: a step before the tick30 step: no logic (picture: frame interpolation) */
+    if (t60g.skip) {
+        if (hybridNpc::midpoint() && !gabi::load<u8>(dComIfGp_ea() + 0x5292) &&
+            mActionStatus == ACTION_ONGOING && (mState == STATE_VISIT || mState == STATE_RUNAWAY) &&
+            !chkFlag(FLAG_AIRBORNE | FLAG_HIDDEN | FLAG_TALKING | FLAG_PUSHED) &&
+            (mCurrAnmIdx == 3 || mCurrAnmIdx == 4))
+            hybridNpc::advance(this);
         return TRUE;
+    }
+    const auto* walk = hybridNpc::decide(this);
     m_jnt.setParam(0, 0x1C84, 0, -0x1C84, 0x1F40, 0x2328, -0x7D0, -0x2328, 0x3E8);
     playTexPatternAnm();
     switch ((s32)mCurrAnmIdx) {
@@ -1875,10 +1883,10 @@ BOOL daNpc_Uk_c::_execute() {
                 speed.y = maxFallSpeed;
             }
             fopAcM_posMove(this, &mStts.m_cc_move); /* mStts.GetCCMoveP() */
+            mObjAcch.CrrPos(dComIfG_Bgsp());
         } else {
-            fopAcM_posMoveF(this, &mStts.m_cc_move);
+            hybridNpc::move(this, walk);
         }
-        mObjAcch.CrrPos(dComIfG_Bgsp());
         void* gnd = static_cast<cBgS_PolyInfo*>(&mObjAcch.m_gnd); /* mObjAcch.m_gnd */
         if (!mObjAcch.ChkGroundHit()) {
             setFlag(FLAG_AIRBORNE);

@@ -5,6 +5,14 @@
  * those of the inlined dBgW accessors (GetPolyInfId and friends). */
 #include "bindings.h"
 #include "sead/ElementAt.h"
+#include "d/fork_passengers.h"
+#if defined(GABI_GAME_BUILD) && GABI_T60
+#include "f_pc/f_pc_t60_exec_proc.h"
+#include "d/t60_whole_carrier.h"
+#include "d/fork_passenger_motion.h"
+static fork60::passengers::Motion passengerMotion;
+static fork60::passengers::History passengerHistory;
+#endif
 
 void BgAPI_CheckConstruct(void*);
 void BgAPI_SphereConstruct(void*);
@@ -210,7 +218,7 @@ struct dBgW {
     /* 0x04 */ be<u32> __vtbl;  /* CrrPos 0x44, TransPos 0x4C, MatrixCrrPos 0x54 */
     /* 0x08 */ be<u32> pm_base; /* base matrix pointer */
     /* 0x0C */ Mtx34 mOldMtx;
-    /* 0x3C */ u8 _3C[0x30];
+    /* 0x3C */ Mtx34 mCurMtx;
     /* 0x6C */ be<u8> m_flags; /* 1: move bg, 0x80: lock */
     /* 0x6D */ u8 _6D[8];
     /* 0x75 */ be<u8> m_priority;
@@ -219,7 +227,7 @@ struct dBgW {
     /* 0x94 */ gptr<cBgD_t> pm_bgd;
     /* 0x98 */ u8 _98[0xC];
     /* 0xA4 */ be<s32> m_rootGrpIdx;
-    /* 0xA8 */ u8 _A8[4];
+    /* 0xA8 */ be<u32> m_crr_func;
     /* 0xAC */ be<s16> m_old_shape_angle_y;
     /* 0xAE */ be<s16> m_diff_shape_angle_y;
     /* 0xB0 */ be<u32> m_ride_callback;
@@ -510,7 +518,12 @@ u32 BgSystemHD::dBgS::Regist(BgSystemHD::dBgW* bgw, fopAc_ac_c* ac) {
             (u16)(s16)gabi::at<ActorView>(a)->mRoomNo.get(); /* SetRoomId(fopAcM_GetRoomNo(ac)) */
     }
     u32 id = ac != nullptr ? gabi::at<ActorView>(a)->mProcessId.get() : 0xFFFFFFFF;
-    return BgAPI_cBgS_Regist(this, bgw, id, ac);
+    const u32 result = BgAPI_cBgS_Regist(this, bgw, id, ac);
+#if defined(GABI_GAME_BUILD) && GABI_T60
+    if (!result && bgw->m_id < 256)
+        passengerMotion.reset(bgw->m_id);
+#endif
+    return result;
 }
 
 // HD: uses the global BgSystemHD::dBgS (play + 0x12A0), not `this`.
@@ -882,6 +895,11 @@ static inline void MoveBgProc(BgSystemHD::dBgS* bgs, BgSystemHD::cBgS_PolyInfo* 
                               u32 accept, cXyz* pos, csXyz* angle, csXyz* shape_angle,
                               const char* file, u32 line, const char* msg, be<u32> BgVtable::* slot,
                               bool polySafe) {
+#if defined(GABI_GAME_BUILD) && GABI_T60
+    const bool track = slot == &BgVtable::mCrrPos && fork60::mode() == 1 && t60::steps() == 2;
+    if (track)
+        passengerMotion.probe(gabi::ea(polyInfo), gabi::ea(pos));
+#endif
     if (accept == 0)
         return;
     u32 bg_index = polyInfo->m_bg_index;
@@ -892,7 +910,30 @@ static inline void MoveBgProc(BgSystemHD::dBgS* bgs, BgSystemHD::cBgS_PolyInfo* 
     BgSystemHD::cBgS_ChkElm* elm = sead::elementPtr(bgs->m_chk_element, u32(bg_index));
     if (elm->ChkUsed()) {
         BgSystemHD::dBgW* bgwp = elm->m_bgw_base_ptr.get();
+#if defined(GABI_GAME_BUILD) && GABI_T60
+        // A carrier later in the process list moved after this rider last
+        // ran. ClrMoveFlag can already have cleared that step's flag.
+        if (track && elm->m_actor_ptr) {
+            const auto* from = passengerMotion.previous(elm->m_actor_ptr, elm->m_actor_id,
+                gabi::ea(bgwp), bg_index, gabi::ea(polyInfo), gabi::ea(pos));
+            if (from && (fork60::lift::stepping(from->actor) || !t60wc::isWhole(from->actor)) &&
+                BgAPI_cBgS_ChkPolySafe(bgs, polyInfo)) {
+                passengerMotion.correct(*from, bgwp, [&] {
+                    u32 fn = (gabi::at<BgVtable>(bgwp->__vtbl)->*slot).get();
+                    gabi::call_ptr(fn, bgwp, polyInfo, (u32)elm->m_actor_ptr, accept, pos, angle, shape_angle);
+                });
+                return;
+            }
+        }
+#endif
         if ((bgwp->m_move_flag & 1) && (!polySafe || BgAPI_cBgS_ChkPolySafe(bgs, polyInfo))) {
+#if defined(GABI_GAME_BUILD) && GABI_T60
+            // FORK: attached objects can follow a background once per original
+            // frame without ever reporting a ride. Link's own per-step
+            // ground offset passes no angle and needs no compatibility hold.
+            if (slot == &BgVtable::mTransPos && angle && elm->m_actor_ptr && t60::tick30())
+                passengerHistory.record(elm->m_actor_ptr, elm->m_actor_id, gabi::load<u32>(0x101FF558));
+#endif
             u32 fn = (gabi::at<BgVtable>(bgwp->__vtbl)->*slot).get();
             gabi::call_ptr(fn, bgwp, polyInfo, (u32)elm->m_actor_ptr, accept, pos, angle,
                            shape_angle);
@@ -921,12 +962,50 @@ void BgSystemHD::dBgS::MoveBgMatrixCrrPos(BgSystemHD::cBgS_PolyInfo* polyInfo, u
                "0 <= bg_index && bg_index < 256", &BgVtable::mMatrixCrrPos, false);
 }
 
+#if defined(GABI_GAME_BUILD) && GABI_T60
+// FORK: shared by isolated actor units. Only observers and the selected
+// carriers touch this table, never the original guest collision data.
+extern "C" __attribute__((visibility("default"))) unsigned wwhd_fork_passengers(unsigned actor, unsigned id) {
+    using namespace fork60::passengers;
+    const u32 frame = gabi::load<u32>(0x101FF558);
+    if (passengerHistory.mixed(actor, id, frame))
+        return Mixed;
+    // dComIfGp_getLinkPlayer(), even while another character is controlled.
+    const u32 player = gabi::load<u32>(0x1046F0B0 + 0x5B34);
+    if (player) {
+        const u32 process = gabi::load<u32>(player + 4);
+        if (passengerHistory.riding(actor, id, player, process, frame) && t60_held(process))
+            return PlayerHeld;
+    }
+    return Clear;
+}
+#endif
+
 /* 024EFBC0 */
 void BgSystemHD::dBgS::RideCallBack(BgSystemHD::cBgS_PolyInfo* polyInfo, fopAc_ac_c* ac) {
     u32 bg_index = polyInfo->m_bg_index;
     if (!(bg_index < 256))
         JUT_ASSERT_fail("d_bg_s.cpp", 0x967, "0 <= bg_index && bg_index < 256");
     BgSystemHD::dBgW* bgwp = elm_bgw(this, bg_index);
+#if defined(GABI_GAME_BUILD) && GABI_T60
+    // FORK: floors without a game ride callback also carry passengers.
+    const unsigned mode = fork60::mode();
+    if (mode != 2 && (t60::tick30() || mode == 1) && ac && bg_index < 256 && bgwp->m_id < 256) {
+        auto* entry = sead::elementPtr(m_chk_element, bg_index);
+        if (entry->ChkUsed() && entry->m_actor_ptr) {
+            const u32 actor = entry->m_actor_ptr, id = entry->m_actor_id;
+            const u32 rider = gabi::ea(ac), frame = gabi::load<u32>(0x101FF558);
+            const bool tracked = mode == 1 && t60::steps() == 2 &&
+                passengerMotion.board(actor, id, bgwp, rider, gabi::ea(polyInfo));
+            if (gabi::load<s16>(rider + 0x0E) == 0xA8) {
+                if (t60::tick30())
+                    passengerHistory.board(actor, id, rider, gabi::load<u32>(rider + 4), frame);
+            } else if (!tracked) {
+                passengerHistory.record(actor, id, frame);
+            }
+        }
+    }
+#endif
     if (bgwp->m_id < 0x100 && bgwp->m_ride_callback != 0)
         gabi::call_ptr(bgwp->m_ride_callback, bgwp, (u32)sead::elementPtr(m_chk_element, u32(bg_index))->m_actor_ptr, ac);
 }

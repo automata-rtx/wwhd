@@ -1,6 +1,7 @@
 /* Windfall ferris wheel: GameCube reconstruction corrected against WWHD
  * disassembly. */
 #include "d/actor/d_a_obj_ferris.h"
+#include "d/actor/fork_surface.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
 #include "gc_api/JSystem/JUTAssert.h"
 #include "gc_api/m_Do/m_Do_mtx.h"
@@ -91,6 +92,8 @@ BOOL Act_c::create_heap() {
 
 /* 0233DD10 */
 void ride_call_back(dBgW *bg, Act_c *self, fopAc_ac_c *rider) {
+    if (!fork60::step()) // FORK: no ride decisions on display passes
+        return;
     if (t60objw::cbSkip()) /* true60: a rider's lean counts once a frame, on the tick30 step (the flags the tick30 execute reads) */
         return;
     for (s32 i = 0; i < 5; i++)
@@ -484,6 +487,21 @@ void Act_c::make_lean() {
 
 /* 0233EDE0 */
 BOOL Act_c::_execute() {
+    // FORK: switch, wind direction, startup and scripted events stay whole.
+    if (!fork60::step())
+        return TRUE;
+    fork60::surface::Step physical{this, fork60::surface::running(this)};
+    if (physical.midpoint()) {
+        if (!physical.held)
+            fork60::surface::wheelMidpoint(this);
+        return TRUE;
+    }
+    // make_lean reads the previous frame's gondola bases. Rebuild only
+    // those it reads, leaving each dBgW's actual midpoint history intact.
+    if (physical.split && !physical.held)
+        for (s32 i = 0; i < 5; ++i)
+            if (mRideState[i] == 1)
+                set_mtx(i);
     t60w::Guard<Act_c> t60g(this, t60objw::Logic<Act_c>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
     if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
         return TRUE;

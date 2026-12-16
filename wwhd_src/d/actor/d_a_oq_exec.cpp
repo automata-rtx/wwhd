@@ -14,6 +14,7 @@
 #include "d/actor/d_a_oq.h"
 #include "gc_api/d/actor/d_a_player.h"
 #include "d/actor/d_a_oq_t60.h"
+#include "d/actor/d_a_projectile_hybrid.h" /* FORK */
 
 /* calls to this unit's out-of-line functions (by address) */
 static inline void anm_init_(oq_class* i_this, int bck, f32 morf, u8 loop, f32 speed, int bas) {
@@ -24,7 +25,15 @@ static inline void shibuki_set_(oq_class* i_this, cXyz* pos, f32 scale) { oqExec
 static inline BOOL sea_water_check_(oq_class* i_this) { return oqExecWater(i_this); }
 static inline void search_y_check_(oq_class* i_this, s16 step) { oqExecTurn(i_this, step); }
 static inline void draw_SUB_(oq_class* i_this) { oqExecMatrix(i_this); }
-static inline void BG_check_(oq_class* i_this) { oqExecBackground(i_this); }
+static inline void BG_check_(oq_class* i_this) {
+    // FORK: two 20-unit moves fall below Acch's 30-unit wall radius.
+    // Request the swept test for each segment, even after reflection.
+    const bool sweep = hybridProjectile::split() && i_this->mType == OQ_ROCK &&
+                       !(i_this->mAcch.m_flags & dBgS_Acch::LINE_CHECK);
+    if (sweep) i_this->mAcch.m_flags |= dBgS_Acch::LINE_CHECK;
+    oqExecBackground(i_this);
+    if (sweep) i_this->mAcch.m_flags &= ~u32(dBgS_Acch::LINE_CHECK);
+}
 static inline void action_wakidasi_(oq_class* i_this) { oqExecSpawner(i_this); }
 
 static inline bool oq_octorok(u8 t) { return t <= 1 || (t >= 4 && t <= 5); }
@@ -566,6 +575,8 @@ static inline void tama_break(oq_class* i_this) {
 static inline void action_tama_shoot(oq_class* i_this, bool t60Held) {
     dComIfGp_get();
     u8 m = i_this->mMode;
+    const bool split = hybridProjectile::split();
+    const bool bounced = split && i_this->mActionFlags[0] != 0;
     if (t60Held || (m == 0x28 && !oq_t60_first())) {
         /* true60: a state entered on an earlier step of this frame waits for the next frame (the flight
          * below moves on); the rock's init (its spin draw, first-step AI-timer random addendum) runs on a frame's first step */
@@ -646,7 +657,7 @@ static inline void action_tama_shoot(oq_class* i_this, bool t60Held) {
         f32 s = i_this->scale.x;
         i_this->scale.z = s;
         i_this->scale.y = s;
-        if (s < 0.1f) {
+        if (s < 0.1f && !(split && oq_t60_delete_pending(i_this))) {
             oq_t60_delete(i_this); /* true60: the request on the tick30 step */
         }
     }
@@ -658,9 +669,14 @@ static inline void action_tama_shoot(oq_class* i_this, bool t60Held) {
         i_this->shape_angle.y += (s16)t60c::share(i_this->mSpin.y);
         i_this->shape_angle.z += (s16)t60c::share(i_this->mSpin.z);
     }
-    /* true60: the sea / wall contact tests the frame-start position (A's, after the previous frame's move
-     * and ground check): on the frame's first step */
-    if (!oq_t60_first()) {
+    // FORK: consume both background results before the next CrrPos can
+    // clear them. Attack hits and reflections still win on the first
+    // step. Keep the original last move and tick30 sphere registration.
+    if (split) {
+        if (oq_t60_delete_pending(i_this) || (m == 0x2A && i_this->scale.x < 0.1f) ||
+            (!bounced && i_this->mActionFlags[0] != 0))
+            return;
+    } else if (!oq_t60_first()) {
         return;
     }
     if (daSea_ChkArea(i_this->current.pos.x, i_this->current.pos.z)) {
@@ -674,6 +690,17 @@ static inline void action_tama_shoot(oq_class* i_this, bool t60Held) {
             oq_t60_delete(i_this); /* true60: the request on the tick30 step */
             return;
         }
+    }
+    // Only the original frame-start test gets the 80-unit lookahead.
+    // At the midpoint require an actual contact, including a thin wall.
+    if (split && (i_this->mAcch.m_flags & dBgS_Acch::LINE_CHECK_HIT)) {
+        tama_break(i_this);
+        return;
+    }
+    if (split && !oq_t60_first()) {
+        if (i_this->mAcch.m_flags & (dBgS_Acch::WALL_HIT | dBgS_Acch::GROUND_HIT))
+            tama_break(i_this);
+        return;
     }
     /* Line_check: a wall &ahead? */
     cMtx_YrotS(calc_mtx(), i_this->current.angle.y);
@@ -736,6 +763,7 @@ static inline void oq_t60_replay(oq_class* i_this) {
 static BOOL daOQ_Execute(oq_class* i_this) {
 
     fopAc_ac_c* a_this = i_this;
+    if (!fork60::step() && i_this->mType == OQ_ROCK) return TRUE;
     if (i_this->mType == OQ_LARGE || i_this->mType == OQ_DELAYED || i_this->mType == OQ_CHILD) {
         fopAcM_setGbaName(a_this, 0x2D, 0x41, 0x42);
     }
@@ -847,10 +875,17 @@ static BOOL daOQ_Execute(oq_class* i_this) {
         fopAcM_posMove(a_this, (i_this->mBodyCoCyl.mObjCo.mSPrm & 1) ? &i_this->mStts.m_cc_move : nullptr);
     } else {
         gabi::Local<cXyz> t60Push; /* true60 (the first-step push rule): the frame's held push of the tick30 Move */
+        const bool splitFlight = t == OQ_ROCK && hybridProjectile::split();
+        const f32 x = splitFlight ? f32(a_this->current.pos.x) : 0.f;
+        const f32 z = splitFlight ? f32(a_this->current.pos.z) : 0.f;
         if (oq_t60_push_step(i_this, t60Push, (i_this->mBodyCoCyl.mObjCo.mSPrm & 1) != 0))
             fopAcM_posMove(a_this, t60Push);
         else
             fopAcM_posMove(a_this, nullptr);
+        // FORK: use the rock's post-reflection velocity. BG and the attack
+        // spheres below still see the result in their original order.
+        if (splitFlight)
+            hybridProjectile::finish(i_this, x, z, a_this->current.pos, a_this->speed);
         /* the exact-arc term of the change this step made (on the ground too: the frame-end ground check snaps both
          * forms to the same height) */
         f32 dv = gabi::fsubs_ppc((f32)a_this->speed.y, t60Vy0);

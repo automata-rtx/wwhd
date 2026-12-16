@@ -18,6 +18,7 @@
 #include "d/actor/d_a_player_neckdmg_t60.h" /* true60 */
 #include "d/actor/d_a_player_swimrise_t60.h"
 #include "d/actor/d_a_player_crawl_t60.h"
+#include "d/actor/d_a_player_contact_hybrid.h"
 #include "d/actor/d_a_player_lavarestart_t60.h" /* true60: the lava restart test */
 #include "d/actor/d_a_player_waitturn_t60.h" /* true60 */
 #include "d/actor/d_a_player_ropeblend_t60.h" /* true60 */
@@ -49,6 +50,7 @@ static inline bool lk05FrameStep() { return t60::dt() == 1.0f || t60::tick30(); 
  * dProcTalismanWait's step counter at the frame's first step */
 static bool s_lk05AutoJumpTouch;
 static uint32_t s_lk05AjSpeedFirst = 0xFFFFFFFFu; /* true60: procAutoJump's frame-first step (speed chase) */
+static hybridLink::AirControl s_hybridAirControl;
 static u32 s_lk05FrameFirstStep;
 /* true60 (the 60 Hz counter rule): how far step k of the current 30 Hz frame lies before the frame's end, in frames
  * (1 - (k + 1) x dt; 0 on the tick30 step): for visual phases read from the 30 Hz g_Counter */
@@ -1389,6 +1391,11 @@ void daPy_lk_c::setFallVoice() {
 
 /* 0241D79C */
 BOOL daPy_lk_c::procAutoJump() {
+    // FORK: ordinary air control samples both steps. A carried actor can
+    // start a timed glide at the apex or be released on this pair.
+    const bool steer = hybridLink::split() && !mDemo.mDemoType && mProcVar0 == 0 &&
+                       !mActorKeepGrab.mActor &&
+                       (t60::first_step() || t60_step_counter() - s_lk05AjSpeedFirst != 1);
     /* true60 (pot route: in the auto jump the speed ramps 14.625 -> 17 by 0.4 a frame and B's position
      * fell behind while it ramped: 0.89 at N 2, 1.35 at N 4 = (1 - 1/N) / 2 x dv a frame): A changes mNormalSpeed
      * once at the frame's start and moves the whole frame at the new speed; per step each step moved at a part-ramped
@@ -1398,7 +1405,7 @@ BOOL daPy_lk_c::procAutoJump() {
 #if !defined(LK05_AJSPEED_NEGCTRL)
     bool ajChase = true;
     float ajDt0 = 1.0f;
-    if (t60::dt() != 1.0f) {
+    if (!steer && t60::dt() != 1.0f) {
         if (t60::first_step()) {
             s_lk05AjSpeedFirst = t60_step_counter();
             ajDt0 = t60_set_dt(1.0f);
@@ -1408,21 +1415,25 @@ BOOL daPy_lk_c::procAutoJump() {
     }
     if (ajChase) {
 #endif
+    f32 goal = 17.0f;
+    f32 amount = 0.4f;
     if (mProcVar0 == 0) {
         f32 stick = mStickDistance;
         if (stick > 0.05f) {
             if (getDirectionFromCurrentAngle() == link05::DIR_BACKWARD) {
                 // HD: HIO folded
-                cLib_chaseF(&mNormalSpeed, 0.0f, 0.8f * stick);
-            } else {
-                cLib_chaseF(&mNormalSpeed, 17.0f, 0.4f);
+                goal = 0.0f;
+                amount = 0.8f * stick;
             }
         } else {
-            cLib_chaseF(&mNormalSpeed, 0.0f, 0x1.47ae16p-4f); /* 0.1f * 0.8f (HD: HIO folded, rounded) */
+            goal = 0.0f;
+            amount = 0x1.47ae16p-4f; /* 0.1f * 0.8f (HD: HIO folded, rounded) */
         }
-    } else {
-        cLib_chaseF(&mNormalSpeed, 17.0f, 0.4f);
     }
+    const f32 before = steer ? (f32)mNormalSpeed : 0.0f;
+    cLib_chaseF(&mNormalSpeed, goal, amount);
+    if (steer)
+        mNormalSpeed = s_hybridAirControl.finish(this, before, mNormalSpeed, goal, amount);
 #if !defined(LK05_AJSPEED_NEGCTRL)
     }
     if (t60::dt() == 1.0f && ajDt0 != 1.0f)

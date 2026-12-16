@@ -3,6 +3,7 @@
  */
 #include "gc_api/gc_api.h"
 #include "d/actor/d_a_bwdg.h"
+#include "d/fork_hybrid.h"
 #include "d/actor/d_a_bwd.h"
 #include "d/actor/d_a_bwdg_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule), the draw's light state */
 
@@ -253,6 +254,10 @@ static void* boss_a_d_sub(void* param_1, void* param_2) {
 
 /* 021043EC */
 static BOOL daBwdg_Execute(bwdg_class* i_this) {
+    // FORK: this is Molgera's deforming sand. Keep its phase, dent,
+    // previous vertices and MoveHf on the boss's whole-frame schedule.
+    if (!fork60::step())
+        return TRUE;
     /* true60: the whole frame on the tick30 step (the whole-frame form rule; end at the return; no model of its own: the
      * sand is a packet drawn from the background's vertices) */
     t60w::Guard<bwdg_class> t60g(i_this, bwdg_t60::ops());

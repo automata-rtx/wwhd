@@ -15,6 +15,7 @@
  * Link. dt = 1 (N = 1): never (the original). */
 #pragma once
 #include "true60.h"
+#include "d/actor/d_a_player_contact_hybrid.h"
 #include "d/d_bg_s.h"
 #include <stdlib.h>
 
@@ -166,6 +167,33 @@ static inline void procEntered(uint32_t curProcEa, uint32_t tag) {
     wwhd_t60_latch_set(entryFrameKey(curProcEa), tag);
     wwhd_t60_latch_set(entryStepKey(curProcEa), t60_step_counter());
 }
+// FORK: let an established AUTO_JUMP / FALL test a newly reached wall
+// before the second move. Only the dispatched body sees this. setGetDemo,
+// damage selection, landing and grounded push timers keep the old view.
+// With no previous wall the circle polys/angles already belong to the
+// live check. Restore the bits together and use them as the merge base.
+static inline void airWall(be<u32>& acch, uint32_t curProcEa) {
+    View& v = s_view;
+    constexpr u32 blocked = dBgS_Acch::GROUND_HIT | dBgS_Acch::ROOF_HIT | dBgS_Acch::WATER_IN;
+    if (!v.on || !(v.acchReal & dBgS_Acch::WALL_HIT) || (v.acch0 & dBgS_Acch::WALL_HIT) ||
+        ((v.acch0 | v.acchReal) & blocked) || (u32)acch != v.acchSeen || !hybridLink::split())
+        return;
+    // mCurProc's HD offset is checked in d_a_player_main.h.
+    auto* link = gabi::at<daPy_lk_c>(curProcEa - 0x65F0);
+    const s32 proc = link->mCurProc;
+    if ((proc != 0x24 && proc != 0x27) || link->mDemo.mDemoType ||
+        (proc == 0x24 && link->mProcVar0 != 0))
+        return;
+    for (int i = 0; i < N_CIR; ++i)
+        if (v.cir0[i] || (u32)link->mAcchCir[i].m_flags != v.cirSeen[i])
+            return;
+    v.acchSeen |= dBgS_Acch::WALL_HIT;
+    acch = v.acchSeen;
+    for (int i = 0; i < N_CIR; ++i) {
+        v.cirSeen[i] = v.cirReal[i];
+        link->mAcchCir[i].m_flags = v.cirSeen[i];
+    }
+}
 /* d_a_player_main_04: around the procedure body; returns whether the bit was hidden */
 static inline bool entryHideBegin(be<u32>& acch, uint32_t curProcEa, uint32_t tag) {
 #ifdef LKT60_BGHIT_NEGCTRL
@@ -173,8 +201,10 @@ static inline bool entryHideBegin(be<u32>& acch, uint32_t curProcEa, uint32_t ta
 #endif
     if (t60::dt() == 1.0f || t60::first_step())
         return false;
-    if (!wwhd_t60_latch_pending(entryFrameKey(curProcEa), tag))
+    if (!wwhd_t60_latch_pending(entryFrameKey(curProcEa), tag)) {
+        airWall(acch, curProcEa);
         return false; /* not entered in this frame */
+    }
     if (wwhd_t60_latch_pending(entryStepKey(curProcEa), t60_step_counter()))
         return false; /* entered on this step: the body's first run */
     if (!((uint32_t)acch & (uint32_t)dBgS_Acch::GROUND_HIT))

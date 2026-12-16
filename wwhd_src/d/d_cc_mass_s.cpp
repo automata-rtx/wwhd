@@ -1,5 +1,6 @@
 /* Collision mass manager and camera capsule tests, verified against WWHD. */
 #include "d/d_cc_mass_s.h"
+#include "d/fork_hybrid.h" // FORK
 #include <cmath>
 static f32 l_zero = 0.0;
 static f32 l_negativeInfinity = -1000000000.0;
@@ -123,6 +124,9 @@ void* dCcMassS_MngNative_constructor(void* p) {
 /* 02516C14 */
 void dCcMassS_MngNative::Set(MassCollisionObj* obj, u32 priority) {
     dCcMassS_Obj* o;
+    // FORK: Prepare and the vegetation attack sweep use only the final list.
+    // Cleared midpoint entries must not compete for slots or consume game RNG.
+    if (fork60::enabled() && (!fork60::step() || !t60::tick30())) return;
     s32 count = (s32)mMassObjCount;
     if (count >= 5) {
         for (u32 i = 0; i < 5; i++) {

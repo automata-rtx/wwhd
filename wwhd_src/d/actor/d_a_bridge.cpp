@@ -8,6 +8,7 @@
  * daBridge_Draw is in d_a_bridge_draw.cpp, daBridge_Execute in d_a_bridge_exec.cpp.
  */
 #include "d/actor/d_a_bridge.h"
+#include "d/fork_hybrid.h"
 #include "d/t60_objw.h" /* true60: ride_call_back counts the bridge state once a frame (rule) */
 
 gptr<cXyz> &wind_vec = *gabi::at<gptr<cXyz>>(0x10462944);
@@ -20,6 +21,8 @@ static bridge_class *bridge_class_ctor(bridge_class *);
 
 /* 020DF908 */
 static void ride_call_back(dBgW *bgw, fopAc_ac_c *i_ac, fopAc_ac_c *i_pt) {
+    if (!fork60::step()) // FORK: hang pointers and rider velocity are gameplay writes
+        return;
     bridge_class *i_this = (bridge_class *)i_ac;
     /* true60: the rider writes (plain assignments: speed.y, the Bokoblin's hang
      * fields) run on each of the rider's calls; the bridge's own state (sag, ride timers, wave / swing power) only on the

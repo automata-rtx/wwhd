@@ -1,6 +1,7 @@
 /** Game application framework. */
 #include "f_ap/f_ap_game.h"
 #include "true60.h"
+#include "d/fork_hybrid.h"
 #include "JSystem/JStudio/JST_timeline_t60.h"
 
 static fapGm_HIO_c g_HIO;
@@ -78,11 +79,13 @@ static u32 t60StepIndex = 0;
 /* 025D42EC */
 void fapGm_Execute() {
     // true60 (JST_timeline_t60.h): the cutscene timeline's evaluate-only pass at the start of steps 2..N
-    t60StepIndex = t60::first_step() ? 1u : t60StepIndex + 1u;
-    jst_t60::step_begin(t60StepIndex);
+    if (fork60::step()) { // FORK: a render-only traversal must not age the timeline or actor latches
+        t60StepIndex = t60::first_step() ? 1u : t60StepIndex + 1u;
+        jst_t60::step_begin(t60StepIndex);
+    }
     fpcM_Management(0, fapGm_After);
     // true60 (the 60 Hz counter rule): the step counter for converted code, once per logic step (true60.h)
-    t60_step_counter_advance();
+    if (fork60::step()) t60_step_counter_advance();
     // true60 (the 60 Hz counter rule): g_Counter counts 30 Hz frames (its phase masks are 30 Hz decisions everywhere)
     if (t60::tick30()) {
         cCt_Counter(0);

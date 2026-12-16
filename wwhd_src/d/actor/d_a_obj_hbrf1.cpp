@@ -1,5 +1,6 @@
 /* Wind Temple elevator. GameCube names/layout with verified WWHD semantics. */
 #include "d/actor/d_a_obj_hbrf1.h"
+#include "d/actor/fork_lift.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
 using daObjHbrf1::Act_c;
 const gc_tu_data gc_tu = {.safeString = 0x10029F78};
@@ -268,6 +269,17 @@ void Act_c::daObjHbrf1_down_demo() {
 
 /* 0235189C */
 s32 Act_c::Execute(gptr<Mtx34>* matrix) {
+    // FORK: only travel is continuous. The original switch/demo/arrival code
+    // below still owns the boundary, including the one-shot stop shock.
+    fork60::lift::Step lift{fork60::enabled() && mpBgW.get() && u32(mpBgW->m_id) < 256};
+    if (lift.advance(this, 0.f, [&](fork60::lift::Pose& end) {
+            if (mMode == Mode_UP_DEMO_e || mMode == Mode_DOWN_DEMO_e)
+                end.y = fork60::lift::floorEnd(end.y, home.pos.y, mYOffset, mMode == Mode_UP_DEMO_e);
+        })) {
+        set_mtx();
+        *matrix = &M_tmp_mtx;
+        return TRUE;
+    }
     t60w::Guard<Act_c> t60g(this, t60objw::Logic<Act_c>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
     if (t60g.skip) { /* true60: a step before the tick30 step: the picture only (frame interpolation); the background stays: the
                       * wrapper gets the actor's own mBgMtx (M_tmp_mtx is a static shared by all of them) */
@@ -323,7 +335,10 @@ static s32 Mthd_Create(Act_c* a) { return a->Mthd_Create(); }
 static s32 Mthd_Delete(Act_c* a) { return a->Mthd_Delete(); }
 
 /* 02351AC0 */
-static s32 Mthd_Execute(Act_c* a) { return a->MoveBGExecute(); }
+static s32 Mthd_Execute(Act_c* a) {
+    // FORK: a render pass must not advance even the mesh's previous matrix.
+    return fork60::step() ? a->MoveBGExecute() : TRUE;
+}
 
 /* 02351AC4 */
 static s32 Mthd_Draw(Act_c* a) { return a->Draw_v(); }

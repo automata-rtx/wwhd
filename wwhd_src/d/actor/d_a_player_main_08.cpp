@@ -8,6 +8,7 @@
 #include "d/actor/d_a_player_cutend_t60.h" /* true60 */
 #include "d/actor/d_a_player_t60.h"
 #include "d/actor/d_a_player_weaponthrow_t60.h"
+#include "d/actor/d_a_player_hybrid.h" /* FORK */
 #include "true60.h"
 
 /* true60 (the 30 Hz timer rule, the first-step AI-timer rule order: count and decide on the frame's FIRST
@@ -692,7 +693,7 @@ BOOL daPy_lk_c::procCutExMJ() {
     if (mCutComboCount != 0 && ((mItemTrigger & 2) && m34C5 != 5)) {
         m34C5 = 30;
     }
-    if (speed.y < -gravity) {
+    if (hybridLink::battleThreshold(speed.y < -gravity)) {
         gravity = -1.7f;
     }
     Link08_setFallVoice(this);

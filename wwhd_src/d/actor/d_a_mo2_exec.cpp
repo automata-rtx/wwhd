@@ -9,6 +9,7 @@
  */
 #include "d/actor/d_a_mo2_exec.h"
 #include "d/actor/d_a_mo2_t60.h"
+#include "d/fork_contact.h"
 #include "d/t60_basehold.h" /* true60 */
 #include "d/actor/d_a_mo2_tilt_t60.h" /* frame 72: the ground tilt once per frame */
 #include <cstdlib>
@@ -1023,6 +1024,12 @@ static BOOL daMo2_Execute(mo2_class* i_this) {
     gabi::Local<cXyz> cStack_c4;
     MtxPosition(local_b8, cStack_c4);
     i_this->mCoCyl.SetC(cStack_c4);
+    if (fork60::contact::midpoint() && !i_this->mNoHitTimer &&
+        (i_this->mDamageReaction.mAction == ACTION_JYUNKAI ||
+         i_this->mDamageReaction.mAction == ACTION_FIGHT_RUN ||
+         i_this->mDamageReaction.mAction == ACTION_P_LOST ||
+         i_this->mDamageReaction.mAction == ACTION_HUKKI))
+        fork60::contact::body(fork60::contact::Moblin, &i_this->mCoCyl, &i_this->mDamageReaction.mStts, cStack_c4.get());
     dComIfG_Ccsp_Set(&i_this->mCoCyl);
     Mo2Exec_massSet(&reinterpret_cast<Mo2ExecMassManager*>(dComIfG_Ccsp())->mMass, &i_this->mCoCyl,
                     3);

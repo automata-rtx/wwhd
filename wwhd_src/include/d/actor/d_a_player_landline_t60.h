@@ -34,6 +34,7 @@
 #include "true60.h"
 #include "d/d_bg_s.h"
 #include "d/actor/d_a_player_posadd_t60.h"
+#include "d/actor/d_a_player_contact_hybrid.h"
 #include "d/actor/d_a_player_freezeanm_t60.h" /* (main_04 reads it through this header) */
 #include <cstdlib>
 #include <cstring>
@@ -66,6 +67,8 @@ struct Rec {
     uint32_t hist0;   /* the frame-start check's GROUND_FIND / LANDING / AWAY bits */
     uint8_t pla0[0x14]; /* the frame-start ground plane (dBgS_Acch m_pla) */
     bool hist0Valid;
+    const be<s32>* airProc; // FORK: detect a catch before reusing a fall
+    bool knockback;
 };
 static Rec s_rec;
 
@@ -154,6 +157,14 @@ static inline void frameStart(P* py, uint32_t tag, bool heavy /* checkHeavyState
         return;
     Rec& r = s_rec;
     r.tag = tag;
+    r.airProc = nullptr;
+    r.knockback = false;
+    if (hybridLink::split()) {
+        const s32 proc = py->mCurProc;
+        if (proc == 0x24 || proc == 0x27)
+            r.airProc = &py->mCurProc;
+        r.knockback = proc == 0x68 && py->mProcVar0 == 0 && hybridLink::freeKnockback(py);
+    }
     ld3(r.p0, py->current.pos);
     f32 sy;
     if (heavy) {
@@ -210,6 +221,17 @@ static inline void bodyPos(uint32_t x, uint32_t y, uint32_t z, uint32_t tag) {
     Rec& r = s_rec;
     if (t60::dt() == 1.0f || !r.valid || r.tag != tag || !t60::tick30() || t60::first_step())
         return;
+    if (r.airProc && hybridLink::split()) {
+        // A hang, ladder or climb catch places Link at the wall. Don't
+        // subtract its push or put the falling segment back over that set.
+        const s32 proc = *r.airProc;
+        if (proc == 0x2B || proc == 0x39 || proc == 0x3C || proc == 0x3F) {
+            r.valid = false;
+            g_lkT60BgLast.on = false;
+            g_lkT60BgK[0] = g_lkT60BgK[1] = 0.0;
+            return;
+        }
+    }
     r.setHold = r.set && x == r.p0[0] && y == r.p0[1] && z == r.p0[2];
 }
 
@@ -380,6 +402,12 @@ static inline bool begin(uint32_t acf, cXyz& oldPos, cXyz& pos, uint32_t tag, bo
     }
     if (!t60::tick30())
         return false;
+    // A fast descending knockback can clip the midpoint line without
+    // setting GROUND_HIT. Sweep the original chord as for a landing, with
+    // the full fall speed. Don't claim a ground contact for carrySkip.
+    if (r.knockback && r.air && r.sy < 0.0f && !r.set && !r.water &&
+        (acf & dBgS_Acch::LINE_CHECK_HIT) && !(acf & dBgS_Acch::ROOF_HIT) && hybridLink::split())
+        r.landed = true;
     /* (widened) a grounded frame without a push; not in / on water: there the frame's y does not follow
      * the gravity fall r.sy (oq frame 246, Link rising out of the water at +6 / frame: A 277.2, the form's 274.2) */
     const bool lkSegAll = g_lkT60WallSegAll && !r.air && !r.water && !r.set; /* (a position-set frame: its own segment) */

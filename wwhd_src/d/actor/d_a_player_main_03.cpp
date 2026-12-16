@@ -26,6 +26,8 @@
 #include "d/actor/d_a_player_stepsoffset_t60.h"
 #include "d/actor/d_a_player_footbg_t60.h"
 #include "d/actor/d_a_player_posadd_t60.h"
+#include "d/actor/d_a_player_hybrid.h" /* FORK */
+#include "d/fork_contact.h"
 #include "d/actor/d_a_player_cohold_t60.h" /* true60 */
 #include "d/actor/d_a_player_swimrise_t60.h"
 #include "d/actor/d_a_player_footga_t60.h"
@@ -4864,7 +4866,8 @@ void daPy_lk_c::posMoveFromFootPos() {
     if (s_forkHopPlayer == this) s_forkHopPlayer = nullptr;
     const f32 verticalDt = forkLaunch ? 1.0f : dt;
     /* true60: gravity per step x dt (the fall-speed limit stays a speed) */
-    if (checkHeavyStateOn()) {
+    const bool weighted = checkHeavyStateOn();
+    if (weighted) {
         f32 lim = maxFallSpeed * 1.5f;
         sy = verticalDt != 1.0f ? (f32)(speed.y + gravity * 2.25f * verticalDt) : gabi::fmadds(gravity, 2.25f, speed.y);
         speed.y = sy;
@@ -4881,7 +4884,12 @@ void daPy_lk_c::posMoveFromFootPos() {
             speed.y = sy;
         }
     }
-    if (!(sy > 0.0f) && oldY > 0.0f) {
+    // FORK: a crossing on the second half of a free arc measures fall
+    // damage from the frame's starting height, before either half moved.
+    static hybridLink::Flight flight{};
+    const bool splitFlight = verticalDt == 0.5f && gravity < 0.0f && hybridLink::split();
+    if (!splitFlight) flight.actor = nullptr;
+    if (!splitFlight && !(sy > 0.0f) && oldY > 0.0f) {
         mFallStartY = current.pos.y;
     }
     if (dt != 1.0f) {
@@ -4897,9 +4905,18 @@ void daPy_lk_c::posMoveFromFootPos() {
         if (rise != 0.0f) {
             dvy = dvy + rise;
         }
-        const double v[3] = {(double)(f32)(mv->x * dt),
+        double v[3] = {(double)(f32)(mv->x * dt),
                              lkT60_swimRiseAdd((double)(f32)(mv->y * verticalDt + dvy * (1.0f - verticalDt) * 0.5f), mv == &speed),
                              (double)(f32)(mv->z * dt)};
+        if (splitFlight) {
+            f32 base = p[1];
+            if (mv != &speed || rise != 0.0f || speed.y != sy) {
+                flight.actor = nullptr;
+            } else if (flight.advance(this, p[1], oldY, gravity, maxFallSpeed, weighted, sy, v[1], base)) {
+                speed.y = sy;
+            }
+            if (!(sy > 0.0f) && oldY > 0.0f) mFallStartY = base;
+        }
         f32 q[3];
         /* true60 (d_a_player_posadd_t60.h): the step's speed as a whole frame's move, for the tick30 step */
         const double vf[3] = {(double)(f32)mv->x, 0.0, (double)(f32)mv->z};
@@ -5062,7 +5079,7 @@ template <class V>
 static inline void lk_ccMoveStep(V* cc, f32 dt) {
     const bool fresh = (f32)cc->x != 0.0f || (f32)cc->y != 0.0f || (f32)cc->z != 0.0f;
     const bool held = s_lkCcHold[0] != 0.0f || s_lkCcHold[1] != 0.0f || s_lkCcHold[2] != 0.0f;
-    if (t60::first_step() || (fresh && !held && lkT60_ccLateFreshNc())) { /* true60 (d_a_player_posadd_t60.h) */
+    if (t60::first_step() || (fresh && !held && lkT60_ccLateFreshNc() && !fork60::contact::active())) {
         s_lkCcHold[0] = cc->x;
         s_lkCcHold[1] = cc->y;
         s_lkCcHold[2] = cc->z;
@@ -5164,6 +5181,15 @@ void daPy_lk_c::posMove() {
         bool ccDone = false;
         if (dt != 1.0f) {
             lk_ccMoveStep(&mStts.m_cc_move, dt);
+            // FORK: ordinary wait, locomotion, targeting and turns only.
+            if (fork60::contact::midpoint() &&
+                ((mCurProc >= 4 && mCurProc <= 9) || mCurProc == 0x17 || mCurProc == 0x18))
+                fork60::contact::body(fork60::contact::Link, &mCyl, &mStts, &current.pos);
+            const auto extra = fork60::contact::extra(gabi::ea(&mStts), mStts.m_cc_move.x, mStts.m_cc_move.z);
+            if (extra.x || extra.z) {
+                mStts.m_cc_move.x = (f32)mStts.m_cc_move.x + extra.x;
+                mStts.m_cc_move.z = (f32)mStts.m_cc_move.z + extra.z;
+            }
             /* true60 (co push, d_a_player_posadd_t60.h): the push enters the frame's exact shadow; the
              * tick30 step rounds as A's two adds (own move, then push) */
             const f32 p[3] = {current.pos.x, current.pos.y, current.pos.z};

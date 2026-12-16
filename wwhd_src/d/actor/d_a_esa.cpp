@@ -10,6 +10,7 @@
 #include "gc_api/f_op/f_op_actor_mng.h"
 #include "gc_api/f_pc/f_pc.h"
 #include "d/actor/d_a_esa_t60.h" /* true60 (t60conv): step helpers */
+#include "d/actor/d_a_projectile_hybrid.h" /* FORK */
 
 #define ESA_VTBL 0x1000E604        /* esa_class vtable (HD virtual destructor) */
 #define SAFESTRING_VTBL 0x1000E54C /* this TU's sead::SafeString vtable */
@@ -118,10 +119,14 @@ static inline void bg_check(esa_class* i_this, const cXyz* frameStart) {
     /* true60: the wall check is the original's per-frame decision: on the
      * tick30 step from the frame-start position (latched on the first step) over the whole frame's move; the earlier
      * steps neither check nor clear fopAcStts_UNK4000 (the bit stays as the frame began). dt 1: old.pos, every step. */
-    const bool wallStep = !t60c::on() || t60c::end();
+    // FORK: sweep actual midpoint travel. Leave the 1.5x lookahead
+    // and the slow-motion status decision on the original boundary.
+    const bool split = hybridProjectile::split();
+    const bool early = split && t60::first_step();
+    const bool wallStep = split ? !t60c::marked(hybridProjectile::baitWallSite, i_this) : t60c::end();
     const cXyz* from = t60c::on() ? frameStart : &i_this->old.pos;
     cXyz_mi(&i_this->current.pos, &sp5C, from);
-    cXyz_ml(&sp5C, &spE0, 1.5f);
+    cXyz_ml(&sp5C, &spE0, early ? 1.0f : 1.5f);
     cXyz_pl(from, &spD4, &spE0);
     sp50.copy(spD4);
     sp50.y = from->y;
@@ -131,6 +136,8 @@ static inline void bg_check(esa_class* i_this, const cXyz* frameStart) {
     } else if (std_sqrtf(PSVECSquareMag(&spEC)) > 1.0f) {
         dBgS_LinChk_Set(&linChk, const_cast<cXyz*>(from), &sp50, i_this);
         if (cBgS_LineCross(dComIfG_Bgsp(), &linChk)) {
+            if (early)
+                t60c::mark(hybridProjectile::baitWallSite, i_this);
             i_this->current.angle.y -= 0x8000;
             i_this->current.pos.x = from->x;
             i_this->current.pos.z = from->z;
@@ -145,7 +152,7 @@ static inline void bg_check(esa_class* i_this, const cXyz* frameStart) {
             i_this->speed.x = sp60.x;
             i_this->speed.z = sp60.z;
         }
-    } else {
+    } else if (!early) {
         i_this->actor_status &= ~static_cast<u32>(
             fopAcStts_UNK4000_e); /* cLib_offBit(actor_status, fopAcStts_UNK4000_e) */
     }
@@ -185,6 +192,7 @@ static inline void esa_setRipple(esa_class* i_this) {
 // HD: esa_1_move and bg_check inlined
 /* 021300C4 */
 static BOOL daEsa_Execute(esa_class* i_this) {
+    if (!fork60::step()) return true;
     cXyz frameStart; /* true60: the frame-start position (bg_check's wall check), held over the frame's steps */
     esa60_frameStart(i_this, &frameStart);
     for (int i = 0; i < 2; i++) {
@@ -246,11 +254,23 @@ static BOOL daEsa_Execute(esa_class* i_this) {
             }
         }
         f32 sy = i_this->speed.y;
-        i_this->current.pos.x = i_this->current.pos.x + t60c::step(i_this->speed.x); /* true60 (hand): v x dt */
+        const bool splitFlight = hybridProjectile::split();
+        if (splitFlight && t60::first_step()) t60c::unmark(hybridProjectile::baitWallSite, i_this);
+        const bool reflected = splitFlight && t60c::marked(hybridProjectile::baitWallSite, i_this);
+        const f32 x = splitFlight ? f32(i_this->current.pos.x) : 0.f;
+        const f32 y = splitFlight ? f32(i_this->current.pos.y) : 0.f;
+        const f32 z = splitFlight ? f32(i_this->current.pos.z) : 0.f;
+        if (!reflected) i_this->current.pos.x = i_this->current.pos.x + t60c::step(i_this->speed.x);
         i_this->current.pos.y = i_this->current.pos.y + esa60_fall(sy, 3.0f); /* true60 (hand): exact arc */
-        i_this->current.pos.z = i_this->current.pos.z + t60c::step(i_this->speed.z); /* true60 (hand): v x dt */
+        if (!reflected) i_this->current.pos.z = i_this->current.pos.z + t60c::step(i_this->speed.z);
         i_this->speed.y = sy - t60c::step(3.0f); /* true60 (hand): gravity x dt */
+        // FORK: finish the throw before the frame's wall sweep.
+        if (splitFlight) {
+            if (!reflected) hybridProjectile::finish(i_this, x, z, i_this->current.pos, i_this->speed);
+            hybridProjectile::baitHeight(i_this, y, sy);
+        }
         bg_check(i_this, &frameStart);
+        if (splitFlight) hybridProjectile::baitContact(i_this);
     } else if (act == 3) {
         /* HD: no mRippleCb.remove(); bobs on the water or at the water height */
         if (esaEventStartCheck(dComIfGp_getPEvtManager(), "SO_ESA_XY")) {

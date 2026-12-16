@@ -7,6 +7,7 @@
  */
 #include "d/actor/d_a_npc_p2_exec.h"
 #include "d/t60_npc.h" /* true60: the NPC form, the whole frame on the tick30 step (the whole-frame form rule) */
+#include "d/actor/fork_npc.h"
 
 // HD: animation data and morph values are refreshed in place; the harness checks these initializers.
 static s8 l_anm_tbl[3][24] = {
@@ -257,8 +258,17 @@ void daNpc_P2_c::lookBack() {
 /* 022BB228 */
 BOOL daNpc_P2_c::_execute() {
     t60w::Guard<daNpc_P2_c> t60g(this, t60npc::Logic<daNpc_P2_c>::kOps); /* true60: whole frame on tick30, end at every return */
-    if (t60g.skip) /* true60: a step before the tick30 step: no logic (picture: frame interpolation) */
+    if (t60g.skip) {
+        // Only established goal approaches (9/10 in p2_act). mbInEvent can
+        // outlive cutProc, so use the live event mode and route's look target.
+        if (hybridNpc::midpoint() && !p2_event_getMode() &&
+            mType == TYPE_P2B_e && mAction.f == P2_intro_action && mActionStatus > 0 &&
+            !mbRopeHang && !mbTalk && !mOrder && mAnm == 4 && speedF == 0.0f &&
+            ((mMode == 9 && mLookPos.z == -2715.0f) || (mMode == 10 && mLookPos.z == -3380.0f)))
+            hybridNpc::advance(this, mMode == 9 ? -2915.0f : -3130.0f);
         return TRUE;
+    }
+    const auto* walk = hybridNpc::decide(this);
     dNpc_HIO_p2* n = &p2_child(mType)->mNpc;
     m_jnt.setParam(n->mMaxBackboneX, n->mMaxBackboneY, n->mMinBackboneX, n->mMinBackboneY, n->mMaxHeadX, n->mMaxHeadY,
                    n->mMinHeadX, n->mMinHeadY, n->mMaxTurnStep);
@@ -307,8 +317,7 @@ BOOL daNpc_P2_c::_execute() {
     eventOrder();
     setAnm();
     setTexAnm();
-    fopAcM_posMoveF(this, &mStts.m_cc_move);
-    mObjAcch.CrrPos(dComIfG_Bgsp());
+    hybridNpc::move(this, walk);
     tevStr.mRoomNo = P2_getRoomId(dComIfG_Bgsp(), &mObjAcch.m_gnd);
     tevStr.mEnvrIdxOverride = P2_getPolyColor(dComIfG_Bgsp(), &mObjAcch.m_gnd);
     t60g.model = true; /* true60: the frame reached its model step */

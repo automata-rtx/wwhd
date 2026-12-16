@@ -8,6 +8,7 @@
  * cking.rpx. "HD:" marks where WWHD's code differs from the GameCube source.
  */
 #include "d/actor/d_a_bridge.h"
+#include "d/fork_hybrid.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
 
 /* functions of d_a_bridge.cpp, called by address */
@@ -584,6 +585,10 @@ static inline void side_rope_segment(bridge_class *i_this, br_s *pBr, int line, 
 
 /* 020E11E8 */
 BOOL daBridge_Execute(bridge_class *i_this) {
+    // FORK: keep the wind solve, rope cuts and CopyBackVtx/Move together
+    // on tick30. Even one extra vertex copy loses the rider's old triangle.
+    if (!fork60::step())
+        return TRUE;
     t60w::Guard<bridge_class> t60g(i_this, t60objw::Logic<bridge_class>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
     if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
         return TRUE;

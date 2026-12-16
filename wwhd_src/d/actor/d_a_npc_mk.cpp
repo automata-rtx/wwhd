@@ -7,6 +7,7 @@
  * cking.rpx. "HD:" marks where WWHD's code differs from the GameCube source.
  */
 #include "d/actor/d_a_npc_mk.h"
+#include "d/actor/fork_npc.h"
 #include "d/t60_npc.h" /* true60: the NPC form, the whole frame on the tick30 step (the whole-frame form rule) */
 
 const gc_tu_data gc_tu = {
@@ -1520,8 +1521,14 @@ BOOL daNpc_Mk_c::_draw() {
 /* 02296A9C */
 BOOL daNpc_Mk_c::_execute() {
     t60w::Guard<daNpc_Mk_c> t60g(this, t60npc::Logic<daNpc_Mk_c>::kOps); /* true60: whole frame on tick30, end at every return */
-    if (t60g.skip) /* true60: a step before the tick30 step: no logic (picture: frame interpolation) */
+    if (t60g.skip) {
+        if (hybridNpc::midpoint() && !gabi::load<u8>(dComIfGp_ea() + 0x5292) &&
+            mActionStatus == ACTION_ONGOING && (mState == STATE_VISIT || mState == STATE_RUNAWAY) &&
+            !(mFlags & 0x51) && (mAnmIdx == 4 || mAnmIdx == 5))
+            hybridNpc::advance(this);
         return TRUE;
+    }
+    const auto* walk = hybridNpc::decide(this);
     m_jnt.setParam(0, 7000, 0, -7000, 8000, 9000, -2000, -9000, 1000);
     playTexPatternAnm();
     // HD: the walk and run animations play at a rate following the speed (at least 1.0)
@@ -1558,8 +1565,7 @@ BOOL daNpc_Mk_c::_execute() {
     clrFlag(0x80);
     mMtrlSndId = 0;
     if (!chkFlag(0x10)) {
-        fopAcM_posMoveF(this, &mStts.m_cc_move); /* mStts.GetCCMoveP() */
-        mObjAcch.CrrPos(dComIfG_Bgsp());
+        hybridNpc::move(this, walk);
         void* gnd = static_cast<cBgS_PolyInfo*>(&mObjAcch.m_gnd); /* mObjAcch.m_gnd */
         if (mObjAcch.ChkGroundHit()) {
             clrFlag(0x40);

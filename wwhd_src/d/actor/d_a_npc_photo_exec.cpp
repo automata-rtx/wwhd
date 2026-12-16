@@ -8,6 +8,7 @@
  */
 #include "d/actor/d_a_npc_photo.h"
 #include "d/t60_npc.h" /* true60: the NPC form, the whole frame on the tick30 step (the whole-frame form rule) */
+#include "d/actor/fork_npc.h"
 
 /* 022CCD4C */
 void daNpcPhoto_c::chkAttention() {
@@ -237,8 +238,13 @@ void daNpcPhoto_c::lookBack() {
 /* 022CF17C */
 bool daNpcPhoto_c::_execute() {
     t60w::Guard<daNpcPhoto_c> t60g(this, t60npc::Logic<daNpcPhoto_c>::kOps); /* true60: whole frame on tick30, end at every return */
-    if (t60g.skip) /* true60: a step before the tick30 step: no logic (picture: frame interpolation) */
+    if (t60g.skip) {
+        if (hybridNpc::midpoint() && !dComIfGp_event_runCheck() &&
+            mExecuteMode == 2 && !mTalking)
+            hybridNpc::advance(this);
         return false;
+    }
+    const auto* walk = hybridNpc::decide(this);
     NpcDatStruct& dat = l_npc_dat;
     m_jnt.setParam(dat.mMaxBackboneX, dat.mMaxBackboneY, dat.mMinBackboneX, dat.mMinBackboneY, dat.mMaxHeadX, dat.mMaxHeadY,
                    dat.mMinHeadX, dat.mMinHeadY, dat.mMaxTurnStep);
@@ -267,8 +273,7 @@ bool daNpcPhoto_c::_execute() {
     } else {
         cLib_chaseF(&speedF, mTargetSpeed, 0.5f);
     }
-    fopAcM_posMoveF(this, &mStts.m_cc_move); /* mStts.GetCCMoveP() */
-    mObjAcch.CrrPos(dComIfG_Bgsp());
+    hybridNpc::move(this, walk);
     gabi::Local<cXyz> center;
     cXyz_pl(&current.pos, center.get(), &mCylOffset);
     setCollision(&mCyl, center.get(), mCylR, 150.0f);

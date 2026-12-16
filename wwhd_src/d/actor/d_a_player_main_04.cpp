@@ -82,6 +82,7 @@ static const be<u16>* const aura_model_joint = gabi::at<be<u16>>(0x10035AA0);
 #include "d/actor/d_a_player_hammer_t60.h"
 #include "d/actor/d_a_player_lavarel_t60.h" /* true60 */
 #include "d/t60_whole_carrier.h"
+#include "d/actor/fork_lift_carrier.h"
 
 /* FORK (docs/fork/hfr-play-issues.md, round 4): the baton's note flag (daPyRFlg0_TACT_INPUT, set by procTactWait's
  * judge on the frame's first step) held over the frame's later steps. execute clears mResetFlg0 on every step, so the
@@ -177,9 +178,23 @@ static inline bool lk_t60FirstExec() { return t60::dt() == 1.0f || t60::first_st
  * taken at the start of the frame's first later-step execute (before that step's own changes); its body is held over
  * the frame's later steps while it stays the current procedure. Host state of this unit only (the dispatch's). */
 static struct { uint32_t tag; int32_t proc; bool valid; } s_lkT60ProcHold;
+static inline bool lk_hybridPhysicalCarrier(fopAc_ac_c* carrier) {
+    if (!carrier || fork60::mode() != 1 || t60::dt() != .5f || t60::steps() != 2)
+        return false;
+    const u32 actor = gabi::ea(carrier);
+    const s16 profile = gabi::load<s16>(actor + 0x0E);
+    return fork60::lift::stepping(actor) ||
+           ((profile == 0x78 || profile == 0x7B) && !t60wc::isWhole(actor) &&
+            !t60_held(gabi::load<u32>(actor + 4)));
+}
+
 /* true60: the carrier Link rides (the ship, a moving background's actor) runs at 30 Hz: not in the rate
  * gate's converted table (t60_converted), or unknown (null) */
 static inline bool lk_t60CarrierUnconverted(fopAc_ac_c* carrier) {
+    // FORK: an observed physical lift step supersedes a persistent whole
+    // marker from before the mode switch. Keep the ordinary fallback otherwise.
+    if (carrier && fork60::lift::stepping(gabi::ea(carrier)))
+        return false;
     /* (extension, d/t60_whole_carrier.h): a converted carrier in the whole form moves
      * once a 30 Hz frame like an unconverted one (pair), also in a frame it does not execute (culled;
      * nestP1: t60wc::isWhole) */
@@ -4626,14 +4641,21 @@ BOOL daPy_lk_c::execute() {
     if (mCurProc != LinkUpdateConstants::daPyProc_HOOKSHOT_FLY_e /* daPyProc_HOOKSHOT_FLY_e */ && !(dComIfGp_getPlayerStatus0() & LinkPoseConstants::daPyStts0_SHIP_RIDE_e) &&
         !(mModeFlg & (LinkUpdateConstants::ModeFlg_ROPE | LinkUpdateConstants::ModeFlg_CLIMB | LinkUpdateConstants::ModeFlg_LADDER)) && mCurProc != LinkUpdateConstants::daPyProc_DEMO_TOOL_e && mAcch.m_ground_h != -1000000000.0f &&
         !(mNoResetFlg0 & (daPyFlg0_UNK20000000 | daPyFlg0_UNK80000000)) && LinkUpdateApi::ChkPolySafe(dComIfG_Bgsp(), static_cast<cBgS_PolyInfo*>(&mAcch.m_gnd)) &&
-        LinkPoseApi::ChkMoveBG(dComIfG_Bgsp(), static_cast<cBgS_PolyInfo*>(&mAcch.m_gnd)) &&
-        !lkT60Land::carrySkip(lkT60_frameTag()) /* true60 (d_a_player_landline_t60.h) */) {
-        u32 bgs = gabi::ea(dComIfG_Bgsp());
-        lkT60Carry::mark(current.pos, shape_angle.y); /* true60: picture only */
-        LinkUpdateApi::MoveBgCrrPos(gabi::at<dBgS>(bgs), static_cast<cBgS_PolyInfo*>(&mAcch.m_gnd), (mAcch.m_flags >> 5) & 1, &current.pos, &current.angle, &shape_angle);
-        lkT60Carry::report(gabi::ea(this), current.pos, shape_angle.y);
-        bgs = gabi::ea(dComIfG_Bgsp());
-        LinkUpdateApi::MoveBgCrrPos(gabi::at<dBgS>(bgs), static_cast<cBgS_PolyInfo*>(&mAcch.m_gnd), (mAcch.m_flags >> 5) & 1, &old.pos, 0, 0);
+        LinkPoseApi::ChkMoveBG(dComIfG_Bgsp(), static_cast<cBgS_PolyInfo*>(&mAcch.m_gnd))) {
+        // A midpoint landing on a physical mesh owns the next half of
+        // its travel. Whole-frame floors retain the landing suppression.
+        const bool physicalCarry = fork60::enabled() && mAcch.ChkGroundHit() &&
+            lk_hybridPhysicalCarrier(LinkPoseApi::GetActorPointer(dComIfG_Bgsp(), (u32)mAcch.m_gnd.mBgIndex));
+        if (physicalCarry || !lkT60Land::carrySkip(lkT60_frameTag())) {
+            u32 bgs = gabi::ea(dComIfG_Bgsp());
+            lkT60Carry::mark(current.pos, shape_angle.y);
+            LinkUpdateApi::MoveBgCrrPos(gabi::at<dBgS>(bgs), static_cast<cBgS_PolyInfo*>(&mAcch.m_gnd),
+                (mAcch.m_flags >> 5) & 1, &current.pos, &current.angle, &shape_angle);
+            lkT60Carry::report(gabi::ea(this), current.pos, shape_angle.y, physicalCarry);
+            bgs = gabi::ea(dComIfG_Bgsp());
+            LinkUpdateApi::MoveBgCrrPos(gabi::at<dBgS>(bgs), static_cast<cBgS_PolyInfo*>(&mAcch.m_gnd),
+                (mAcch.m_flags >> 5) & 1, &old.pos, 0, 0);
+        }
     }
     /* true60: on a moving background or the ship, an unconverted carrier moves Link once per 30 Hz frame:
      * from the next frame on he runs with it (tick30 step only, drawn interpolated like it). Asked on frames of N steps
@@ -4642,7 +4664,8 @@ BOOL daPy_lk_c::execute() {
      * Link (rule 14, same step), no coupling to hold; a carrier whose actor is unknown counts as unconverted. */
     if (t60::steps() > 1 && (((dComIfGp_getPlayerStatus0() & LinkPoseConstants::daPyStts0_SHIP_RIDE_e) &&
                               lk_t60CarrierUnconverted(dComIfGp_getShipActor())) ||
-        (mAcch.m_ground_h != -1000000000.0f && LinkUpdateApi::ChkPolySafe(dComIfG_Bgsp(), static_cast<cBgS_PolyInfo*>(&mAcch.m_gnd)) &&
+        ((!fork60::enabled() || mAcch.ChkGroundHit()) && mAcch.m_ground_h != -1000000000.0f &&
+         LinkUpdateApi::ChkPolySafe(dComIfG_Bgsp(), static_cast<cBgS_PolyInfo*>(&mAcch.m_gnd)) &&
          LinkPoseApi::ChkMoveBG(dComIfG_Bgsp(), static_cast<cBgS_PolyInfo*>(&mAcch.m_gnd)) &&
          lk_t60CarrierUnconverted(LinkPoseApi::GetActorPointer(dComIfG_Bgsp(), (u32)mAcch.m_gnd.mBgIndex))))) {
         t60_hold30_request(gabi::load<u32>(b + 4) /* base.mBsPcId */);

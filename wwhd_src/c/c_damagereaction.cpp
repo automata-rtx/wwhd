@@ -2,6 +2,7 @@
  * Complete fourteen-entry HD inventory 020402C8..0204698C. */
 #include "c/c_damagereaction.h"
 #include "true60.h"
+#include "d/fork_contact.h"
 #include "c/c_damagereaction_facedown_t60.h" /* frame 72: the face-down flag once per frame */
 #include "c/c_damagereaction_carrier_t60.h" /* rider rule: hold on a 30 Hz carrier */
 #include "c/c_damagereaction_bounce_t60.h" /* the landing bounce once per frame */
@@ -255,7 +256,7 @@ static void t60dr_push_step(const cXyz* cc, f32 out[3], f32* whole = nullptr) {
     bool fresh = x != 0.0f || y != 0.0f || z != 0.0f;
     bool held = known && (e->held[0] != 0.0f || e->held[1] != 0.0f || e->held[2] != 0.0f);
     /* true60 (c_damagereaction_push_t60.h): a later step's push is an in-between Move's (A: next frame) */
-    if (!known || t60::first_step() || (fresh && !held && t60drPush::takeLate())) {
+    if (!known || t60::first_step() || (fresh && !held && t60drPush::takeLate() && !fork60::contact::active())) {
         e->frame = frame;
         e->held[0] = x, e->held[1] = y, e->held[2] = z;
     }
@@ -1732,6 +1733,15 @@ static s32 dr_damage_set(u32 address) {
                     f32 push[3];
                     if (dt != 1.0f) {
                         t60dr_push_step(pStts->GetCCMoveP(), push, t60PosHeld);
+                        // FORK: the compensated write rebuilds the whole frame
+                        // from t60PosHeld. Include the new displacement once there too.
+                        const auto extra = fork60::contact::extra(gabi::ea(pStts), push[0], push[2]);
+                        if (extra.x || extra.z) {
+                            push[0] += extra.x;
+                            push[2] += extra.z;
+                            t60PosHeld[0] += extra.x;
+                            t60PosHeld[2] += extra.z;
+                        }
                         moveX = push[0];
                         t60PosPush = true;
                     }

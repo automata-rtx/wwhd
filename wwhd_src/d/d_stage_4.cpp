@@ -3,6 +3,7 @@
  * and sky boxes are skipped in GTower and Hyrule. Lighting slots use the HD layout.
  */
 #include "d/d_stage.h"
+#include "d/fork_hybrid.h" // FORK
 #include "sead/ElementAt.h"
 
 /* StageLifecycleAPI::dComIfGp_setNextStage(name, point, roomNo, layer, speed, mode, enable, wipe); the registers as the callers set them */
@@ -574,7 +575,9 @@ static void dStage_roomControl_c_checkDrawArea(u32 self) {
     }
     u32 darkOn = w & 1;
     if (darkOn) target = l_darkStatus.mEntries[dark].mEnvAlpha;
-    StageLifecycleAPI::cLib_chaseUC(gabi::ea(&dStage_roomControlStatics::mDarkRatio), target, 8);
+    // FORK: two half increments in gameplay, one original increment in fallback.
+    const u32 amount = fork60::enabled() && t60::steps() == 2 ? 4 : 8;
+    StageLifecycleAPI::cLib_chaseUC(gabi::ea(&dStage_roomControlStatics::mDarkRatio), target, amount);
     u32 r = dStage_roomControlStatics::mDarkRatio;
     if (r == 0xFF) return;
     f32 ratio = (f32)r * l_darkRatioScale; /* 1/128 */

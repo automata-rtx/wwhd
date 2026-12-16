@@ -1,6 +1,10 @@
 /* Collision manager. GameCube class/field names with verified HD arithmetic, virtual-call
  * ordering and explicit stack ABI. */
 #include "d/d_cc_s.h"
+#include "d/fork_contact.h"
+#if defined(GABI_GAME_BUILD) && GABI_T60
+#include "d/fork_contact_server.h"
+#endif
 namespace gc_tu {
 static constexpr u32 headerState = 0x1046F000;
 static constexpr u32 runtimeObjects = 0x101D57DC;
@@ -121,6 +125,12 @@ bool dCcS::ChkAtTgHitAfterCross(u32 setAt, u32 setTg, dCcD_GObjInf* atInf, dCcD_
 void dCcS::SetCoGObjInf(u32 co1Set, u32 co2Set, dCcD_GObjInf* co1Obj, dCcD_GObjInf* co2Obj,
                         cCcD_Stts* co1Stts, cCcD_Stts* co2Stts, dCcD_GStts* co1GStts) {
     dCcD_GStts* co2GStts = stackArgsHD()->tgSttsAsGSttsHD();
+#if defined(GABI_GAME_BUILD) && GABI_T60
+    if (!t60::tick30() && fork60::contact::active()) {
+        fork60::contact::hit(co1Obj, co2Obj);
+        fork60::contact::hit(co2Obj, co1Obj);
+    }
+#endif
     if (co1Set) {
         co1Obj->mGObjCo.mAc = nullptr; /* SetCoHitApid: actor cache cleared */
         co1Obj->mGObjCo.mApid = co2Stts->m_apid;
@@ -181,6 +191,10 @@ s32 dCcS::GetRank(u32 weight) {
 // HD: retain fused sums and unordered comparisons on the original PPC path.
 /* 02517828 */
 void dCcS::SetPosCorrect(cCcD_Obj* obj1, cXyz* ppos1, cCcD_Obj* obj2, cXyz* ppos2, f32 cross_len) {
+#if defined(GABI_GAME_BUILD) && GABI_T60
+    if (t60::tick30() && fork60::contact::active() && obj1->mStts && obj2->mStts)
+        cross_len = fork60::contact::credit(obj1, ppos1, obj2, ppos2, cross_len);
+#endif
     if (obj1->mObjCo.mSPrm & cCcD_CoSPrm_NoCrr_e)
         return; /* ChkCoNoCrr */
     if (obj2->mObjCo.mSPrm & cCcD_CoSPrm_NoCrr_e)
@@ -497,7 +511,12 @@ bool dCcS::ChkCamera(cXyz* start, cXyz* end, f32 radius, fopAc_ac_c* ac1, fopAc_
 }
 
 /* 02518B24 */
-void dCcS::MoveAfterCheck() {}
+void dCcS::MoveAfterCheck() {
+#if defined(GABI_GAME_BUILD) && GABI_T60
+    if (!t60::tick30() && fork60::contact::active())
+        fork60::contact::solve(this, rank_tbl);
+#endif
+}
 
 /* 02518798 */
 void dCcS::Move() { cCcS::Move(); }

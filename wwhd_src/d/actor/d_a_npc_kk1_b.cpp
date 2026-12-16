@@ -10,6 +10,7 @@
 #define SAFESTRING_VTBL 0x1001C250 // HD: this translation unit's sead::SafeString vtable.
 #include "d/actor/d_a_npc_kk1_b.h"
 #include "d/t60_npc.h" /* true60: the NPC form, the whole frame on the tick30 step (the whole-frame form rule) */
+#include "d/actor/fork_npc.h"
 
 static constexpr u32 kk1PlayerEventFlag = 0x08000000;
 
@@ -749,8 +750,13 @@ BOOL daNpc_Kk1_c::_draw() {
 /* 0226E99C */
 BOOL daNpc_Kk1_c::_execute() {
     t60w::Guard<daNpc_Kk1_c> t60g(this, t60npc::Logic<daNpc_Kk1_c>::kOps); /* true60: whole frame on tick30, end at every return */
-    if (t60g.skip) /* true60: a step before the tick30 step: no logic (picture: frame interpolation) */
+    if (t60g.skip) {
+        if (hybridNpc::midpoint() && !dComIfGp_event_runCheck() &&
+            mHomeInitialized && !mDemoSuspend && mActionState == 3 && !mTalkRequested)
+            hybridNpc::advance(this);
         return TRUE;
+    }
+    const auto* walk = hybridNpc::decide(this);
     Kk1EventState& state = kk1Event(this);
     if (state.mHomeInitialized == 0) {
         copyPositionWords(&state.mHomePos, &current.pos);
@@ -775,8 +781,7 @@ BOOL daNpc_Kk1_c::_execute() {
         }
         state.mFrameFlags = 0;
         lookBack();
-        fopAcM_posMoveF(this, &mStts.m_cc_move); /* mStts.GetCCMoveP() */
-        mObjAcch.CrrPos(dComIfG_Bgsp());
+        hybridNpc::move(this, walk);
         play_animation();
         eventOrder();
     } else {

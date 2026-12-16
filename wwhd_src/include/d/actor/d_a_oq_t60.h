@@ -201,6 +201,11 @@ static inline void oq_t60_delete(oq_class* i) {
 #endif
     fopAcM_delete(i);
 }
+// FORK: another cause of death must not play a second impact before
+// the deferred deletion has drained at the end of the rock's last move.
+static inline bool oq_t60_delete_pending(oq_class* i) {
+    return wwhd_t60_latch_pending(gabi::ea(&i->mSpin) ^ 0x40000000u, bk_t60_frame_tag()) != 0;
+}
 static inline void oq_t60_delete_due(oq_class* i) {
 #ifndef OQ_T60_NEGCTRL
     if (t60::dt() == 1.0f || !t60::tick30())

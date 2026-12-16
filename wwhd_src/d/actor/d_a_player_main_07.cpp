@@ -32,6 +32,7 @@
 #include "d/actor/d_a_player_swimupturn_t60.h" /* true60 */
 #include "d/actor/d_a_player_swimbob_t60.h"
 #include "d/actor/d_a_player_glide_t60.h"
+#include "d/actor/d_a_player_hybrid.h" /* FORK */
 
 /* true60: true on the step that ends a 30 Hz frame in a converted context, and always at dt 1: the
  * procedures' 30 Hz frame counts (mProcVar0 waits) count down here only (the 30 Hz timer rule) */
@@ -1145,7 +1146,7 @@ BOOL daPy_lk_c::procBtJump() {
             if (lkT60_countStep()) { /* true60 (the 30 Hz timer rule; first-step AI-timer for Link): the rise's frame count, first step */
                 mProcVar0 = mProcVar0 + 1;
             }
-            if (speed.y < -gravity) {
+            if (hybridLink::battleThreshold(speed.y < -gravity)) {
                 return procBtJumpCut_init(&m370C);
             }
         } else {
@@ -1182,7 +1183,7 @@ BOOL daPy_lk_c::procBtJumpCut() {
             mProcVar6 = 1;
             speed.y = 32.5f;
         }
-    } else if (mProcVar6 == 1 && speed.y < -gravity) {
+    } else if (mProcVar6 == 1 && hybridLink::battleThreshold(speed.y < -gravity)) {
         mProcVar6 = 2;
         setSingleMoveAnime(Link07::ANM_JMPEDS, 0.0f, 0.0f, -1, 10.0f);
         mModeFlg = mModeFlg & ~0x400u;
@@ -1315,7 +1316,7 @@ BOOL daPy_lk_c::procBtRollCut() {
     } else {
         setResetFlg0(resetFlg0() | 2);
     }
-    if (speed.y < -gravity) {
+    if (hybridLink::battleThreshold(speed.y < -gravity)) {
         gravity = -3.5f;
     }
     setFallVoice();
@@ -1338,7 +1339,7 @@ BOOL daPy_lk_c::procBtVerticalJump() {
     setFallVoice();
     if (LK_mAcchChkGroundHit()) {
         changeLandProc(1.3f);
-    } else if (speed.y < -(gravity + gravity)) {
+    } else if (hybridLink::battleThreshold(speed.y < -(gravity + gravity))) {
         procBtVerticalJumpCut_init();
     }
     return TRUE;

@@ -2,6 +2,7 @@
 // HD: native scene, wind and resource systems extend the GameCube play scene.
 #include "d/d_s_play.h"
 #include "d/d_s_play_t60.h"
+#include "d/fork_hybrid.h"
 #include "port_hooks.h"
 
 static inline void assure(u32 s) {
@@ -156,10 +157,13 @@ static BOOL dScnPly_Draw(dScnPly::dScnPly_ply_c *i_this) {
      * sampled at 30 Hz, like the 30 Hz game (nothing is lost or doubled); they go per step as their second party
      * is converted. Keeping unconverted colliders registered across the earlier steps would check unconverted
      * pairs again (hit marks and sounds twice) or clear their results before their execute reads them. */
-    dScnPlyAPI_moveCollision(gabi::ea(&dScnPly_gameInfo()->play.mCcS)); /* dComIfG_Ccsp()->Move() */
-    dScnPlyAPI_clearBackgroundMoveFlags(
-        gabi::ea(&dScnPly_gameInfo()->play)); /* dComIfG_Bgsp()->ClrMoveFlag() */
-    if (!dScnPlyAPI_checkOverlap() && !dScnPlyAPI_resetToOpening(gabi::ea(i_this)) && i_this != 0 &&
+    const bool simulate = fork60::step(); // FORK: keep contacts until the next physical step
+    if (simulate) {
+        dScnPlyAPI_moveCollision(gabi::ea(&dScnPly_gameInfo()->play.mCcS)); /* dComIfG_Ccsp()->Move() */
+        dScnPlyAPI_clearBackgroundMoveFlags(
+            gabi::ea(&dScnPly_gameInfo()->play)); /* dComIfG_Bgsp()->ClrMoveFlag() */
+    }
+    if (simulate && !dScnPlyAPI_checkOverlap() && !dScnPlyAPI_resetToOpening(gabi::ea(i_this)) && i_this != 0 &&
         (s16)i_this->mProcName == dScnPly::fpcNm_PLAY_SCENE_e &&
         (s8)dScnPly_gameInfo()->play.mNextStage.enable !=
             0) /* !IsPeek, !resetToOpening, PLAY_SCENE, isEnableNextStage */
@@ -240,14 +244,15 @@ static BOOL dScnPly_Draw(dScnPly::dScnPly_ply_c *i_this) {
         dScnPlyAPI_pauseVibration(
             gabi::ea(&dScnPly_gameInfo()->play.mVibration)); /* dVibration_c::Pause */
     }
-    dScnPlyAPI_clearCollision(gabi::ea(&dScnPly_gameInfo()->play.mCcS));
+    if (simulate) dScnPlyAPI_clearCollision(gabi::ea(&dScnPly_gameInfo()->play.mCcS));
     dScnPlyAPI_drawParticleIndirect(dScnPly_gameInfo()->play.mParticle.v);
     if (i_this->mMode == dScnPly::MODE_ENDING)
         dScnPlyAPI_drawEndingSystem(l_endingSystem.mValue);
     dScnPlyAPI_processMessageHIO(
         gabi::ea(&g_msgDHIO)); /* g_msgDHIO.dScnPly_msg_HIO_messageProc() */
-    dScnPlyAPI_checkRoomDrawArea(
-        gabi::ea(&dScnPly_gameInfo()->play.mRoomCtrl)); /* dStage_roomControl_c::checkDrawArea */
+    if (simulate) // FORK: mutates the room darkness and palette
+        dScnPlyAPI_checkRoomDrawArea(
+            gabi::ea(&dScnPly_gameInfo()->play.mRoomCtrl)); /* dStage_roomControl_c::checkDrawArea */
     for (u32 p = dScnPlyAPI_beginDrawQueue(); p != 0; p = dScnPlyAPI_nextDrawQueue(p))
         dScnPlyAPI_drawProcess(gabi::at<dScnPly_DrawTag>(p)->mData); /* the HD draw list */
     if (!dScnPlyAPI_checkMenu()) {

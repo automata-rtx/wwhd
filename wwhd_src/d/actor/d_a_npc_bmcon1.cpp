@@ -10,6 +10,7 @@
  */
 #include "d/actor/d_a_npc_bmcon1.h"
 #include "d/t60_npc.h" /* true60: the NPC form, the whole frame on the tick30 step (the whole-frame form rule) */
+#include "d/actor/fork_npc.h"
 
 static u32 daObj_PrmAbstract(fopAc_ac_c*, u32, u32);
 static BOOL CheckCreateHeap(fopAc_ac_c*);
@@ -374,8 +375,14 @@ bool daNpcBmcon_c::_draw() {
 bool daNpcBmcon_c::_execute() {
 
     t60w::Guard<daNpcBmcon_c> t60g(this, t60npc::Logic<daNpcBmcon_c>::kOps); /* true60: whole frame on tick30, end at every return */
-    if (t60g.skip) /* true60: a step before the tick30 step: no logic (picture: frame interpolation) */
+    if (t60g.skip) {
+        if (hybridNpc::midpoint() && !dComIfGp_event_runCheck() &&
+            mExeMode == 2 && !mTalk && !mbChangingStage &&
+            (mNpcNo != NPC_BMCON2 || (dComIfGp_getStartStageLayer() != 2 && dComIfGp_getStartStageLayer() != 3)))
+            hybridNpc::advance(this);
         return false;
+    }
+    const auto* walk = hybridNpc::decide(this);
     chkAttention();
     checkOrder();
     if (!dComIfGp_event_runCheck() || eventInfo.mCommand == 1 /* eventInfo.checkCommandTalk() */) {
@@ -396,8 +403,7 @@ bool daNpcBmcon_c::_execute() {
     } else {
         cLib_chaseF(&speedF, mTargetSpeed, 0.1f);
     }
-    fopAcM_posMoveF(this, &mStts.m_cc_move /* mStts.GetCCMoveP() */);
-    mObjAcch.CrrPos(dComIfG_Bgsp());
+    hybridNpc::move(this, walk);
     cXyz center;
     center.x = current.pos.x;
     center.y = current.pos.y;

@@ -1,5 +1,6 @@
 // Pirate ship rope minigame platforms.
 #include "d/actor/d_a_obj_hlift.h"
+#include "d/actor/fork_lift.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
 using daObjHlift::Act_c;
 const gc_tu_data gc_tu = {.safeString = 0x1002A608, .headerStatics = {0x10469E74, 0x101C9F58, 0x10469E80}};
@@ -37,6 +38,14 @@ struct HliftMoveFlag {
 };
 static HliftMoveFlag M_lift_move_flag;
 static Mtx34 M_tmp_mtx;
+#if defined(GABI_GAME_BUILD) && GABI_T60
+// FORK: this profile isn't named in kT60Converted. Let the scheduler
+// recognize exactly the profile that created this actor, even after an F1 toggle.
+static int liftProfile = -1;
+extern "C" __attribute__((visibility("default"))) int wwhd_fork_hlift_profile() {
+    return fork60::enabled() ? liftProfile : -1;
+}
+#endif
 enum { JA_SE_OBJ_PRT_LIFT_UD = 0x6949, JA_SE_OBJ_PRT_LIFT_STOP = 0x694A, JA_SE_OBJ_PRT_LIFT_WORK = 0x301A };
 void Hlift_soundWhole(u32);
 // HD: the MoveBG create API takes a raw guest callback address; no reference forwarding.
@@ -86,6 +95,9 @@ s32 Act_c::CreateHeap() {
 
 /* 023564F4 */
 s32 Act_c::Create() {
+#if defined(GABI_GAME_BUILD) && GABI_T60
+    liftProfile = s16(mProfName);
+#endif
     mVibOffsetY = 0;
     s32 sw = Hlift_PrmAbstract(this, Act_c::PRM_SWSAVE_W, Act_c::PRM_SWSAVE_S);
     if (fopAcM_isSwitch(this, sw))
@@ -351,6 +363,43 @@ void Act_c::se_whole() {
 
 /* 02356828 */
 s32 Act_c::Execute(gptr<Mtx34>* out) {
+    // FORK: use the lifted height for yaw on every physics pass. TypicalRotY
+    // takes position from the two mesh matrices but facing from dBgW + 0xAE.
+    fork60::lift::Step lift{fork60::enabled() && mpBgW.get() && u32(mpBgW->m_id) < 256};
+    const s16 previousYaw = lift.split ? s16(shape_angle.y) : 0;
+    auto publishYaw = [&] {
+        const u32 bg = gabi::ea(mpBgW.get());
+        gabi::store<s16>(bg + 0xAC, previousYaw);
+        gabi::store<s16>(bg + 0xAE, s16(s16(shape_angle.y) - previousYaw));
+    };
+    float offset = lift.split ? float(mVibOffsetY) : 0.f;
+    const bool intermediate = lift.advance(this, offset, [&](fork60::lift::Pose& end) {
+        bool stop = false;
+        if ((mMode == Mode_L_U || mMode == Mode_U_L) && s16(mTimeLag) <= 0) {
+            const bool up = mMode == Mode_L_U;
+            const float d = distance(this), homeY = home.pos.y;
+            end.y = fork60::lift::liftEnd(end.y, homeY, d, mMoveSpeed, up);
+            stop = end.y == (up ? homeY + d : homeY);
+        }
+        // Predict only the vibration sample. Lag, mode, sound and timer
+        // commits stay in the original final pass.
+        const s16 timer = mVibTimer, angle = mVibAngle;
+        if (stop || mMode == Mode_DEMOREQ)
+            vib_set();
+        vib_proc();
+        end.vibration = mVibOffsetY;
+        mVibTimer = timer;
+        mVibAngle = angle;
+    }, &offset);
+    if (lift.split)
+        mVibOffsetY = offset;
+    if (intermediate) {
+        rot_set();
+        publishYaw();
+        set_mtx();
+        *out = &M_tmp_mtx;
+        return 1;
+    }
     t60w::Guard<daObjHlift::Act_c> t60g(this, t60objw::Logic<daObjHlift::Act_c>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
     if (t60g.skip) { /* true60: a step before the tick30 step: the picture only (frame interpolation); the background stays: the
                       * wrapper gets the actor's own mBgMtx (M_tmp_mtx is a static shared by the Hlift lifts) */
@@ -363,6 +412,8 @@ s32 Act_c::Execute(gptr<Mtx34>* out) {
     if (mode == Mode_L_U || mode == Mode_U_L || mode == Mode_DEMOREQ)
         M_lift_move_flag.mValue = 1;
     rot_set();
+    if (lift.split)
+        publishYaw();
     vib_proc();
     se_whole();
     f32 x = current.pos.x, z = current.pos.z, y = current.pos.y;
@@ -402,7 +453,13 @@ static s32 daObjHlift_Mthd_Delete(Act_c* a) {
 
 /* 023570DC */
 static s32 daObjHlift_Mthd_Execute(Act_c* a) {
-    return a->MoveBGExecute();
+#if defined(GABI_GAME_BUILD) && GABI_T60
+    // FORK: a state loaded into a fresh process can skip Create.
+    if (liftProfile < 0 && fork60::enabled() && gabi::load<u32>(gabi::ea(a) + 0xB4) == 0x1002A7C4)
+        liftProfile = s16(a->mProfName);
+#endif
+    // FORK: keep the previous matrix intact on display-only passes.
+    return fork60::step() ? a->MoveBGExecute() : 1;
 }
 
 /* 023570F0 */

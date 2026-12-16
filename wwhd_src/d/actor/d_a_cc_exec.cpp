@@ -1,6 +1,7 @@
 /** ChuChu execution and inlined actions, following tww with verified HD behaviour. */
 #include "d/actor/d_a_cc_exec.h"
 #include "d/actor/d_a_cc_t60.h"
+#include "d/fork_contact.h"
 #include "d/actor/d_a_cc_easefe_t60.h" /* true60 */
 #include "f_pc/f_pc_t60_frame_start.h" /* true60: t60_fs_read (the process-order read rule) */
 #include "gc_api/tu.h"
@@ -1533,6 +1534,13 @@ static BOOL daCC_Execute(cc_class* i_this) {
             } else {
                 gabi::Local<cXyz> t60Push; /* true60 (the first-step push rule): the frame's held push */
                 cc_t60_push_step(i_this, t60Push);
+                // FORK: posMove and the compensated add both scale by dt.
+                const auto extra = fork60::contact::extra(gabi::ea(&i_this->mStts),
+                    .5f * t60Push->x, .5f * t60Push->z);
+                if (extra.x || extra.z) {
+                    t60Push->x = (f32)t60Push->x + 2.f * extra.x;
+                    t60Push->z = (f32)t60Push->z + 2.f * extra.z;
+                }
                 fopAcM_posMove(a_this, t60Push);
                 t60Push2[0] = (double)gabi::fmuls_ppc(t60Push->x, t60::dt());
                 t60Push2[1] = (double)gabi::fmuls_ppc(t60Push->z, t60::dt());
@@ -1562,7 +1570,19 @@ static BOOL daCC_Execute(cc_class* i_this) {
                     gabi::fmuls_ppc(gabi::fmuls_ppc(dv, gabi::fsubs_ppc(1.0f, t60::dt())), 0.5f));
         }
     }
+#if defined(GABI_GAME_BUILD) && GABI_T60
+    const f32 priorX = a_this->current.pos.x, priorZ = a_this->current.pos.z;
+#endif
     BG_check(i_this);
+#if defined(GABI_GAME_BUILD) && GABI_T60
+    if (fork60::contact::active() && t60::tick30())
+        fork60::contact::wwhd_fork_contact_clip(gabi::ea(&i_this->mStts),
+            a_this->current.pos.x - priorX, a_this->current.pos.z - priorZ);
+#endif
+    if (fork60::contact::midpoint() && i_this->mCurrAction == CC_ACTION_NORMAL &&
+        !i_this->mElectricState && !i_this->mStoneState && cc_t60_co_masked(i_this) &&
+        !(s_ccT60AtMasked[gabi::ea(i_this)] & 1))
+        fork60::contact::body(fork60::contact::Chu, &i_this->mCyl, &i_this->mStts, &a_this->current.pos);
     draw_SUB(i_this);
     /* true60: a state entered on an in-between step (the dispatch, BG_check's water / abyss checks)
      * holds the dispatch for the rest of the frame */

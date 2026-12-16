@@ -2,6 +2,7 @@
  * HD resource, collision, matrix and call-order semantics are retained. */
 #include "bindings.h"
 #include "d/actor/d_a_hmlif.h"
+#include "d/actor/fork_lift.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
 using gabi::at;
 static const char* hmlifArcNames[3] = {"Hmlif", "Hyuf1", "Hyuf2"};
@@ -351,6 +352,30 @@ void daHmlif_c::set_mtx() {
 }
 /* 02176194 */
 s32 daHmlif_c::Execute(be<u32>* output) {
+    // FORK: only normal, unswitched paths without target spheres. Predict
+    // with the original dt-1 mover, rolling back its private waypoint state.
+    fork60::lift::Step lift(fork60::enabled() && mpBgW.get() && u32(mpBgW->m_id) < 256 &&
+                            fork60::lift::normalPath(mType, mSmoothMove, mSwitchNo, mCurPathId));
+    if (lift.advance(this, 0.f, [&](fork60::lift::Pose& end) {
+            const float speed = speedF;
+            const u32 count = mMoveCount;
+            const u8 state = mMoveState;
+            const s8 point = mPointNo, direction = mPathDir;
+            const auto target = mTargetPos.get(), previous = mPrevTargetPos.get();
+            lift_normal_move();
+            end = {current.pos.x, current.pos.y, current.pos.z, 0.f};
+            speedF = speed;
+            mMoveCount = count;
+            mMoveState = state;
+            mPointNo = point;
+            mPathDir = direction;
+            mTargetPos = target;
+            mPrevTargetPos = previous;
+        })) {
+        set_mtx();
+        *output = gabi::ea(&mBgMtx);
+        return 1;
+    }
     t60w::Guard<daHmlif_c> t60g(this, t60objw::Logic<daHmlif_c>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
     if (t60g.skip) { /* true60: a step before the tick30 step: the picture only (frame interpolation); the background stays: the
                       * wrapper gets the actor's own mBgMtx, as on the tick30 step */
@@ -651,7 +676,8 @@ s32 daHmlif_Draw(void* actor) {
 }
 /* 0217551C */
 s32 daHmlif_Execute(void* actor) {
-    return hmlifExecuteMoveBg(actor);
+    // FORK: preserve mesh history across render-only passes.
+    return fork60::step() ? hmlifExecuteMoveBg(actor) : 1;
 }
 /* 021766B0 */
 s32 daHmlif_IsDelete(void* actor) {

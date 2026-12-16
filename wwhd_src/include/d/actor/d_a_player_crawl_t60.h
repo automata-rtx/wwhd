@@ -27,6 +27,7 @@
  * Negative control: LKT60_CRAWL_NEGCTRL (the per-step form). */
 #include <cstdlib>
 #include "true60.h"
+#include "d/actor/d_a_player_contact_hybrid.h"
 
 static inline bool lkT60Crawl_on() {
 #ifdef LKT60_CRAWL_NEGCTRL
@@ -47,15 +48,25 @@ static inline bool lkT60Crawl_isProc(int32_t p) { return p >= 0x0F && p <= 0x11;
 static inline bool lkT60Crawl_isLargeDamageAir(int32_t p, int32_t procVar0) { return p == 0x68 && procVar0 == 0; }
 template <class L> static inline bool lkT60Crawl_isWhole(L* lk) {
     const int32_t p = (int32_t)lk->mCurProc;
-    return lkT60Crawl_isProc(p) || lkT60Crawl_isLargeDamageAir(p, (int32_t)(s16)lk->mProcVar0);
+    if (lkT60Crawl_isProc(p))
+        return !hybridLink::split() || !hybridLink::openCrawl(lk);
+    if (!lkT60Crawl_isLargeDamageAir(p, (int32_t)(s16)lk->mProcVar0))
+        return false;
+    // Free flight uses both CrrPos checks. LANDLINE still supplies the
+    // entire chord on touchdown. Process an established impact once.
+    return !hybridLink::split() || !hybridLink::freeKnockback(lk);
 }
 
 /* ---- the crawl bodies (d_a_player_main_06): `if (lkT60Crawl_skip()) return TRUE; lkT60Crawl_open();` at the top,
  * every `return x;` as `return lkT60Crawl_close(x);` (plain calls: no scope object) ---- */
 static float s_lkT60CrawlDt = 0.0f; /* the step's dt while a tick30 body runs at dt 1 (0: none) */
-static inline bool lkT60Crawl_skip() { return lkT60Crawl_on() && !t60::tick30(); }
+static inline bool lkT60Crawl_skip() {
+    if (!lkT60Crawl_on()) return false;
+    if (!t60::tick30()) return !hybridLink::crawlStep();
+    return hybridLink::split() && wwhd_t60_latch_pending(hybridLink::crawlHoldKey, t60_step_counter());
+}
 static inline void lkT60Crawl_open() {
-    s_lkT60CrawlDt = lkT60Crawl_on() ? t60_set_dt(1.0f) : 0.0f; /* (a run cut short leaves nothing behind) */
+    s_lkT60CrawlDt = lkT60Crawl_on() && !hybridLink::crawlStep() ? t60_set_dt(1.0f) : 0.0f;
 }
 static inline BOOL lkT60Crawl_close(BOOL r) {
     if (s_lkT60CrawlDt != 0.0f) {
@@ -93,6 +104,7 @@ static inline void lkT60Ld_open() {
 /* ---- the execute (d_a_player_main_04): host state of the frame ---- */
 struct LkT60CrawlFrame {
     uint32_t tag;      /* the frame (g_Counter.mCounter0) */
+    bool splitCrawl;   /* FORK: keep the body's dt paired with posMove */
     bool on;           /* the frame is in the form */
     bool shown;        /* this step moved Link's place for the picture */
     uint32_t cur[5];   /* current place words at the frame start (pos x y z, angle x y, angle z + room) */
@@ -185,6 +197,9 @@ template <class L> static inline void lkT60Crawl_begin(L* lk) {
         p.valid = true;
         c.tag = tag;
         c.on = lkT60Crawl_isWhole(lk); /* (+ procLargeDamage in the air) */
+        c.splitCrawl = !c.on && lk->mCurProc == 0x10 && hybridLink::split();
+        if (c.splitCrawl)
+            wwhd_t60_latch_set(hybridLink::crawlStepKey, t60_step_counter());
         if (!c.on) {
             return;
         }
@@ -204,6 +219,13 @@ template <class L> static inline void lkT60Crawl_begin(L* lk) {
         c.ga = (s16)lk->mGroundAngle;
         c.gc = (s32)lk->mGroundCode;
         return;
+    }
+    if (c.splitCrawl && c.tag == tag && lk->mCurProc == 0x10 && hybridLink::split()) {
+        // The first body may have just acquired the tunnel's side latch.
+        // Finish the move, but don't count that latch a second time and
+        // enter auto-crawl before the next frame.
+        wwhd_t60_latch_set(hybridLink::openCrawl(lk) ? hybridLink::crawlStepKey : hybridLink::crawlHoldKey,
+                           t60_step_counter());
     }
     if (!c.on || c.tag != tag) {
         c.on = false;
