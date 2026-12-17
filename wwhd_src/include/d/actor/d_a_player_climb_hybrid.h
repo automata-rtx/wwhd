@@ -1,6 +1,7 @@
 // FORK: the wall body runs before posMove. Probe a checked wall after
 // both the passenger correction and the animation root have moved Link.
 #pragma once
+#include "SSystem/SComponent/c_m3d_g_pla.h"
 #include "d/actor/d_a_player_carry_t60.h"
 #include "d/actor/d_a_player_hybrid.h"
 #include "d/actor/d_a_player_posadd_t60.h"
@@ -30,6 +31,7 @@ inline unsigned passenger(daPy_lk_c* p, Operation op, unsigned poly = 0) {
     return fork60::passengers::climb(poly ? poly : gabi::ea(p->mPolyInfo), gabi::ea(&p->current.pos), op);
 }
 inline bool wall(int action) { return action >= 0x3d && action <= 0x40; }
+inline bool starting(int action) { return action == 0x3d || action == 0x3e; }
 struct Attachment {
     daPy_lk_c* player;
     unsigned process, mesh, stamp;
@@ -52,6 +54,12 @@ struct Pull {
     unsigned process, stamp;
 };
 inline Pull pull{};
+// changeAutoJumpProc can enter the descent between beforeCarry and
+// dispatch. Its placement already used this step's wall transform.
+inline Pull offWall{};
+inline bool arriving(daPy_lk_c* p) {
+    return offWall.player == p && offWall.process == id(p) && offWall.stamp == t60_step_counter();
+}
 
 // Closing posAdd normally subtracts the midpoint XZ root, then mode 5
 // restores a full stroke. A release has no mode 5, and a turn has already
@@ -67,6 +75,7 @@ inline bool beforeCarry(daPy_lk_c* p) {
     if (!fork60::step()) return false;
     const bool active = enabled(p);
     const bool climbing = active && wall(p->mCurProc);
+    if (active && !climbing) offWall = {p, id(p), t60_step_counter()};
     if (!active || p->mCurProc != 0x30 || pull.player != p || pull.process != id(p))
         pull = {};
     if (ride.player && (!ride.owns(p) || (ride.lip ? !pull.player : !climbing)))
@@ -129,6 +138,20 @@ inline void runProbe(daPy_lk_c* p) {
     run(p);
     probing = false;
 }
+
+// Up starts are placed in dispatch, before their first waist ray. The
+// descending root starts above the edge and cannot use that ray until
+// playback stops. Both entry paths saved the actual wall triangle.
+inline bool savedStart(daPy_lk_c* p) {
+    auto* poly = reinterpret_cast<cBgS_PolyInfo*>(p->mPolyInfo);
+    auto* bg = dComIfG_Bgsp();
+    if (!p->mProcVar6 || (p->noResetFlg1() & 0x02000000u) ||
+        !gabi::call<BOOL>(0x02008254, bg, poly)) return false; // ChkPolySafe
+    auto* tri = bg->GetTriPla(poly->mBgIndex, poly->mPolyIndex);
+    if (!tri || !(std::fabs(tri->mNormal.y) <= .05f)) return false;
+    return ride.owns(p) ? !ride.lost && ride.mesh == poly->mpBgW :
+                          !gabi::call<BOOL>(0x024EEABC, bg, poly); // ChkMoveBG
+}
 inline void afterMove(daPy_lk_c* p) {
     if (!fork60::step()) return;
     runProbe(p);
@@ -143,6 +166,9 @@ inline void afterMove(daPy_lk_c* p) {
     // now so a later-running carrier cannot lose its first displacement.
     if (!ride.player && wall(p->mCurProc))
         seed(p, false);
+    if (starting(p->mCurProc) && (arriving(p) || lkT60_anmSetPending(gabi::ea(&p->mFrameCtrlUnder[0])) ||
+        (p->mCurProc == 0x3e && p->mFrameCtrlUnder[0].getRate() > .01f)))
+        qualify(p, savedStart(p));
     if (ride.owns(p) && checked(p) && passenger(p, Query) != ride.mesh)
         qualify(p, false);
 }

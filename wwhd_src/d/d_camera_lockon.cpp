@@ -11,10 +11,12 @@
 #include "gc_api/d/d_com_inf_game.h"
 #include "true60.h"
 #include "d/d_camera_engine_t60.h"
+#include "d/d_camera_hybrid.h"
 
 using namespace lockonDetail;
 /* the speed-ramp position-gap rule (2): the lock-on yaw chase's target yaw record (host memory, one camera) */
 static camera_key_t60::PerCam<CamChaseAngle> s_lockonYawTarget;
+static camera_key_t60::PerCam<hybridCamera::Sample> s_lockonHidden, s_lockonGoal;
 
 // HD: shared status accessors retain 32-bit guest-address wrap for unchecked pad IDs.
 
@@ -226,9 +228,21 @@ bool dCamera_c::lockonCamera(s32 style) {
             work->m388 = 60;
         }
     }
-    if (lockon_lineBGCheckBack(this, &mViewCache.mCenter, playerAttention.get(),
+    bool obstructed = lockon_lineBGCheckBack(this, &mViewCache.mCenter, playerAttention.get(),
                                0x7F) && /* lineBGCheckBack */
-        lockon_lineBGCheck(this, &mViewCache.mEye, &mViewCache.mCenter, 0x7F)) { /* lineBGCheck */
+        lockon_lineBGCheck(this, &mViewCache.mEye, &mViewCache.mCenter, 0x7F);
+    // A short double obstruction starts the same hidden-player interval.
+    // Poll both lines again on closing. Charge its first count only once.
+    if (hybridCamera::pair() && mCurModeTimer && mCurStyleTimer && mpLockonTarget.get()) {
+        auto& hidden = s_lockonHidden();
+        if (t60::first_step()) {
+            if (obstructed) hidden.record(this, mpLockonTarget.get());
+        } else if (hidden.matches(this, mpLockonTarget.get())) {
+            hidden.valid = false;
+            obstructed = true;
+        }
+    }
+    if (obstructed) {
         work->m388 = 59; /* 60, minus this frame */
         playerHidden = true;
     } else if (work->m388 != 0) {
@@ -406,7 +420,13 @@ bool dCamera_c::lockonCamera(s32 style) {
              * moving lock-on target (the thrown boomerang) feeds the yaw the follow camera keeps after the release, so
              * it takes the exact moving-target form: the target yaw moved ahead by camChaseLead(k) x the step's own
              * move of it. No target, k outside (0, 1) or dt = 1: the original (lead 0). */
-            const s16 dT = camChaseAngleMove(s_lockonYawTarget(), inv);
+            s16 dT = camChaseAngleMove(s_lockonYawTarget(), inv);
+            if (hybridCamera::pair()) {
+                auto& goal = s_lockonGoal();
+                if (t60::tick30()) goal.record(this, mpLockonTarget.get());
+                else if (!goal.matches(this, mpLockonTarget.get()) || !mCurModeTimer || !mCurStyleTimer)
+                    dT = 0; // a retarget is not angular travel by the previous actor
+            }
             const f32 lead = mpLockonTarget.get() != nullptr ? camChaseLead(k) : 0.0f;
             if (lead != 0.0f && dT != 0)
                 *longitudeError = (s16)(u16)((u16)(s16)*longitudeError + (u16)(s16)(lead * (f32)dT));

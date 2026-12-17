@@ -7,6 +7,7 @@
  * cking.rpx. "HD:" marks where WWHD's code differs from the GameCube source.
  */
 #include "d/actor/d_a_npc_cb1_action.h"
+#include "d/actor/fork_companion_input.h"
 
 // HD: this TU's query subobjects use the original inline-constructor vtables.
 const gc_tu_data gc_tu = {
@@ -911,7 +912,10 @@ static BOOL daNpc_Cb1_doorNpcAction(daNpc_Cb1_c *i_this, void *) {
 }
 
 /* CPad_GET_STICK_VALUE(0): f1 used unrounded */
-static inline f64 cb1_stickValue() { return CbAction_stickValue(0); }
+static inline f64 cb1_stickValue(const daNpc_Cb1_c* a) {
+    if (const auto* cmd = hybridCompanion::input(a)) return cmd->stick;
+    return CbAction_stickValue(0);
+}
 /* mDoAud_monsSeStart(id, pos, actorId (base.mBsPcId at +4), param, reverb) */
 static inline void cb1_monsSeStart(daNpc_Cb1_c *t, u32 id) {
     s32 reverb = dComIfGp_getReverb(t->current.roomNo);
@@ -1057,7 +1061,7 @@ BOOL daNpc_Cb1_c::waitPlayerAction(void *) {
         return TRUE;
     }
     auto *att = reinterpret_cast<cb1_action::Attention *>(dComIfGp_getAttention());
-    bool active = !(cb1_stickValue() < cbAction_HIO.mStickTurnMin);
+    bool active = !(cb1_stickValue(this) < cbAction_HIO.mStickTurnMin);
     if (!active) {
         active = CbAction_lockonTruth(gabi::ea(att)) /* LockonTruth */ ||
                  ((u32)att->mFlags & 0x20000000);
@@ -1069,7 +1073,7 @@ BOOL daNpc_Cb1_c::waitPlayerAction(void *) {
         int stickPos = calcStickPos(target, temp);
         gabi::Local<be<s16>> temp3;
         gabi::Local<cXyz> eye;
-        if (stickPos != 0 && cb1_stickValue() < cbAction_HIO.mStickWalkMin) {
+        if (stickPos != 0 && cb1_stickValue(this) < cbAction_HIO.mStickWalkMin) {
             cb1_posCopy(this, eye);
             s16 sy = shape_angle.y;
             s16 vel = cbAction_HIO.mNpc.mMaxTurnStep /* l_HIO.mNpc.mMaxTurnStep */;
@@ -1090,7 +1094,7 @@ BOOL daNpc_Cb1_c::waitPlayerAction(void *) {
         } else {
             current.angle.y = shape_angle.y;
         }
-        if (!(cb1_stickValue() < cbAction_HIO.mStickWalkMin) && stickPos == 0) {
+        if (!(cb1_stickValue(this) < cbAction_HIO.mStickWalkMin) && stickPos == 0) {
             current.angle.y = target;
             cb1_setPlayerActionPmf(this, gabi::ea(&cbAct_walkPlayerAction), nullptr);
         }
@@ -1117,7 +1121,7 @@ BOOL daNpc_Cb1_c::walkPlayerAction(void *) {
     if (mActionStatus == -1 || sowCheck()) {
         return TRUE;
     }
-    f64 st = cb1_stickValue();
+    f64 st = cb1_stickValue(this);
     f32 temp = (f32)(st * (f64)cbAction_HIO.mStickWalkSpeedScale);
     s16 temp7 = getStickAngY();
     s32 temp2 = cLib_distanceAngleS(temp7, current.angle.y);
@@ -1185,7 +1189,7 @@ BOOL daNpc_Cb1_c::walkPlayerAction(void *) {
 BOOL daNpc_Cb1_c::hitPlayerAction(void *) {
     if (mActionStatus == 0) {
         cb1_hitStart(this);
-    } else if (mActionStatus != -1 && (mAcch.ChkGroundHit())) {
+    } else if (mActionStatus != -1 && (mAcch.ChkGroundHit() || hybridCompanion::touched(this))) {
         mNpcFlags = mNpcFlags | 1; /* returnLink() */
         speedF = 0.0f;
     }
@@ -1204,7 +1208,7 @@ BOOL daNpc_Cb1_c::jumpPlayerAction(void *param_1) {
             speed.y = 10.0f;
         }
         setAnm(cb1_action::ANM_16);
-    } else if (mActionStatus != -1 && !flyCheck() && (mAcch.ChkGroundHit())) {
+    } else if (mActionStatus != -1 && !flyCheck() && (mAcch.ChkGroundHit() || hybridCompanion::touched(this))) {
         checkLanding();
         speedF = 0.0f;
         cb1_setPlayerActionPmf(this, gabi::ea(&cbAct_waitPlayerAction), nullptr);
@@ -1221,10 +1225,10 @@ BOOL daNpc_Cb1_c::flyPlayerAction(void *) {
         cb1_monsSeStart(this, cb1_action::JA_SE_CV_CB_LEAF_OUT);
     } else if (mActionStatus != -1) {
         dComIfGp_setAStatus(6);              /* dComIfGp_setAStatus(dActStts_LET_GO_e) */
-        BOOL trigA = CbAction_checkTrigA(0); /* CPad_CHECK_TRIG_A(0) */
-        f32 spd = (f32)(cb1_stickValue() * (f64)cbAction_HIO.mStickFlySpeedScale);
+        BOOL trigA = hybridCompanion::pressed(this, CbAction_checkTrigA(0)); /* CPad_CHECK_TRIG_A(0) */
+        f32 spd = (f32)(cb1_stickValue(this) * (f64)cbAction_HIO.mStickFlySpeedScale);
         s16 ang = getStickAngY();
-        BOOL trigB = CbAction_checkTrigB(0); /* CPad_CHECK_TRIG_B(0) */
+        BOOL trigB = hybridCompanion::pressed(this, CbAction_checkTrigB(0), true); /* CPad_CHECK_TRIG_B(0) */
         flyAction(trigA, spd, ang, trigB);
     }
     return TRUE;

@@ -20,6 +20,7 @@
 #include "d/actor/d_a_player_heading_t60.h"
 #include "d/actor/d_a_player_frontwall_t60.h"
 #include "d/actor/d_a_player_contact_hybrid.h"
+#include "d/actor/d_a_player_walk_hybrid.h"
 #include "d/d_com_lib_game.h"
 #include "d/t60_draw_words.h"
 
@@ -913,6 +914,29 @@ int daPy_lk_c::getCrawlMoveVec(cXyz* start, cXyz* end, cXyz* moveVec) {
     return FALSE;
 }
 
+// Use the ordinary rule for reversals into slip/turn, scripted movement
+// and attention. These can transfer control before either foot moves.
+static bool lk_walkStep(daPy_lk_c* p) {
+    if (!hybridLink::wwhd_fork_walk()->eligible(p) || dComIfGp_event_runCheck() || lk_checkAttentionLock(p) ||
+        (p->mStickDistance > 0.05f &&
+         cLib_distanceAngleS(p->mMoveTargetAngleY, p->current.angle.y) > 0x7800))
+        return false;
+    hybridLink::wwhd_fork_walk()->advance(p);
+    return true;
+}
+
+#if defined(GABI_GAME_BUILD) && GABI_T60
+namespace hybridLink {
+extern "C" __attribute__((visibility("default"))) Walk* wwhd_fork_walk() {
+    static Walk command{};
+    return &command;
+}
+extern "C" __attribute__((visibility("default"))) void wwhd_fork_walk_entry(daPy_lk_c* p) {
+    lk_walkStep(p);
+}
+}
+#endif
+
 /* 02416230 */
 void daPy_lk_c::setNormalSpeedF(f32 acceleration, f32 decelerationRate, f32 maxDeceleration, f32 minDeceleration) {
     /* true60 (rule (a), 2026-11-17): the frame's speed change once, on the frame's first step at dt 1 (the
@@ -1301,15 +1325,18 @@ BOOL daPy_lk_c::procWait() {
         lkT60_waitTurnNoteAtn(mDirection, mMaxNormalSpeed, m3598); /* */
     }
     bool atnTurn = lk_checkAttentionLock(this);
+    const bool walk = hybridLink::split() && !atnTurn && mStickDistance > 0.05f && lk_walkStep(this);
     if (atnTurn) {
         setSpeedAndAngleAtn();
-    } else {
+    } else if (!walk) {
         setSpeedAndAngleNormal(0xBB8); /* HD: m_HIO->mMove.m.field_0x0 folded */
     }
     if (lkT60_waitTurnStep())
         lkT60_waitTurnEnd(current.angle.y, shape_angle.y, (f32)mNormalSpeed);
     m35A0 = 0.0f;
     if (checkNextMode(0)) {
+        if (walk && mCurProc == player04b::daPyProc_MOVE_e)
+            return TRUE; // The held entry's other half runs at posMove.
         if (lkT60_waitTurnStep()) {
             if (const LkT60WaitTurn* ta = lkT60_atnMoveTurnCatchUp(gabi::ea(&mCurProc), (s32)mCurProc, current.angle.y,
                                                                            shape_angle.y, (f32)mNormalSpeed)) {
@@ -1817,7 +1844,8 @@ BOOL daPy_lk_c::procMove() {
         lkT60_waitTurnBegin(current.angle.y, shape_angle.y, (f32)mNormalSpeed);
         lkT60_waitTurnNoteAtn(mDirection, mMaxNormalSpeed, m3598);
     }
-    setSpeedAndAngleNormal(0xBB8); /* HD: m_HIO->mMove.m.field_0x0 folded */
+    if (!lk_walkStep(this))
+        setSpeedAndAngleNormal(0xBB8); /* HD: m_HIO->mMove.m.field_0x0 folded */
     if (lkT60Mt)
         lkT60_waitTurnEnd(current.angle.y, shape_angle.y, (f32)mNormalSpeed);
     const BOOL lkT60Next = checkNextMode(0);
@@ -1886,7 +1914,13 @@ BOOL daPy_lk_c::procMove() {
                 }
             }
         }
+        // The animation supplies a whole toe chord. Keep its original
+        // blend band even when the physical speed crosses it mid-step.
+        auto* walk = hybridLink::wwhd_fork_walk();
+        const bool blend = walk->matches(this, 0) && walk->partial;
+        if (blend) mNormalSpeed = walk->end.speed;
         setBlendMoveAnime(-1.0f);
+        if (blend) mNormalSpeed = walk->sample.speed;
     }
     return TRUE;
 }
@@ -2032,17 +2066,24 @@ BOOL daPy_lk_c::changeFrontWallTypeProc() {
     f32 st = mStickDistance;
     u32 modeFlg = mModeFlg;
     s16 previousWallDelay = mFrontWallTimer;
-    // Types 3..5 are immediate climb/ladder contacts. A checked wall
-    // can disappear before the next timer tick. Leave delayed catches
-    // and jumps on their existing clock, including the release reset.
-    if (lkT60_frontWallHeld(modeFlg & player04b::ModeFlg_MIDAIR) &&
-        !(hybridLink::split() && !mDemo.mDemoType && mAcch.ChkWallHit() &&
-          st > 0.05f && mFrontWallType >= 3 && mFrontWallType <= 5 &&
-          wwhd_t60_latch_pending(hybridLink::wallStepKey, t60_step_counter()) &&
-          !(noResetFlg1() & daPyFlg1_VINE_CATCH)))
+    u32 midair = modeFlg & player04b::ModeFlg_MIDAIR;
+    // FORK: the closing Acch view can be a replay. Only the physical
+    // terrain handoff authorizes a new action. A released stick or a
+    // cleared wall cancels the push even without a new positive hit.
+    const bool physical = hybridLink::split() && !midair && !mDemo.mDemoType &&
+                          ((mCurProc >= 4 && mCurProc <= 9) || mCurProc == 0x17 ||
+                           mCurProc == 0x18 || mCurProc == 0x37) &&
+                          !mActorKeepGrab.mActor && !(mNoResetFlg0 & 0x80001000u);
+    if (physical && (!(st > 0.05f) || !mAcch.ChkWallHit() || mFrontWallType < 3 ||
+                     mFrontWallType > 9 || (noResetFlg1() & daPyFlg1_VINE_CATCH))) {
+        hybridWall::push = {};
+        mFrontWallTimer = 0;
+        return FALSE;
+    }
+    if (lkT60_frontWallHeld(midair) &&
+        !(physical && wwhd_t60_latch_pending(hybridLink::wallStepKey, t60_step_counter())))
         return FALSE;
     mFrontWallTimer = 0;
-    u32 midair = modeFlg & player04b::ModeFlg_MIDAIR;
     if (!(st > 0.05f) && midair == 0) {
         return FALSE;
     }
@@ -2157,6 +2198,13 @@ BOOL daPy_lk_c::changeFrontWallTypeProc() {
     }
     type = mFrontWallType;
     s16 cnt = (s16)(previousWallDelay + 1);
+    if (physical) {
+        cnt = (s16)hybridWall::push.sample(this, previousWallDelay);
+        if (!cnt) {
+            mFrontWallTimer = previousWallDelay;
+            return FALSE;
+        }
+    }
     mFrontWallTimer = cnt;
     if (type == 6) {
         if (cnt > 4) { /* m_HIO->mSmallJump.m.field_0x2 */

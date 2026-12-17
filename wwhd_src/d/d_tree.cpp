@@ -701,9 +701,14 @@ s32 dTree_data_c::hitCheck(u32 unused, u32 room) {
         auto owner = [](TreeAttackView* obj) -> TreeActorView* {
             return obj && obj->status.get() ? obj->status->actor.get() : nullptr;
         };
-        if ((flags & 2) && t60::tick30())
-            if (auto* body = owner(hit.mpCoObject.get()))
-                workCollision(at<void>(a), body, flags, room);
+        if (flags & 2) {
+            if (auto* body = owner(hit.mpCoObject.get())) {
+                const u32 packet = at<TreeGameView>(game)->mpTree.v;
+                const u32 slot = (a - ea(&at<TreePacketState>(packet)->mData[0])) / sizeof(dTree_data_c);
+                if (fork60::plants::react(slot, a, ea(body), gabi::load<u32>(ea(body)+4)))
+                    workCollision(at<void>(a), body, flags, room);
+            }
+        }
         if ((flags & 1) && !mCut)
             if (auto* attacker = owner(hit.mpHitObject.get()))
                 workAttack(at<void>(a), attacker, flags, room, &hit);

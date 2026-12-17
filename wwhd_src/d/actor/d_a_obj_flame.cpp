@@ -1,5 +1,6 @@
 /* WWHD flame pillar, reconstructed from HD disassembly. */
 #include "d/actor/d_a_obj_flame.h"
+#include "d/actor/fork_rope_contact.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
 using daObjFlame::Act_c;
 enum { JA_SE_FIREBLAST_OMEN = 0x704E, JA_SE_FIREBLAST_BLOW = 0x380D, JA_SE_FIREBLAST_NOISE = 0x7009 };
@@ -670,12 +671,76 @@ s32 liftup_magmarock(fopAc_ac_c* rock, Act_c* actor) {
     actor->mbLiftingObj = 1;
     return 0;
 }
+// Sample only the inputs to liftup_mflft. Running mode_proc_call here
+// would also spend the timer, play effects and register a second attack.
+struct FlamePreview {
+    float height, x, y, z;
+};
+static FlamePreview liftPreview{};
+// Only a type-1 flame which ran on the immediately preceding physical
+// step can be read ahead. Resolve the process again before reading it.
+// Never retain a guest pointer or advance an emitter during the read.
+struct FlameSource {
+    u32 address, process, stamp;
+};
+static FlameSource liftSources[16]{};
+static inline void noteFlame(Act_c* a) {
+    if (!fork60::rope::paired() || a->mType != 1) return;
+    const u32 now = t60_step_counter();
+    FlameSource* vacant = nullptr;
+    for (auto& s : liftSources) {
+        if (s.address == gabi::ea(a) && s.process == a->mBsPcId) {
+            s.stamp = now;
+            return;
+        }
+        if (!vacant && (!s.address || now - s.stamp > 1)) vacant = &s;
+    }
+    if (vacant) *vacant = {gabi::ea(a), a->mBsPcId, now};
+}
+struct FlameDelivery {
+    u32 source, id, deck, process, stamp;
+    bool matches(fopAc_ac_c* p, Act_c* a) const {
+        return stamp == t60_step_counter() && source == gabi::ea(a) && id == a->mBsPcId &&
+               deck == gabi::ea(p) && process == p->mBsPcId;
+    }
+};
+static FlameDelivery liftDeliveries[64]{};
+static bool readingFlame;
+static inline bool previewLift(Act_c* a, FlamePreview& out) {
+    if (a->mType != 1) return false;
+    const auto& attr = l_attr.mType[1];
+    const float t = a->mTimer;
+    const float timer = t < -.1f ? t : t - attr.mTimerStep;
+    const int mode = a->mModeProc;
+    out = {a->mHeight, a->eyePos.x, a->eyePos.y, a->eyePos.z};
+    // mode_l_before switches to rising without updating the emitter.
+    if (mode == MODE_L_BEFORE) return timer <= 0.f;
+    if (mode == MODE_L_U) out.height = 0.04545454680919647f * (22.f - timer);
+    else if (mode != MODE_U || timer <= 0.f) return false;
+    if (mode == MODE_L_U || a->mbEmPosUpdate) {
+        gabi::Local<cXyz> eye;
+        mDoMtx_stack_c::push();
+        auto* mtx = mDoMtx_stack_c::get();
+        PSMTXTrans(mtx, a->current.pos.x, a->current.pos.y, a->current.pos.z);
+        mDoMtx_ZXYrotM(mtx, a->shape_angle.x, a->shape_angle.y, a->shape_angle.z);
+        mDoMtx_stack_c::transM(0.f, ((out.height * 1500.f) * attr.mVerticalScale) * a->mHeightRatio, 0.f);
+        PSMTXMultVec(mtx, &l_origin, eye.get());
+        mDoMtx_stack_c::pop();
+        out.x = eye->x;
+        out.y = eye->y;
+        out.z = eye->z;
+    }
+    return true;
+}
+
 /* 023446B0 */
 s32 liftup_mflft(fopAc_ac_c* platform, Act_c* actor) {
     if (!Flame_isActor(platform) || !platform || s16(platform->mProcName) != fpcNm_MFLFT_e)
         return 0;
     f32 desired = s16(reinterpret_cast<FlamePlatformView*>(platform)->mType) == 0 ? 1.0004417896270752f : 1.0f;
     f32 height = actor->mHeight, boost, offset;
+    const bool preview = readingFlame || (fork60::rope::paired() && !t60::tick30());
+    if (preview) height = liftPreview.height;
     if (height < 0.10000000149011612f) {
         boost = height * 2700.0f;
         offset = 100.0f;
@@ -702,11 +767,20 @@ s32 liftup_mflft(fopAc_ac_c* platform, Act_c* actor) {
     ratio = actor->mHeightRatio;
     scale = a->mVerticalScale;
     f32 y = actor->eyePos.y, base = actor->current.pos.y, x = actor->eyePos.x, z = actor->eyePos.z;
+    if (preview) {
+        x = liftPreview.x;
+        y = liftPreview.y;
+        z = liftPreview.z;
+    }
     y = gabi::fmadds(boost, scale * ratio, y + offset);
     if (y > base + 5000.0f)
         y = base + 5000.0f;
     s32 mode = actor->mModeProc;
-    if (mode != MODE_WAIT2 && mode != MODE_L_BEFORE) {
+    bool delivered = false;
+    if (!readingFlame && fork60::rope::paired())
+        for (const auto& d : liftDeliveries)
+            if (d.matches(platform, actor)) { delivered = true; break; }
+    if (!delivered && (preview || (mode != MODE_WAIT2 && mode != MODE_L_BEFORE))) {
         gabi::Local<cXyz> destination;
         destination->x = x;
         destination->y = y;
@@ -715,11 +789,46 @@ s32 liftup_mflft(fopAc_ac_c* platform, Act_c* actor) {
         u32 call = vt->mLift;
         gabi::call_ptr(call, platform, destination.get());
     }
+    if (preview) return 0;
     actor->mbLiftingObj = 1;
     Flame_addCalc(&actor->mHeightRatio, 1.0f, 0.30000001192092896f, 0.10000000149011612f, 0.009999999776482582f);
     Flame_addCalc(&actor->mExtraScaleY, desired, 0.30000001192092896f, 0.10000000149011612f, 0.009999999776482582f);
     return 0;
 }
+
+#if defined(GABI_GAME_BUILD) && GABI_T60
+// The deck may precede its flame. Calculate exactly the destination that
+// its next mode_proc_call will send. At close the deck owns the lift and
+// shock, the normal flame search still owns the emitter and scale changes.
+extern "C" __attribute__((visibility("default"))) void wwhd_fork_lift_flame(fopAc_ac_c* deck) {
+    const u32 now = t60_step_counter();
+    for (const auto& s : liftSources) {
+        if (!s.address || now - s.stamp != 1) continue;
+        gabi::Local<be<u32>> key;
+        *key.get() = s.process;
+        auto* a = gabi::call<Act_c*>(0x025D5218, 0x025E1234u, key.get());
+        if (!a || gabi::ea(a) != s.address || a->mBsPcId != s.process ||
+            s16(a->mProcName) != 0x10b) continue;
+        // Match fopAc_Execute's event, stopStatus and no-cull-execute
+        // checks. In particular, an event can freeze just the producer.
+        const s32 move = gabi::call<s32>(0x02540158, dComIfGp_getEvent(), a);
+        if (move != 2 && (!move || (a->actor_status & gabi::load<u32>(0x101F3084)) ||
+            ((a->actor_status & fopAcStts_NOCULLEXEC_e) && (a->actor_condition & fopAcCnd_NODRAW_e))))
+            continue;
+        if (!previewLift(a, liftPreview)) continue;
+        FlameDelivery* slot = nullptr;
+        for (auto& d : liftDeliveries) {
+            if (d.matches(deck, a)) { slot = nullptr; break; }
+            if (!slot && (!d.source || d.stamp != now)) slot = &d;
+        }
+        if (!slot) continue; // Fall back to the ordinary search at capacity.
+        *slot = {s.address, s.process, gabi::ea(deck), deck->mBsPcId, now};
+        readingFlame = true;
+        liftup_mflft(deck, a);
+        readingFlame = false;
+    }
+}
+#endif
 
 /* 02344A8C */
 void daObjFlame::Act_c::mode_wait() {
@@ -973,9 +1082,13 @@ s32 Flame_Method_Delete(Act_c* actor) {
 }
 /* 023455E0 */
 s32 Flame_Method_Execute(Act_c* actor) {
+    noteFlame(actor);
     t60w::Guard<Act_c> t60g(actor, t60objw::Logic<Act_c>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
-    if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
+    if (t60g.skip) {
+        if (fork60::rope::paired() && !t60::tick30() && previewLift(actor, liftPreview))
+            Flame_search(liftup_mflft, actor);
         return 1;
+    }
     auto attr = [&]() {
         u32 type = actor->mType;
         if (type >= 4) {

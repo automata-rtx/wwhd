@@ -12,6 +12,10 @@
 #include "true60.h"
 #include "d/d_camera_delta_t60.h" // FORK
 #include "d/d_camera_ride_t60.h"
+#include "d/d_camera_hybrid.h"
+
+static camera_key_t60::PerCam<hybridCamera::Centre> s_rideCentre;
+static camera_key_t60::PerCam<hybridCamera::Centre> s_rideTarget;
 
 /* true60 (the per-step smoothing rule, 4, mode-start-once): the engine-2 camera modes at N steps per 30 Hz frame (the converted
  * camera runs them on every step). hungCamera's entry transition moves a share k = r / W of the way per 30 Hz frame
@@ -2488,6 +2492,8 @@ bool dCamera_c::rideCamera(s32 style) {
     gabi::Local<cXyz> r, d, s;
     relationalPos(r, mpPlayerActor.get(), centerOffset);
     cXyz_mi(r, d, &p->mCenterTarget);
+    if (hybridCamera::pair() && mStyleSettle0)
+      s_rideTarget().track(this, p->mpShip.get(), *r, *d, p->mCenterFollowRatio, p->mCenterFollowRatio);
     cXyz_ml(d, s, e2R(p->mCenterFollowRatio));
     PSVECAdd(&p->mCenterTarget, s, &p->mCenterTarget);
   }
@@ -2551,6 +2557,8 @@ bool dCamera_c::rideCamera(s32 style) {
     mul->y = e2R(centerFollowY);
     mul->z = e2R(centerFollowXZ);
     cXyz_mi(&p->mCenterTarget, d, &mViewCache.mCenter);
+    if (hybridCamera::pair())
+      s_rideCentre().track(this, p->mpShip.get(), p->mCenterTarget, *d, centerFollowXZ, centerFollowY);
     cameraEngineVectorProduct(d.get(), s.get(), mul.get()); /* cXyz * cXyz */
     PSVECAdd(&mViewCache.mCenter, s, &mViewCache.mCenter);
   }

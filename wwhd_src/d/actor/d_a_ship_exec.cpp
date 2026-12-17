@@ -8,6 +8,8 @@
 #include "d/actor/d_a_ship_exec.h"
 #include "d/actor/d_a_ship_t60.h"
 #include "d/t60conv.h"
+#include "d/actor/fork_sailing.h"
+#include "d/fork_hybrid.h"
 
 u32 g_ship60TillerWholeStep = 0xFFFFFFFFu; /* true60 (frame form) */
 u32 g_ship60YExactStep = 0xFFFFFFFFu; /* true60 (frame form): the step whose y the exact frame move set */
@@ -308,6 +310,29 @@ static inline void ship_sightLaunch(daShip_c* s) {
     sight.mAngle.x = ax;
 }
 
+// FORK: measure turn recovery in pairs of active steps from the water
+// contact. Landing is after the decrement site and can occur on either half.
+struct ShipWaterTimer {
+    const daShip_c* owner;
+    u32 process;
+    bool half;
+
+    void advance(daShip_c* ship) {
+        if (owner != ship || process != ship->mBsPcId || !ship->mLandTimer)
+            reset(ship);
+        if (ship->mLandTimer > 0) {
+            half = !half;
+            if (!half) ship->mLandTimer--;
+        }
+    }
+    void reset(daShip_c* ship) {
+        owner = ship;
+        process = ship->mBsPcId;
+        half = false;
+    }
+};
+static ShipWaterTimer shipWaterTimer;
+
 /* 02477A24 */
 BOOL daShip_c::execute() {
     // HD: in the Tower of the Gods the boat waits at a fixed place
@@ -399,7 +424,10 @@ BOOL daShip_c::execute() {
                     daSFLG_SHOOT_CANNON_e | daSFLG_UNK100000_e | daSFLG_UNK8000000_e |
                     daSFLG_UNK80000000_e);
     }
-    if (mLandTimer > 0 && ship60_first()) { /* true60: as mCrashTimer (setYPos sets it after this) */
+    const bool waterStep = fork60::mode() == 1 && t60::steps() == 2 && t60::dt() == .5f;
+    if (waterStep) {
+        shipWaterTimer.advance(this);
+    } else if (mLandTimer > 0 && ship60_first() && fork60::step()) { /* true60: as mCrashTimer (setYPos sets it after this) */
         mLandTimer--;
     }
     if (checkStateFlg(daSFLG_UNK20_e)) {
@@ -610,10 +638,13 @@ BOOL daShip_c::execute() {
                     cLib_chaseF(&speedF, 100.0f, 3.0f);
                     offStateFlg(daSFLG_UNK2000000_e);
                 }
-                if (speed.y > 0.0f && !(speed.y > -gravity)) {
+                auto* helm = sailing::sample(this);
+                if (speed.y > 0.0f && !(speed.y > (helm ? -gravity * .5f : -gravity))) {
                     onStateFlg(daSFLG_UNK100_e);
                 }
+                const f32 fromX = current.pos.x, fromZ = current.pos.z;
                 fopAcM_posMoveF(this, &mStts.m_cc_move);
+                if (helm) sailing::travel(this, *helm, fromX, fromZ, 0, true);
                 mBeltSpeed.copy(*cXyz_Zero);
             } else if ((mTornadoActor || mWhirlActor) && (u8)ship_exec_play()->mEventRun == 0) {
                 f32 step;
@@ -727,16 +758,24 @@ BOOL daShip_c::execute() {
                 speed.z = (speedF * cM_scos(current.angle.y)) * cM_scos(t60pitch);
                 const bool t60mv = t60ff && (f32)mStts.m_cc_move.x == 0.0f && (f32)mStts.m_cc_move.y == 0.0f &&
                                    (f32)mStts.m_cc_move.z == 0.0f;
+                auto* helm = sailing::sample(this);
+                const f32 fromX = current.pos.x, fromZ = current.pos.z;
                 if (t60mv) {
-                    t60c::moveBegin(&current.pos.x, &current.pos.z, 0xA50);
+                    if (!helm) t60c::moveBegin(&current.pos.x, &current.pos.z, 0xA50);
                     t60c::moveBegin(&current.pos.y, &current.pos.y, 0xA51); /* (y on its own key) */
                 }
                 fopAcM_posMove(this, &mStts.m_cc_move);
+                if (helm) sailing::travel(this, *helm, fromX, fromZ, t60pitch, false);
                 if (t60mv) {
-                    t60c::moveEnd(&current.pos.x, &current.pos.z, &speed.x, &speed.z, 0xA50);
-                    t60c::moveEnd(&current.pos.y, &current.pos.y, &speed.y, &speed.y, 0xA51);
+                    if (helm) {
+                        const f32 rise = sailing::pitchTravel(this, *helm, t60pitch);
+                        t60c::moveEnd(&current.pos.y, &current.pos.y, &rise, &rise, 0xA51);
+                    } else {
+                        t60c::moveEnd(&current.pos.x, &current.pos.z, &speed.x, &speed.z, 0xA50);
+                        t60c::moveEnd(&current.pos.y, &current.pos.y, &speed.y, &speed.y, 0xA51);
+                    }
                     g_ship60YExactStep = t60_step_counter();
-                    if (t60::first_step()) { /* mFwdVel's frame value: the tick30 landing's own f32 operations */
+                    if (!helm && t60::first_step()) { /* mFwdVel's frame value: the tick30 landing's own f32 operations */
                         s_ship60FwdPred.dx = (t60Pos0X + (f32)speed.x) - t60Pos0X;
                         s_ship60FwdPred.dz = (t60Pos0Z + (f32)speed.z) - t60Pos0Z;
                         s_ship60FwdPred.stamp = t60_step_counter();
@@ -811,7 +850,10 @@ BOOL daShip_c::execute() {
         ship_cpf(current.pos.x, previousPosition->x);
         ship_cpf(current.pos.z, previousPosition->z);
     }
+    const bool airborne = waterStep && checkStateFlg(daSFLG_FLY_e);
     setYPos();
+    if (airborne && !checkStateFlg(daSFLG_FLY_e))
+        shipWaterTimer.reset(this);
 
     f32 diff = mWaterY - current.pos.y;
     gabi::at<ShipExecTrack>(gabi::ea(mTrack))->mBaseY = mWaterY; /* mTrack.setWaterY */
@@ -829,7 +871,7 @@ BOOL daShip_c::execute() {
     }
     diff += 5.0f;
     /* true60 (frame form): m03D8 (the wake's height over the water) once a frame, on the tick30 step at dt 1
-     * from the frame-end water and y (A's); the earlier steps keep it (the water is the previous frame's there) */
+     * from the frame-end water and y (A's). Hybrid samples live hull water above, independently of this fade. */
     if (t60ff && !t60::tick30()) {
         mOldShapeAngleX = shape_angle.x;
         mOldShapeAngleZ = shape_angle.z;
@@ -1216,7 +1258,14 @@ BOOL daShip_c::execute() {
     bool t60fwd = true;
     f32 fwdDt = t60::dt();
     if (t60ff) {
-        if (t60::first_step() && s_ship60FwdPred.valid && s_ship60FwdPred.stamp == t60_step_counter()) {
+        const auto* helm = sailing::sample(this);
+        if (helm && !helm->paired && helm->moved && helm->x == current.pos.x && helm->z == current.pos.z) {
+            // After a partial interval the next jump check needs live velocity.
+            // A clipped move instead reports its measured displacement below.
+            xz3->x = speed.x;
+            xz3->z = speed.z;
+            fwdDt = 1.0f;
+        } else if (t60::first_step() && s_ship60FwdPred.valid && s_ship60FwdPred.stamp == t60_step_counter()) {
             xz3->x = s_ship60FwdPred.dx;
             xz3->z = s_ship60FwdPred.dz;
             fwdDt = 1.0f;

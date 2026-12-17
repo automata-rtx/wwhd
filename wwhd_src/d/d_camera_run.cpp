@@ -290,6 +290,8 @@ u32 dCamera_c::Run() {
             if (camera_run_t60::eventEngineRuns(alg, dCamAlg_EVENT_CAMERA_e)) {
                 float dt0 = camera_run_t60::beginEventEngine(alg, dCamAlg_EVENT_CAMERA_e);
                 res = camera_run_t60::endEventEngine(alg, dCamAlg_EVENT_CAMERA_e, dt0, callEngine(this, alg, mCurStyle));
+                if (res && t60::dt() != 1.0f)
+                    camera_follow_whole_t60::checkedView(this, alg);
             } else {
                 res = camera_run_t60::heldEventEngineRes();
             }

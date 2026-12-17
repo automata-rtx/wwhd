@@ -12,6 +12,7 @@
 #include "port_hooks.h"
 #include "true60.h"
 #include "d/actor/d_a_player_t60.h"
+#include "d/actor/d_a_player_cut_hybrid.h"
 #include "d/actor/d_a_player_heading_t60.h"
 #include "d/actor/d_a_player_grabwear_t60.h"
 #include "d/actor/d_a_player_upperplay_t60.h" /* true60: an upper control left mid-frame keeps the frame's play */
@@ -1024,11 +1025,16 @@ void daPy_lk_c::animeUpdate() {
     u32 underPack1 = reinterpret_cast<Player01AnmRatioPack *>(mAnmRatioUnder)[1].mpAnmTransform.v;
     /* true60 (2026-11-16, new animations: play order as in the original): a frame control whose animation was set
      * on an earlier step of this frame (not its tick30 step) is not played until the next frame (d_a_player_t60.h) */
+    const bool cutPlay = !t60::first_step() && hybridLink::cut::active(this);
     if (!lkT60_anmSetPending(gabi::ea(&mFrameCtrlUnder[0]))) {
         const f32 put = lkT60_rateHoldBegin(&mFrameCtrlUnder[0], 0); /* true60: the frame-start rate (d_a_player_t60.h) */
         Player01_updateFrameCtrl(&mFrameCtrlUnder[0]);
         lkT60_rateHoldEnd(&mFrameCtrlUnder[0], 0, put);
         lkT60_noteEndState(0, &mFrameCtrlUnder[0]); /* true60: the frame-end state (d_a_player_upperplay_t60.h) */
+    } else if (cutPlay) {
+        // FORK: first half a tick since cut init. Use the new control's
+        // rate, never the rate held from the outgoing procedure.
+        Player01_updateFrameCtrl(&mFrameCtrlUnder[0]);
     } else {
         lkT60_applyEndState(0, &mFrameCtrlUnder[0]); /* true60: a set on an earlier step: the old play's end state */
     }
@@ -1056,6 +1062,8 @@ void daPy_lk_c::animeUpdate() {
             lkT60_rateHoldEnd(&mFrameCtrlUpper[0], 2, put);
             lkT60_upperPlayed(0); /* true60: the frame's play noted (d_a_player_upperplay_t60.h) */
             lkT60_noteEndState(2, &mFrameCtrlUpper[0]); /* true60: the frame-end state (d_a_player_upperplay_t60.h) */
+        } else if (cutPlay) {
+            Player01_updateFrameCtrl(&mFrameCtrlUpper[0]);
         } else {
             lkT60_applyEndState(2, &mFrameCtrlUpper[0]); /* true60: a set on an earlier step: the old play's end state */
         }

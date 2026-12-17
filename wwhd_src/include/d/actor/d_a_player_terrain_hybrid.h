@@ -18,6 +18,9 @@ template<class L> static inline bool ordinary(L* p) {
 
 template<class L> static inline bool airborne(L* p) {
     const s32 action = p->mCurProc;
+    // Let the battle procedure see real terrain before it chooses a cut.
+    // BT_JUMP begins on the ground and launches only when its pose starts.
+    if (battleAir(action)) return action != 0x5d || p->mProcVar6 != 0;
     // Side hop, backflip, fall, small jump and auto jump without carried glide.
     return action == 0x0a || action == 0x22 || action == 0x27 || action == 0x29 ||
            (action == 0x24 && p->mProcVar0 <= 0);

@@ -4,6 +4,9 @@
 #pragma once
 #include "d/fork_blade.h"
 #include "d/fork_pickup.h"
+#include "d/actor/fork_keese.h"
+#include "d/actor/d_a_st_contact.h"
+#include "d/actor/fork_rope_contact.h"
 
 namespace fork60::blade {
 struct Id {
@@ -20,6 +23,20 @@ inline bool receiver(unsigned profile) {
     // Both attack and crystal switches submit and consume on each half.
     return profile == 0xbc || profile == 0xbd || profile == 0xbf || profile == 0xce ||
            profile == 0x136 || profile == 0x1c3;
+}
+// A whole actor profile is too broad. A Keese has separate attack and
+// damage spheres. A Stalfos also has detachable parts and a weapon.
+inline bool splitTarget(Id id, unsigned profile, cCcD_Obj* obj, bool sword) {
+    const unsigned offset = gabi::ea(obj) - id.actor;
+    if (profile == 0x5b && gabi::ea(obj->mStts.get()) == id.actor + 0x43c)
+        return rope::submitted(id.actor, id.process, offset);
+    if (profile == 0xd7 && offset == 0x98c)
+        return keese::registered(id.actor, id.process);
+    if (profile == 0xbe && stalfos::bone(offset))
+        return stalfos::registered(id.actor, id.process) &&
+               (sword || (gabi::ea(obj->mStts.get()) == id.actor + stalfos::status &&
+                          stalfos::projectile(id.actor, id.process)));
+    return false;
 }
 
 struct History {
@@ -92,8 +109,12 @@ struct Sweep {
         target = owner(tg);
         const short profile = target.actor ? gabi::load<short>(target.actor + 0xe) : 0;
         fast = target.actor && gabi::load<unsigned>(target.actor + 4) == target.process &&
-               (receiver(profile) || (profile == 0xff && pickup::registered(target.actor, target.process))) &&
+               (receiver(profile) || splitTarget(target, profile, tg, true) ||
+                (profile == 0xff && pickup::registered(target.actor, target.process))) &&
                !t60_held(target.process);
+        // The lift has three independent health pools. Only the same
+        // rope can have consumed the first half of this sweep.
+        if (profile == 0x5b) target.actor = gabi::ea(tg);
         if (middle) return fast;
         if (extra && !(fast && paired)) return false;
         return !paired || !history.delivered(target);

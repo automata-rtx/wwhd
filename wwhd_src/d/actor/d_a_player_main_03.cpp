@@ -27,7 +27,9 @@
 #include "d/actor/d_a_player_footbg_t60.h"
 #include "d/actor/d_a_player_posadd_t60.h"
 #include "d/actor/d_a_player_hybrid.h" /* FORK */
+#include "d/actor/d_a_player_cut_hybrid.h"
 #include "d/actor/d_a_player_terrain_hybrid.h"
+#include "d/actor/d_a_player_walk_hybrid.h"
 #include "d/fork_contact.h"
 #include "d/actor/d_a_player_cohold_t60.h" /* true60 */
 #include "d/actor/d_a_player_swimrise_t60.h"
@@ -1011,7 +1013,10 @@ BOOL daPy_lk_c::checkNextActionFromButton() {
         if (!LK_checkCurse()) {
             u16 eq = mEquipItem;
             if (eq == LinkActionConstants::daPyItem_SWORD_e) {
-                if (mNoResetFlg0 & LinkActionConstants::daPyFlg0_UNK4) {
+                // A new B edge on the opening step also sets the held bit.
+                // Only a continuing hold should turn recovery into a charge.
+                if ((mNoResetFlg0 & LinkActionConstants::daPyFlg0_UNK4) &&
+                    !((mItemTrigger & 2) && hybridLink::cut::active(this))) {
                     return procCutTurnCharge_init();
                 }
                 if (mItemTrigger & 2 /* swordTrigger() */) {
@@ -4747,7 +4752,22 @@ void daPy_lk_c::posMoveFromFootPos() {
     xz->z = d->z;
     xz->y = 0.0f;
     f64 step = LinkActionApi::sqrtWide(LinkActionApi::squareMagnitude(xz.get()));
+    // WAIT -> MOVE holds the new procedure on its entry frame. Sample
+    // only the missing locomotion, never the action or animation twice.
+    auto& walk = *hybridLink::wwhd_fork_walk();
+    const bool walking = hybridLink::split() && mCurProc == LinkMotionConstants::daPyProc_MOVE_e;
+    const bool previousWalk = !t60::first_step() && walk.recent(this, 1) &&
+                              (walking || mCurProc == 4); // a clip can force WAIT
+    if (walking && previousWalk && walk.entry && walk.matches(this, 1))
+        hybridLink::wwhd_fork_walk_entry(this);
+    const bool part = walking && walk.matches(this, 0) && walk.partial;
+    if (!t60::first_step() && (part || (previousWalk && !walk.matches(this, 0))))
+        hybridLink::remainder.begin(this);
     f32 r = m3598;
+    // A terminal stop changes to WAIT (no toe travel). Do not create
+    // a spurious outward step that would have to reverse on arrival.
+    const bool stopped = part && walk.end.speed <= .001f;
+    if (stopped) r = 0;
     /* true60: the foot's travel over this step is dt of a frame's (the animation advanced rate x dt):
      * per frame it is travel / dt, the unit speedF and mFootMoveDist keep. mFootMoveDist is the original's per-frame
      * filter memory (0.3 new + 0.7 old while the stick is steady): it stays on the 30 Hz grid. Each step smooths its own
@@ -4797,7 +4817,8 @@ void daPy_lk_c::posMoveFromFootPos() {
             step = lk_fmaddsD(step, 0.3f, mFootMoveDist * 0.7f);
         }
     }
-    f32 ns = mNormalSpeed;
+    const float oldForward = part ? (float)speedF : 0;
+    f32 ns = part ? walk.end.speed : (f32)mNormalSpeed;
     f32 v = ns * (1.0f - r);
     if (ns < 0.0f) {
         v = (f32)(-(step * (f64)r - (f64)v)); /* fnmsubs */
@@ -4856,7 +4877,7 @@ void daPy_lk_c::posMoveFromFootPos() {
             }
             /* true60 (d_a_player_heading_t60.h): on a turning frame's earlier steps the move's
              * heading is the frame's whole turn (the frame-end heading A moves the frame along); dt 1: current.angle.y */
-            u16 ay = (u16)lkT60_moveHeading(current.angle.y);
+            u16 ay = part ? (u16)walk.end.yaw : (u16)lkT60_moveHeading(current.angle.y);
             speed.x = v * cM_ssin(ay);
             speed.z = speedF * cM_scos(ay);
         }
@@ -4904,6 +4925,15 @@ void daPy_lk_c::posMoveFromFootPos() {
         if (lkT60_swimRiseHeldPush(speed.y, lkT60Held, &lkT60Vy)) {
             speed.y = lkT60Vy;
         }
+    }
+    // A velocity-first half interval travels v0/2 + 3*(v1-v0)/8.
+    // Give the move hook its corresponding rate. Publish the actual
+    // halfway velocity below, before execute takes the next speed sample.
+    const float endX = part ? (float)speed.x : 0, endZ = part ? (float)speed.z : 0;
+    if (part) {
+        speed.x = stopped ? 0.f : (float)(.25 * mOldSpeed.x + .75 * endX);
+        speed.z = stopped ? 0.f : (float)(.25 * mOldSpeed.z + .75 * endZ);
+        speedF = (oldForward + speedF) * .5f;
     }
     f32 oldY = speed.y;
     f32 sy;
@@ -4977,6 +5007,10 @@ void daPy_lk_c::posMoveFromFootPos() {
     } else {
         lkT60_posAddReset(); /* true60: the residual never crosses a dt-1 add */
         LinkMotionApi::addVector(&current.pos, PORT_LINK_MOVE(&speed) /* the port's movement mods (port_hooks.h) */, &current.pos);
+    }
+    if (part) {
+        speed.x = (mOldSpeed.x + endX) * .5f;
+        speed.z = (mOldSpeed.z + endZ) * .5f;
     }
     for (int i = 0; i < 2; i++) {
         LinkMotionFootData &footData =

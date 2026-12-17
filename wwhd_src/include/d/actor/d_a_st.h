@@ -457,6 +457,8 @@ struct st_class : fopEn_enemy_c {
 WWHD_OFFSET(st_class, mPhase, 0x3C8);
 WWHD_OFFSET(st_class, mpMorf, 0x3D8);
 WWHD_OFFSET(st_class, mAcchCir, 0x428);
+WWHD_OFFSET(st_class, mBodySph, 0x668);
+WWHD_OFFSET(st_class, mWeaponSph, 0xE9C);
 WWHD_OFFSET(st_class, mParts, 0xFF0);
 WWHD_OFFSET(st_class, mSmokeCallBack, 0x20D0);
 WWHD_OFFSET(st_class, mShadowId, 0x25A8);

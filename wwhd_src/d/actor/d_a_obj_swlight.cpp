@@ -2,6 +2,7 @@
  * HD uses expanded animation caches and shader uniforms; marked functions preserve
  * the verified HD call and store order. */
 #include "d/actor/d_a_obj_swlight.h"
+#include "d/actor/d_a_obj_swlight_hybrid.h"
 using daObjSwlight::Act_c;
 #include "gc_api/JSystem/JUTAssert.h"
 #include "gc_api/m_Do/m_Do_mtx.h"
@@ -176,6 +177,7 @@ s32 Act_c::_create() {
         swlightSetCullSphere(this, 0.f, 0.f, 0.f, 240.f);
         init_cc();
         init_eye_pos();
+        hybridPuzzle::reset<hybridPuzzle::Light>(this);
         if (mType == 0) {
             if (sw(this)) {
                 mPower = 1.f;
@@ -279,6 +281,10 @@ void Act_c::init_eye_pos() {
 /* 0239625C */
 bool Act_c::chk_light() {
     dComIfG_inf_c *game = reinterpret_cast<dComIfG_inf_c *>(dComIfGp_get());
+    if (auto* clock = hybridPuzzle::lightClock(this)) {
+        bool hit = clock->triangles(this);
+        return swlightDetectLight(&game->play.mDetect, &eyePos) || hit;
+    }
     if (swlightDetectLight(&game->play.mDetect, &eyePos))
         return true;
     bool hit = false;
@@ -291,26 +297,37 @@ bool Act_c::chk_light() {
     return hit;
 }
 /* 023962F8 */
-bool Act_c::power_up() { return swlightChaseF(&mPower, 1.f, 0.033333335f) != 0; }
+bool Act_c::power_up() {
+    if (auto* clock = hybridPuzzle::lightClock(this)) return clock->chase(this, true);
+    return swlightChaseF(&mPower, 1.f, 0.033333335f) != 0;
+}
 /* 02396334 */
-bool Act_c::power_down() { return swlightChaseF(&mPower, 0.f, 0.033333335f) != 0; }
+bool Act_c::power_down() {
+    if (auto* clock = hybridPuzzle::lightClock(this)) return clock->chase(this, false);
+    return swlightChaseF(&mPower, 0.f, 0.033333335f) != 0;
+}
 /* 0239583C */
 void Act_c::mode_norm_moon_init() {
+    if (auto* clock = hybridPuzzle::lightClock(this)) clock->halfLit = false;
     mMode = MODE_NORM_MOON;
     mLightTimer = 20;
 }
 /* 02396370 */
 void Act_c::mode_norm_moon() {
     bool lit = chk_light();
-    if (lit) {
+    bool ready = false;
+    if (auto* clock = hybridPuzzle::lightClock(this))
+        ready = clock->expose(this, lit);
+    else if (lit) {
         if (mLightTimer > 0)
             mLightTimer = (s16)mLightTimer - 1;
     } else
         mLightTimer = 20;
-    if (sw(this) || mLightTimer == 0) {
+    const bool saved = sw(this);
+    if (saved || ready || mLightTimer == 0) {
         if (power_up()) {
             sound(this, JA_SE_OBJ_LIGHT_SW_ON);
-            switch_write(this, true);
+            if (!hybridPuzzle::pair() || !saved) switch_write(this, true);
             mode_norm_sun_init();
             return;
         }
@@ -324,12 +341,14 @@ void Act_c::mode_norm_sun_init() { mMode = MODE_NORM_SUN; }
 void Act_c::mode_norm_sun() {
     if (sw(this)) {
         power_up();
-        sound(this, JA_SE_OBJ_LIGHT_SW_SUNSHINE);
+        if (!hybridPuzzle::pair() || t60::tick30())
+            sound(this, JA_SE_OBJ_LIGHT_SW_SUNSHINE);
     } else if (power_down())
         mode_norm_moon_init();
 }
 /* 023958D4 */
 void Act_c::mode_active_moon_init() {
+    if (auto* clock = hybridPuzzle::lightClock(this)) clock->halfLit = false;
     mMode = MODE_ACTIVE_MOON;
     mLightTimer = 20;
 }
@@ -337,7 +356,9 @@ void Act_c::mode_active_moon_init() {
 void Act_c::mode_active_moon() {
     bool light = chk_light();
     s16 timer;
-    if (light) {
+    if (auto* clock = hybridPuzzle::lightClock(this))
+        timer = clock->expose(this, light) ? 0 : 1;
+    else if (light) {
         timer = mLightTimer;
         if (timer > 0) {
             timer--;
@@ -359,9 +380,11 @@ void Act_c::mode_active_moon() {
 void Act_c::mode_active_sun_init() { mMode = MODE_ACTIVE_SUN; }
 /* 0239666C */
 void Act_c::mode_active_sun() {
-    if ((f32)mPower > 0.5f)
+    if ((f32)mPower > 0.5f && (!hybridPuzzle::pair() || t60::tick30()))
         sound(this, JA_SE_OBJ_LIGHT_SW_SUNSHINE);
-    if (is_switch2() || chk_light())
+    bool locked = is_switch2();
+    bool lit = !locked || hybridPuzzle::pair() ? chk_light() : false;
+    if (locked || lit)
         power_up();
     else if (power_down()) {
         switch_write(this, false);
@@ -371,10 +394,12 @@ void Act_c::mode_active_sun() {
 }
 /* 02395CA4 */
 bool Act_c::_execute() {
+    if (!fork60::step()) return true;
     t60w::Guard<Act_c> t60g(this, t60objw::Logic<Act_c>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
-    if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
+    if (t60g.skip && !hybridPuzzle::lightClock(this))
         return true;
     (this->*mode_proc[(u32)mMode])();
+    if (t60g.skip) return true; // animation playback still owns a full tick
     mBtkAnm.play();
     mBckAnm.play();
     set_mtx();

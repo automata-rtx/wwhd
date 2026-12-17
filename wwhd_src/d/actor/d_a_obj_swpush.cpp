@@ -1,5 +1,6 @@
 /** Yellow floor switch. WWHD port; */
 #include "d/actor/d_a_obj_swpush.h"
+#include "d/actor/d_a_obj_swpush_hybrid.h"
 #include "gc_api/f_op/f_op_actor.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
 using namespace daObjSwpush;
@@ -309,6 +310,7 @@ void daObjSwpush::Act_c::demo_runPause() {
 }
 /* 02398504 */
 void daObjSwpush::Act_c::demo_reqSw_init() {
+    if (auto* clock = hybridPuzzle::pushClock(this); clock && clock->preview) return;
     if (dComIfGp_evmng_existence(mEventID) && (u32)mDemoMode <= 2) {
         demo_stop_puase();
         mDemoMode = DEMO_MODE_REQ_SW;
@@ -443,18 +445,23 @@ void daObjSwpush::Act_c::calc_top_pos() {
     f32 diff = (f32)mCurHFrac - (f32)mTargetHFrac;
     f32 decay = attr("d_a_obj_swpush.cpp", "(M_type >=0) && (M_type <Type_Max)").mSpeedDecay;
     f32 spring = attr("d_a_obj_swpush.cpp", "(M_type >=0) && (M_type <Type_Max)").mSpring;
-    f32 v = gabi::fnmsubs(diff, spring, mSpeed);
-    v = gabi::fnmsubs(v, decay, v);
-    f32 h = (f32)mCurHFrac + v;
-    mCurHFrac = h;
-    mSpeed = v;
+    auto* clock = hybridPuzzle::pushClock(this);
+    const bool midpoint = clock && clock->half;
+    f32 h = mCurHFrac;
+    if (!midpoint) {
+        f32 v = gabi::fnmsubs(diff, spring, mSpeed);
+        v = gabi::fnmsubs(v, decay, v);
+        h = (f32)mCurHFrac + v;
+        mCurHFrac = h;
+        mSpeed = v;
+    }
     f32 y = (1.0f - h) * -35.5f;
     if (y < -36.5f)
         y = -36.5f;
     else
         y = (y - 1.0f) >= 0 ? 1.0f : y;
     mBottomPos = y;
-    if (mTopAimTimer > 0) {
+    if (!midpoint && mTopAimTimer > 0) {
         s16 timer = (s16)((s16)mTopAimTimer - 1);
         mTopAimTimer = timer;
         if (timer == 0)
@@ -608,13 +615,21 @@ static s32 Draw_wrapper(Act_c* a) {
 }
 /* 02398014 */
 s32 daObjSwpush::Act_c::Mthd_Execute() {
+    if (!fork60::step()) return 1;
     t60w::Guard<daObjSwpush::Act_c> t60g(this, t60objw::Logic<daObjSwpush::Act_c>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
-    if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
-        return 1;
-    (this->*swpushDemoProc[u32(mDemoMode)].run)();
-    set_push_flag();
-    (this->*swpushModeProc[u32(mMode)].run)();
-    calc_top_pos();
+    if (auto* clock = hybridPuzzle::pushClock(this)) {
+        wwhd_t60_latch_set(t60wc::key(gabi::ea(this)), ~t60wc::frameTag());
+        wwhd_t60_latch_set(t60wc::keyWhole(gabi::ea(this)), ~u32(mBsPcId));
+        if (clock->demoDue(mDemoMode))
+            (this->*swpushDemoProc[u32(mDemoMode)].run)();
+        clock->advance(this,swpushAttributes[u32(mType)]);
+    } else {
+        if (t60g.skip) return 1;
+        (this->*swpushDemoProc[u32(mDemoMode)].run)();
+        set_push_flag();
+        (this->*swpushModeProc[u32(mMode)].run)();
+        calc_top_pos();
+    }
     u8 riding = mRidingMode;
     u8 heavy = mHeavyRiding;
     mHeavyRiding = 0;
@@ -766,6 +781,7 @@ s32 daObjSwpush::Act_c::Mthd_Create() {
     mPushFlg = 0;
     mMiniPushFlg = 0;
     mVibTimer = 0;
+    hybridPuzzle::reset<hybridPuzzle::Push>(this);
     mRidingMode = 0;
     mTopAimReqHFrac = 0;
     set_btp_frame();
@@ -822,7 +838,9 @@ static BOOL jnodeCB(void* node, s32 timing) {
 }
 /* 0239705C */
 static void rideCB(void* bg, Act_c* a, fopAc_ac_c* rider) {
-    if (t60objw::cbSkip()) /* true60: a callback on each of the rider's steps: only the tick30 step's call counts */
+    if (!fork60::step()) return;
+    auto* clock = hybridPuzzle::pushClock(a);
+    if (!clock && t60objw::cbSkip())
         return;
     if (!((u32)rider->actor_status & fopAcStts_FREEZE_e))
         return;
@@ -862,6 +880,17 @@ static void rideCB(void* bg, Act_c* a, fopAc_ac_c* rider) {
         swpushSetTriangle((cM3dGTri*)tri, &points->point[v0], &points->point[v1],
                           &points->point[v2]);
         if (swpushTriangleCrossY((cM3dGTri*)tri, &rider->current.pos)) {
+            if (clock) {
+                const bool player = rider->mProfName == 0xa8;
+                if (player && clock->duplicate(rider->mBsPcId)) return;
+                if (player) {
+                    a->mVibTimer = 4;
+                    clock->vibHalf = false;
+                }
+                clock->report(a,rider,(rider->actor_status & fopAcStts_UNK8000000_e) ? 2 : 1,
+                    player && (reinterpret_cast<swpushHD::PlayerStatus*>(rider)->mPlayerStatus & 0x02000000));
+                return;
+            }
             a->mRidingMode = ((u32)rider->actor_status & fopAcStts_UNK8000000_e) ? 2 : 1;
             if (rider && rider->mProfName == 0xA8) {
                 a->mVibTimer = 4;

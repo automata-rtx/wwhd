@@ -13,12 +13,55 @@
 #include "port_hooks.h"
 #include "true60.h"
 #include "d/d_camera_bush_t60.h"
+#include "d/d_camera_hybrid.h"
 /* true60 (bumpCheck; the per-step smoothing rule): the bumped eye mEye and the bumped direction mDirection are filter states
  * that persist from frame to frame (the wall, back-wall and corner cushions, the bush and no-hit returns ease them
  * toward the collision result), and mSightFitRadius eases toward the lock-on fit radius: each per-frame ratio r is
  * 1 - (1 - r)^dt for a step (bgRatio; dt = 1 and r outside (0, 1) unchanged, bit-exact at N = 1). The camera runs in
  * a converted context (Run, profile 0x1DC); an unconverted caller keeps dt = 1. */
 static inline f32 bgRatio(f32 r) { return t60::dt() == 1.0f ? r : t60_ratio(r, t60::dt()); }
+
+// FORK: only the wall cushions depend on the preceding checked eye.
+// A lift (0x4000) can start and the wall disappear before the full Run.
+// Resume that filter at the collision stage, after the free engine and
+// lock-on radius have advanced once. Never carry the old line result.
+struct WallStep {
+    hybridCamera::Sample sample;
+    f32 x, y, z, radius;
+    s16 pitch;
+    bool lifted;
+
+    bool eligible(dCamera_c* c) const {
+        return hybridCamera::pair() && c->mStyleSettle0 && c->mCurModeTimer && c->mCurStyleTimer &&
+               !c->mIsKazeBMap && !c->chkFlag(0x20200001) && hybridCamera::automatic(camStyleAlg(c->mCurStyle));
+    }
+    void save(dCamera_c* c, bool hit) {
+        if (!t60::first_step() || !eligible(c)) return;
+        sample.record(c, c->chkFlag(0x2000) ? c->mpLockonTarget.get() : nullptr);
+        x = c->mEye.x;
+        y = c->mEye.y;
+        z = c->mEye.z;
+        radius = c->mDirection.mRadius;
+        pitch = c->mDirection.mV;
+        lifted = hit && c->chkFlag(0x4000);
+    }
+    bool resume(dCamera_c* c, bool wall) {
+        if (!t60::tick30() || !eligible(c) ||
+            !sample.matches(c, c->chkFlag(0x2000) ? c->mpLockonTarget.get() : nullptr)) return false;
+        sample.valid = false;
+        if (lifted) c->mEventFlags |= 0x4000;
+        if (wall) {
+            c->mEye.x = x;
+            c->mEye.y = y;
+            c->mEye.z = z;
+        } else if (lifted) {
+            c->mDirection.mRadius = radius;
+            c->mDirection.mV = pitch;
+        }
+        return wall || lifted;
+    }
+};
+static camera_key_t60::PerCam<WallStep> s_wallStep;
 
 static dComIfG_camera_info_class* cameraInfo(s32 id) {
     return gabi::at<dComIfG_camera_info_class>(dComIfGp_ea() + PLAY_OFF(mCameraInfo) +
@@ -1420,6 +1463,8 @@ bool dCamera_c::bumpCheck(u32 flags) {
             compWallMargin(w, c, gaze + 0.5f);
             w278->copy(*w);
             if (chkFlag(8) && (flags & CheckWallUp) && type != NewWallHit) {
+                const bool second = s_wallStep().resume(this, true);
+                auto wallRatio = [second](f32 r) { return second ? t60_ratio(r, .5f) : bgRatio(r); };
                 f32 hd = horizontalDistance(
                     cameraArgument(c.get()),
                     cameraArgument(&mCenter)); /* dCamMath::xyzHorizontalDistance */
@@ -1453,11 +1498,11 @@ bool dCamera_c::bumpCheck(u32 flags) {
                         w->copy(*o);
                         cXyz_mi(w, d, &mEye);
                         cXyz_ml(d, o,
-                                bgRatio(fieldRead<f32>(cameraSetup(this)->mWallCushion)) /* WallCushion (true60: per step) */);
+                                wallRatio(fieldRead<f32>(cameraSetup(this)->mWallCushion)) /* WallCushion (true60: per step) */);
                         PSVECAdd(&mEye, o, &mEye);
                     } else {
                         cXyz_mi(w, d, &mEye);
-                        cXyz_ml(d, h, bgRatio(fieldRead<f32>(cameraSetup(this)->mWallCushion))); /* true60: per step */
+                        cXyz_ml(d, h, wallRatio(fieldRead<f32>(cameraSetup(this)->mWallCushion))); /* true60: per step */
                         PSVECAdd(&mEye, h, &mEye);
                     }
                     mEventFlags = mEventFlags | 0x4000;
@@ -1471,7 +1516,7 @@ bool dCamera_c::bumpCheck(u32 flags) {
                     cXyz_mi(w, d, &mEye);
                     cXyz_ml(
                         d, h,
-                        bgRatio(fieldRead<f32>(cameraSetup(this)->mWallBackCushion)) /* WallBackCushion (true60: per step) */);
+                        wallRatio(fieldRead<f32>(cameraSetup(this)->mWallBackCushion)) /* WallBackCushion (true60: per step) */);
                     PSVECAdd(&mEye, h, &mEye);
                 }
             } else {
@@ -1514,12 +1559,14 @@ bool dCamera_c::bumpCheck(u32 flags) {
         } while (false);
     } else {
         type = NoHit;
+        const bool returning = s_wallStep().resume(this, false);
         if (chkFlag(0x4000)) {
             gabi::Local<CameraAngle> t, u, v2, tv;
             gabi::Local<cXyz> x, e;
-            f32 k = bgRatio((flags & CheckWallUp)
+            f32 r = (flags & CheckWallUp)
                         ? fieldRead<f32>(cameraSetup(this)->mWallBackCushion) /* WallBackCushion */
-                        : 0.2f); /* true60: per step */
+                        : 0.2f;
+            f32 k = returning ? t60_ratio(r, .5f) : bgRatio(r);
             f32 rr = mDirection.mRadius;
             mDirection.mRadius = gabi::fmadds(mViewCache.mDirection.mRadius - rr, k, rr);
             angleSubtract(cameraArgument(&mViewCache.mDirection.mV), cameraArgument(t.get()),
@@ -1564,6 +1611,7 @@ bool dCamera_c::bumpCheck(u32 flags) {
         }
     }
     sPreviousHitType = type;
+    s_wallStep().save(this, (res & 1) != 0);
     if (mIsKazeBMap != 0) {
         if (camStyleAlg(mCurStyle) != 4 || !(mEventFlags & 0x10000800))
             mEye.y = mEye.y + 25.0f;

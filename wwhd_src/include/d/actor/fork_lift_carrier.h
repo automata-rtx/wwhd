@@ -9,6 +9,11 @@ extern "C" __attribute__((visibility("default"))) int wwhd_fork_hlift_profile();
 #endif
 
 namespace fork60::lift {
+// Same eligibility for Link's landing and the passenger matrix history.
+inline bool physicalProfile(int p) {
+    return p == 0x39 || p == 0x44 || p == 0x5b || p == 0x5c || p == 0x5d ||
+           p == 0x6f || p == 0x78 || p == 0x7b;
+}
 inline u32 stepKey(u32 actor) { return actor + 0x3AF; }
 inline bool supported(u32 actor) {
     const u32 vtable = gabi::load<u32>(actor + 0xB4);

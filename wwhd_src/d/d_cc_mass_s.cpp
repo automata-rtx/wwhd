@@ -3,6 +3,7 @@
 #include "d/fork_hybrid.h" // FORK
 #include "d/fork_mass.h"
 #include "d/fork_mass_blade.h"
+#include "d/fork_contact.h" // FORK
 #include <cmath>
 static f32 l_zero = 0.0;
 static f32 l_negativeInfinity = -1000000000.0;
@@ -351,26 +352,41 @@ u32 dCcMassS_MngNative::Chk(cXyz* pos, gptr<fopAc_ac_c>* actor, dCcMassS_HitInf*
                 if (h)
                     h->mpAtObj = obj;
             }
-            if ((midPlant && !(mChkFlags & massFlag::COLLISION)) ||
+            // FORK: preserve the attack record separately. Only a body with
+            // a live displacement reader can request a midpoint reaction.
+            const bool trunk = plant && mResultCamBit == 1;
+            const bool probe = midPlant && trunk;
+            if (probe) {
+                if (!obj->mStts || !obj->mStts->mp_actor) continue;
+                const short profile = gabi::load<short>(gabi::ea(obj->mStts->mp_actor.get()) + 14);
+                if (profile != 0xa8 && profile != 0xbc && profile != 0xbd) continue;
+            }
+            if ((midPlant && !probe && !(mChkFlags & massFlag::COLLISION)) ||
                 !(obj->mCoSPrm & massFlag::COLLIDER_SET) || !massCrossCo(&mCylAttr, s, len.get()) ||
-                !(mChkFlags & massFlag::COLLISION))
+                (!probe && !(mChkFlags & massFlag::COLLISION)))
                 continue;
             fopAc_ac_c* act = obj->mStts->mp_actor;
-            *actor = act;
-            result |= massFlag::RESULT_COLLISION;
-            if (mChkFlags & massFlag::MOVE) {
+            if (probe || (mChkFlags & massFlag::MOVE)) {
                 massVecSubtract(&act->current.pos, pos, move.get());
                 move->y = z;
                 f32 mag = massVecMag(move.get());
                 if (std::fabs(mag) < l_zeroTolerance) {
                     move->x = l_one;
-                    massPlusCcMove(obj->mStts.get(), (f32)move->x, (f32)move->y, (f32)move->z);
                 } else {
                     f32 scale = (f32)((f64)(f32)*len.get() / (f64)mag);
                     massVecScale(move.get(), move.get(), scale);
-                    massPlusCcMove(obj->mStts.get(), (f32)move->x, (f32)move->y, (f32)move->z);
                 }
+                fork60::contact::XZ push{move->x, move->z};
+                bool accepted = false;
+#if defined(GABI_GAME_BUILD) && GABI_T60
+                if (trunk)
+                    accepted = fork60::contact::wwhd_fork_plant(gabi::ea(obj->mStts.get()), gabi::ea(obj), gabi::ea(pos), &push);
+#endif
+                if (probe && !accepted) continue;
+                if (!probe) massPlusCcMove(obj->mStts.get(), push.x, (f32)move->y, push.z);
             }
+            *actor = act;
+            result |= massFlag::RESULT_COLLISION;
             if (h) {
                 h->mpCoObj = obj;
                 h->mCoHitLen = (f32)*len.get();

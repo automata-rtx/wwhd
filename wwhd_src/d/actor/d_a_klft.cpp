@@ -10,6 +10,8 @@
  */
 #include "d/actor/d_a_klft.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
+#include "d/actor/fork_rope_lifts.h"
+#include "d/actor/fork_lift_wind.h"
 
 static const char* l_arcName = "Klft";
 static constexpr u32 l_aabVtable = 0x10012FE4;
@@ -30,9 +32,60 @@ const gc_tu_data gc_tu = {.safeString = 0x10012FCC};
 
 enum { PROC_PLAYER = 0xA8 };
 
+static fork60::rope::Rides klftRides;
+static fork60::liftwind::Gust klftGusts[3]{};
+static fork60::liftwind::Contact klftContacts[256]{};
+#if defined(GABI_GAME_BUILD) && GABI_T60
+namespace fork60::liftwind {
+extern "C" __attribute__((visibility("default"))) void wwhd_fork_lift_gust(unsigned index, const Gust* g) {
+    if (index < 3) klftGusts[index] = *g;
+}
+}
+#endif
+static inline void klftLoad(klft_class* i_this, fork60::rope::Load load, bool brief) {
+    f32 x = load.x;
+    f32 z = load.z;
+    if (load.player) {
+        i_this->mRideTimer = 10;
+    }
+    if (!brief || i_this->mSinkTarget == 0.f)
+        i_this->mSinkTarget = brief ? -25.f : -50.f;
+    const s16 tilt0 = i_this->mTilt, dir0 = i_this->mTiltDir;
+    f32 dist = std_sqrtf(gabi::fmadds(x, x, z * z));
+    s16 tilt = (s16)gabi::ftoi(dist * ((REG0F(0) + 30.0f) / i_this->scale.z));
+    cLib_addCalcAngleS2(&i_this->mTilt, tilt, 10, 0x800);
+    cLib_addCalcAngleS2(&i_this->mTiltDir, cM_atan2s(load.x, load.z), 2, 0x2000);
+
+    if (brief) {
+        i_this->mTilt = fork60::rope::halfAngle(tilt0, i_this->mTilt);
+        i_this->mTiltDir = fork60::rope::halfAngle(dir0, i_this->mTiltDir);
+    }
+    if (load.moving) {
+        f32 dz = std_fabsf(load.dz) * (REG0F(4) + 100.0f);
+        if (dz > REG0F(6) + 200.0f) {
+            i_this->mRotTarget.x = dz;
+        }
+        f32 dx = std_fabsf(load.dx) * (REG0F(4) + 100.0f);
+        if (dx > REG0F(6) + 200.0f) {
+            i_this->mRotTarget.z = dx;
+        }
+        f32 k = REG0F(8) + 2.0f;
+        dx = std_fabsf(load.dx) * k;
+        if (dx > 10.0f && i_this->mSwayAmplitude.x < dx) {
+            i_this->mSwayTarget.x = dx;
+        }
+        dz = std_fabsf(load.dz) * (REG0F(8) + 2.0f);
+        if (dz > 10.0f && i_this->mSwayAmplitude.z < dz) {
+            i_this->mSwayTarget.z = dz;
+        }
+    }
+}
+
 /* 0219F608 */
 static void ride_call_back(dBgW* bgw, fopAc_ac_c* i_actor, fopAc_ac_c* rider) {
-    if (t60objw::cbSkip()) /* true60: a callback on each of the rider's steps: only the tick30 step's call counts */
+    if (!fork60::step()) return;
+    const bool sample = fork60::rope::sampling(bgw);
+    if (!sample && t60objw::cbSkip()) /* true60: a callback on each of the rider's steps: only the tick30 step's call counts */
         return;
     const f32 t60Prev = t60_set_dt(1.0f); /* true60: the counted call at dt 1, as plain calls (no scope object under the glue): A's once-a-frame eases (cLib) take the whole frame, not the rider's 1/N (kita cbBegin; half-ease audit, 2026-11-21) */
     klft_class* i_this = (klft_class*)i_actor;
@@ -54,37 +107,19 @@ static void ride_call_back(dBgW* bgw, fopAc_ac_c* i_actor, fopAc_ac_c* rider) {
     arg->copy(*tmp.get());
     MtxPosition(arg.get(), old.get());
 
-    f32 x = now->x;
-    f32 z = now->z;
-    if (rider != nullptr && fpcM_GetName(rider) == PROC_PLAYER) {
-        i_this->mRideTimer = 10;
-    }
-    i_this->mSinkTarget = -50.0f;
-    f32 dist = std_sqrtf(gabi::fmadds(x, x, z * z));
-    s16 tilt = (s16)gabi::ftoi(dist * ((REG0F(0) + 30.0f) / i_this->scale.z));
-    cLib_addCalcAngleS2(&i_this->mTilt, tilt, 10, 0x800);
-    cLib_addCalcAngleS2(&i_this->mTiltDir, cM_atan2s(now->x, now->z), 2, 0x2000);
-
-    f32 sx = CPad_GET_STICK_POS_X(0);
-    f32 sy = CPad_GET_STICK_POS_Y(0);
-    if (std_fabsf(sx) + std_fabsf(sy) > 0.1f || std_fabsf(i_this->mSpeed) > 0.0001f) {
-        f32 dz = std_fabsf(now->z - old->z) * (REG0F(4) + 100.0f);
-        if (dz > REG0F(6) + 200.0f) {
-            i_this->mRotTarget.x = dz;
+    const f32 sx = CPad_GET_STICK_POS_X(0), sy = CPad_GET_STICK_POS_Y(0);
+    fork60::rope::Load load{now->x, now->y, now->z, now->x - old->x, now->z - old->z,
+        rider != nullptr && fpcM_GetName(rider) == PROC_PLAYER,
+        std_fabsf(sx) + std_fabsf(sy) > .1f || std_fabsf(i_this->mSpeed) > .0001f};
+    bool brief = sample && t60Prev == .5f;
+    if (!sample || klftRides.report(i_this, bgw, rider->mBsPcId, load, brief)) {
+        if (brief && t60OldP != &rider->old.pos) {
+            cXyz_mi(&rider->old.pos, tmp.get(), &i_this->mCenter);
+            MtxPosition(tmp.get(), old.get());
+            load.dx = now->x - old->x;
+            load.dz = now->z - old->z;
         }
-        f32 dx = std_fabsf(now->x - old->x) * (REG0F(4) + 100.0f);
-        if (dx > REG0F(6) + 200.0f) {
-            i_this->mRotTarget.z = dx;
-        }
-        f32 k = REG0F(8) + 2.0f;
-        dx = std_fabsf(now->x - old->x) * k;
-        if (dx > 10.0f && i_this->mSwayAmplitude.x < dx) {
-            i_this->mSwayTarget.x = dx;
-        }
-        dz = std_fabsf(now->z - old->z) * (REG0F(8) + 2.0f);
-        if (dz > 10.0f && i_this->mSwayAmplitude.z < dz) {
-            i_this->mSwayTarget.z = dz;
-        }
+        klftLoad(i_this, load, brief);
     }
     t60_set_dt(t60Prev);
 }
@@ -146,9 +181,112 @@ static BOOL daKlft_Draw(klft_class* i_this) {
     return TRUE;
 }
 
+static inline void klftMatrix(klft_class* i_this, s16 tilt) {
+    MtxTrans(i_this->current.pos.x, i_this->current.pos.y, i_this->current.pos.z, 0);
+    mDoMtx_YrotM(calc_mtx(), i_this->shape_angle.y);
+    mDoMtx_YrotM(calc_mtx(), i_this->mTiltDir);
+    mDoMtx_XrotM(calc_mtx(), tilt);
+    mDoMtx_YrotM(calc_mtx(), (s16)-i_this->mTiltDir);
+    mDoMtx_XrotM(calc_mtx(), i_this->shape_angle.x);
+    mDoMtx_ZrotM(calc_mtx(), i_this->shape_angle.z);
+    {
+        Mtx34* src = calc_mtx();
+        i_this->mpModel->setBaseTRMtx(src);
+    }
+    PSMTXCopy(calc_mtx(), &i_this->mBgMtx);
+    MtxTrans(0.0f, REG0F(7) - 400.0f, 0.0f, 1);
+    {
+        gabi::Local<cXyz> z;
+        z->set(0.0f, 0.0f, 0.0f);
+        MtxPosition(z.get(), &i_this->mCenter);
+    }
+}
+
+// Use the sagging path itself, including the changing wave phase. Keep
+// mCenter at the collision sample for ride_call_back. The wheel, audio
+// and sink integrator advance only in the closing execute.
+static inline void klftHalf(klft_class* a, fork60::rope::Envelope e) {
+    using namespace fork60::rope;
+    gabi::Local<be<f32>> speed;
+    *speed.get() = a->mSpeed;
+    auto* link = dComIfGp_getLinkPlayer();
+    const auto& sender = klftGusts[2];
+    const bool known = link && sender.actor == gabi::ea(link) && sender.process == link->mBsPcId &&
+                       t60_step_counter() - sender.step == 1;
+    auto& contact = klftContacts[u32(a->mpBgW->m_id)];
+    const bool riding = a->mRideTimer > 1 || klftRides.playerAtMidpoint(a, a->mpBgW);
+    contact.begin(a, known ? sender.yaw : link ? s16(link->shape_angle.y) : 0, riding);
+    const unsigned hits = contact.hits;
+    if (contact.tail) {
+        *speed.get() = contact.remaining;
+    } else if (hits & 1) {
+        const s16 yaw = contact.yaw;
+        const s16 angle = s16(yaw + (riding ? 0 : 0x8000) - a->current.angle.y);
+        gabi::Local<cXyz> wind, projected;
+        wind->set(0.f, 0.f, (REG0F(13) + .5f) * (riding ? 1.f : .5f));
+        mDoMtx_YrotS(calc_mtx(), angle);
+        MtxPosition(wind.get(), projected.get());
+        cLib_addCalc2(speed.get(), projected->z, 1.f, .01f);
+    } else if (hits & 6) {
+        const float power = riding ? 1.f : .5f;
+        const float target = (REG0F(16) + .85f) * power;
+        cLib_addCalc2(speed.get(), hits & 2 ? -target : target, 1.f, .1f);
+    } else {
+        cLib_addCalc2(speed.get(), a->mSpeedTarget, 1.f, .01f);
+    }
+    // A command first observed at the preceding midpoint already spent
+    // half its acceleration. Finish that segment before starting another.
+    const float v = a->mSpeed;
+    const float mid = contact.tail ? *speed.get() : v + .5f * (*speed.get() - v);
+    float p = a->mPos + (contact.tail ? .5f * v + .75f * (mid - v) : travel(v, *speed.get()));
+    contact.speed = p < 20.f || p > 80.f ? 0.f : mid;
+    p = p < 20.f ? 20.f : p > 80.f ? 80.f : p;
+    contact.position = p;
+    const float sag = cM_ssin(cM_rad2s(p * .01f * 3.1415927f));
+    const s16 t = a->mCounter;
+    auto& pos = a->current.pos;
+    const float x = pos.x, y = pos.y, z = pos.z;
+    pos.x = a->mPathP0.x + a->mPathDir.x * p * .01f + wave(t, 750) * e.x * sag;
+    pos.z = a->mPathP0.z + a->mPathDir.z * p * .01f + wave(t, 900) * e.z * sag;
+    pos.y = a->mPathP0.y + a->mPathDir.y * p * .01f +
+        gabi::fmadds(sag, e.sink - 100.f + REG0F(0), REG0F(2) - 100.f) +
+        wave(t, 1500) * (e.x + e.z) * (REG0F(1) + 1.f) * sag;
+    const s16 pitch = a->shape_angle.x, roll = a->shape_angle.z;
+    a->shape_angle.x = ease(a->current.angle.x, 0, 10, 512) + gabi::ftoi(wave(t, 1500) * e.pitch);
+    a->shape_angle.z = ease(a->current.angle.z, 0, 10, 512) + gabi::ftoi(wave(t, 1300) * e.roll);
+    const s16 tilt = a->mTilt, dir = a->mTiltDir;
+    klftRides.preview(a, a->mpBgW, [](klft_class* lift, Load load, bool) {
+        const float dist = std_sqrtf(gabi::fmadds(load.x, load.x, load.z * load.z));
+        const s16 goal = s16(gabi::ftoi(dist * ((REG0F(0) + 30.f) / lift->scale.z)));
+        lift->mTilt = ease(lift->mTilt, goal, 10, 0x800);
+        lift->mTiltDir = ease(lift->mTiltDir, cM_atan2s(load.x, load.z), 2, 0x2000);
+    });
+    klftMatrix(a, ease(a->mTilt, 0, 10, 512));
+    a->mTilt = tilt;
+    a->mTiltDir = dir;
+    dBgW_Move(a->mpBgW);
+    a->shape_angle.x = pitch;
+    a->shape_angle.z = roll;
+    pos.set(x, y, z);
+}
+
 // HD: klft_move and himo_move inlined
 /* 0219FBFC */
 static BOOL daKlft_Execute(klft_class* i_this) {
+    if (!fork60::step()) return TRUE;
+    const bool live = fork60::enabled() && i_this->mpBgW && i_this->mpBgW->ChkUsed();
+    fork60::surface::Step physical{i_this, live};
+    if (live) {
+        if (t60::steps() == 2)
+            klftRides.consume(i_this, i_this->mpBgW, klftLoad);
+        auto e = fork60::rope::envelope(i_this, i_this->mpBgW,
+            {i_this->mRotAmplitude.x, i_this->mRotAmplitude.z,
+             i_this->mSwayAmplitude.x, i_this->mSwayAmplitude.z, i_this->mSink});
+        if (physical.midpoint()) {
+            if (!physical.held) klftHalf(i_this, e);
+            return TRUE;
+        }
+    }
     t60w::Guard<klft_class> t60g(i_this, t60objw::Logic<klft_class>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
     if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
         return TRUE;
@@ -165,24 +303,40 @@ static BOOL daKlft_Execute(klft_class* i_this) {
     klftGlobals().mWindPower = dKyw_get_wind_power();
 
     fopAc_ac_c* player = dComIfGp_getPlayer(0);
+    unsigned hits = (i_this->mSph.ChkTgHit() ? 1u : 0u) |
+        (i_this->mWindSph[0].ChkTgHit() ? 2u : 0u) | (i_this->mWindSph[1].ChkTgHit() ? 4u : 0u);
+    s16 yaw = player ? s16(player->shape_angle.y) : 0;
+    bool riding = i_this->mRideTimer != 0;
+    fork60::liftwind::Contact* segment = nullptr;
+    unsigned fresh = 0;
+    if (live && fork60::rope::paired()) {
+        auto& c = klftContacts[u32(i_this->mpBgW->m_id)];
+        if (c.previous(i_this) && !c.closed) {
+            fresh = c.probe(i_this, dComIfGp_getLinkPlayer(), klftGusts, REG_F(0, 11) + 35.f);
+            hits = fresh ? fresh : c.hits;
+            yaw = c.yaw;
+            if (!fresh) riding = c.riding;
+            else if (klftRides.playerAtMidpoint(i_this, i_this->mpBgW)) riding = true;
+            if (fresh || c.tail) segment = &c;
+        }
+    }
     i_this->mCounter = (s16)(i_this->mCounter + 1);
 
     /* klft_move */
     s16 ang;
     f32 pow;
     f32 spd_step = 0.01f;
-    if (i_this->mRideTimer != 0) {
+    if (riding) {
         pow = 1.0f;
-        ang = player->shape_angle.y;
+        ang = yaw;
     } else {
-        ang = (s16)(player->shape_angle.y + 0x8000);
+        ang = (s16)(yaw + 0x8000);
         pow = 0.5f;
     }
-    if (i_this->mSph.ChkTgHit() || i_this->mWindSph[0].ChkTgHit() ||
-        i_this->mWindSph[1].ChkTgHit()) {
+    if (hits) {
         gabi::Local<cXyz> v;
         gabi::Local<cXyz> out;
-        if (i_this->mSph.ChkTgHit()) {
+        if (hits & 1) {
             mDoMtx_YrotS(calc_mtx(), (s16)(ang - i_this->current.angle.y));
             v->x = 0.0f;
             v->y = 0.0f;
@@ -190,7 +344,7 @@ static BOOL daKlft_Execute(klft_class* i_this) {
             MtxPosition(v.get(), out.get());
             i_this->mSpeedTarget = out->z;
         } else {
-            s16 a = i_this->mWindSph[0].ChkTgHit() ? -0x8000 : 0;
+            s16 a = (hits & 2) ? -0x8000 : 0;
             mDoMtx_YrotS(calc_mtx(), a);
             v->y = 0.0f;
             v->x = 0.0f;
@@ -213,9 +367,16 @@ static BOOL daKlft_Execute(klft_class* i_this) {
     if (i_this->mHitTimer == 0x28) {
         klft_seStartCurrent(i_this, 0x3821, 0);
     }
+    if (segment) i_this->mSpeed = segment->speed;
     cLib_addCalc2(&i_this->mSpeed, i_this->mSpeedTarget, 1.0f, spd_step);
     cLib_addCalc0(&i_this->mSpeedTarget, 1.0f, REG0F(14) + 0.001f);
     f32 p = i_this->mPos + i_this->mSpeed;
+    if (segment) {
+        const float v = segment->speed, end = i_this->mSpeed;
+        p = segment->position + fork60::rope::travel(v, end);
+        i_this->mSpeed = v + .5f * (end - v);
+        segment->remaining = p < 20.f || p > 80.f ? 0.f : end;
+    }
     if (p > 80.0f) {
         i_this->mPos = 80.0f;
         i_this->mSpeed = 0.0f;
@@ -371,24 +532,7 @@ static BOOL daKlft_Execute(klft_class* i_this) {
         }
     }
 
-    MtxTrans(i_this->current.pos.x, i_this->current.pos.y, i_this->current.pos.z, 0);
-    mDoMtx_YrotM(calc_mtx(), i_this->shape_angle.y);
-    mDoMtx_YrotM(calc_mtx(), i_this->mTiltDir);
-    mDoMtx_XrotM(calc_mtx(), i_this->mTilt);
-    mDoMtx_YrotM(calc_mtx(), (s16)-i_this->mTiltDir);
-    mDoMtx_XrotM(calc_mtx(), i_this->shape_angle.x);
-    mDoMtx_ZrotM(calc_mtx(), i_this->shape_angle.z);
-    {
-        Mtx34* src = calc_mtx();
-        i_this->mpModel->setBaseTRMtx(src);
-    }
-    PSMTXCopy(calc_mtx(), &i_this->mBgMtx);
-    MtxTrans(0.0f, REG0F(7) - 400.0f, 0.0f, 1);
-    {
-        gabi::Local<cXyz> z;
-        z->set(0.0f, 0.0f, 0.0f);
-        MtxPosition(z.get(), &i_this->mCenter);
-    }
+    klftMatrix(i_this, i_this->mTilt);
     i_this->mStts.Move();
     i_this->mSph.SetC(&i_this->mCenter);
     dComIfG_Ccsp_Set(&i_this->mSph);

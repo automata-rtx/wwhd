@@ -9,6 +9,7 @@
  * The other functions are in d_a_npc_md_<part>.cpp (separate verification units).
  */
 #include "d/actor/d_a_npc_md_main.h"
+#include "d/actor/fork_companion_input.h"
 using namespace MdMain;
 
 static u8 m_flying;
@@ -115,7 +116,10 @@ static inline void md_cLib_offsetPos(cXyz* dst, cXyz* base, s16 angle, cXyz* ofs
  * her home and goes back to waitNpcAction */
 
 /* CPad_GET_STICK_VALUE(port) (HD: out of line)  */
-static inline f32 md_stickValue(s32 port) { return mdMain_stickValue(port); }
+static inline f32 md_stickValue(const daNpc_Md_c* a) {
+    if (const auto* cmd = hybridCompanion::input(a)) return float(cmd->stick);
+    return mdMain_stickValue(0);
+}
 /* setPlayerAction(PMF, &arg) */
 static inline void md_setPlayerAction(daNpc_Md_c* i_this, const ActionWords& pmf, void* arg) {
     gabi::Local<ProcFunc_l> fn;
@@ -893,12 +897,12 @@ BOOL daNpc_Md_c::waitPlayerAction(void* arg) {
         mActionStatus = mActionStatus + 1;
     } else if (mActionStatus != ACTION_ENDING && !flyCheck()) {
         Attention* attention = reinterpret_cast<Attention*>(dComIfGp_getAttention()); /* dComIfGp_getAttention() */
-        if (!(md_stickValue(0) < l_HIO().mStickTurnMin) || md_attention_Lockon(attention)) {
+        if (!(md_stickValue(this) < l_HIO().mStickTurnMin) || md_attention_Lockon(attention)) {
             s16 stickAngle = getStickAngY(0);
             cLib_addCalcAngleS(&current.angle.y, stickAngle, l_HIO().mWalk.mStickTurnScale, l_HIO().mWalk.mStickTurnMaxStep, l_HIO().mWalk.mStickTurnMinStep);
             cXyz stickPos;
             int temp = calcStickPos(stickAngle, &stickPos);
-            if (temp == 0 || !(md_stickValue(0) < l_HIO().mStickWalkMin)) {
+            if (temp == 0 || !(md_stickValue(this) < l_HIO().mStickWalkMin)) {
                 shape_angle.y = current.angle.y;
             }
             {
@@ -916,7 +920,7 @@ BOOL daNpc_Md_c::waitPlayerAction(void* arg) {
                 }
             }
             current.angle.y = shape_angle.y;
-            if (!(md_stickValue(0) < l_HIO().mStickWalkMin)) {
+            if (!(md_stickValue(this) < l_HIO().mStickWalkMin)) {
                 if (temp == 0) {
                     current.angle.y = stickAngle;
                     MD_SET_PLAYER_ACTION(action_walkPlayer);
@@ -949,7 +953,7 @@ BOOL daNpc_Md_c::walkPlayerAction(void* arg) {
     } else if (mActionStatus != ACTION_ENDING && !flyCheck()) {
         cXyz targetDirection;
         gabi::Local<be<f32>> targetDistance;
-        f32 dVar4 = md_stickValue(0);
+        f32 dVar4 = md_stickValue(this);
         s16 sVar3 = getStickAngY(0);
         walkProc(dVar4, sVar3);
         int iVar1 = calcStickPos(sVar3, &targetDirection);
@@ -1017,7 +1021,7 @@ BOOL daNpc_Md_c::hitPlayerAction(void* hitAngle) {
         mActionStatus = mActionStatus + 1;
     } else if (mActionStatus != ACTION_ENDING) {
         if (mActionStatus == ACTION_ONGOING_1) {
-            if (mAcch.ChkGroundHit()) {
+            if (mAcch.ChkGroundHit() || hybridCompanion::touched(this)) {
                 speedF = 0.0f;
                 setAnm(0xf);
                 mAnmEnd = 0;
@@ -1049,8 +1053,9 @@ BOOL daNpc_Md_c::jumpPlayerAction(void* param_1) {
         mBasePosY = current.pos.y;
     } else if (mActionStatus != ACTION_ENDING) {
         if (mActionStatus == ACTION_ONGOING_1) {
-            if (mAcch.ChkGroundHit()) {
-                if (!(mBasePosY - current.pos.y < l_HIO().mShockFallHeight)) { /* NaN: shakes */
+            if (mAcch.ChkGroundHit() || hybridCompanion::touched(this)) {
+                if (!(mBasePosY - (hybridCompanion::touched(this) ?
+                        hybridCompanion::input(this)->height : float(current.pos.y)) < l_HIO().mShockFallHeight)) { /* NaN: shakes */
                     cXyz dir;
                     dir.set(0.0f, 1.0f, 0.0f);
                     dComIfGp_getVibration_StartShock(6, -0x21, &dir);
@@ -1086,12 +1091,12 @@ BOOL daNpc_Md_c::flyPlayerAction(void* arg) {
         deleteHane03Emitter();
         m_flying = 0; /* offFlying() */
     } else {
-        if (md_trigA(0)) {
+        if (hybridCompanion::pressed(this, md_trigA(0))) {
             mActionTimer = l_HIO().mFlapTime;
         } else {
             md_calcTimer(&mActionTimer);
         }
-        if (md_trigA(0)) {
+        if (hybridCompanion::pressed(this, md_trigA(0))) {
             m3144 = l_HIO().mFlyKeepTime;
         } else {
             md_calcTimer(&m3144);
@@ -1114,7 +1119,7 @@ BOOL daNpc_Md_c::flyPlayerAction(void* arg) {
             if (dSv_event_isEventBit(md_event(), UNK_3320) && *flyingTimer < 300) {
                 dSv_event_onEventBit(md_event(), UNK_3310);
             }
-            if (*flyingTimer == 0 || m3144 == 0 || md_trigB(0)) {
+            if (*flyingTimer == 0 || m3144 == 0 || hybridCompanion::pressed(this, md_trigB(0), true)) {
                 if (checkStatus(daMdStts_UNK1)) {
                     mEffectStatus = mEffectStatus | 1; /* setBitEffectStatus(1) */
                 }
@@ -1133,15 +1138,15 @@ BOOL daNpc_Md_c::flyPlayerAction(void* arg) {
                 setHane03Emitter();
             }
             Attention* attention = reinterpret_cast<Attention*>(dComIfGp_getAttention()); /* dComIfGp_getAttention() */
-            if (!(md_stickValue(0) < l_HIO().mStickTurnMin) || md_attention_Lockon(attention)) {
-                f32 dVar8 = md_stickValue(0) * l_HIO().mFlyStickSpeed;
+            if (!(md_stickValue(this) < l_HIO().mStickTurnMin) || md_attention_Lockon(attention)) {
+                f32 dVar8 = md_stickValue(this) * l_HIO().mFlyStickSpeed;
                 if (0.0f < dVar8 && dVar8 < l_HIO().mFlyMinSpeed) {
                     dVar8 = l_HIO().mFlyMinSpeed;
                 }
                 s16 sVar2 = getStickAngY(0);
                 cLib_distanceAngleS(sVar2, current.angle.y);
                 f32 dVar7 = l_HIO().mFlyAccel;
-                if (!(md_stickValue(0) < l_HIO().mStickTurnMin)) {
+                if (!(md_stickValue(this) < l_HIO().mStickTurnMin)) {
                     cLib_addCalcAngleS(&current.angle.y, sVar2, 8, 0x2000, 0x400);
                 }
                 cXyz lookTarget;
@@ -1161,7 +1166,7 @@ BOOL daNpc_Md_c::flyPlayerAction(void* arg) {
                     md_lookAtTarget(&mJntCtrl, tempAngle, &lookTarget, &eye, ang, l_HIO().mNpc.mMaxTurnStep, false);
                     if (iVar3 > 0) {
                         shape_angle.y = *tempAngle;
-                    } else if (md_stickValue(0) < l_HIO().mStickTurnMin) {
+                    } else if (md_stickValue(this) < l_HIO().mStickTurnMin) {
                         cLib_addCalcAngleS(&current.angle.y, shape_angle.y, 8, 0x2000, 0x400);
                     }
                 }
@@ -1187,7 +1192,7 @@ BOOL daNpc_Md_c::flyPlayerAction(void* arg) {
             if (!(current.pos.y < mBasePosY)) {
                 current.pos.y = mBasePosY;
             }
-            if (mAcch.ChkGroundHit()) {
+            if (mAcch.ChkGroundHit() || hybridCompanion::touched(this)) {
                 *flyingTimer = 0;
                 MD_SET_PLAYER_ACTION(action_landPlayer);
             }
@@ -1277,9 +1282,9 @@ BOOL daNpc_Md_c::mkamaePlayerAction(void* arg) {
                 mActionStatus = mActionStatus + 1;
             } else {
                 Attention* attention = reinterpret_cast<Attention*>(dComIfGp_getAttention()); /* dComIfGp_getAttention() */
-                if (!(md_stickValue(0) < l_HIO().mStickTurnMin) || md_attention_Lockon(attention)) {
+                if (!(md_stickValue(this) < l_HIO().mStickTurnMin) || md_attention_Lockon(attention)) {
                     mStickAngY = getStickAngY(FALSE);
-                    mStickValue = md_stickValue(0);
+                    mStickValue = md_stickValue(this);
                 } else {
                     mStickAngY = 0;
                     mStickValue = 0.0f;

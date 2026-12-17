@@ -17,11 +17,17 @@ inline bool finite(XZ v) { return __builtin_isfinite(v.x) && __builtin_isfinite(
 struct Body {
     unsigned kind, cyl, status, id, actor;
     XZ center, owed, closingOwed, first, second, closing, clip[2];
-    float y;
+    float y, radius;
     bool moved, taken, blocked, registered, eligible, visited, invalid;
     unsigned hits, corrections, stop;
 
-    dCcD_Cyl* shape() const { return gabi::at<dCcD_Cyl>(cyl); }
+    dCcD_GObjInf* shape() const { return gabi::at<dCcD_GObjInf>(cyl); }
+    bool round() const { return kind == Keese || kind == Skeleton; }
+    // Stalfos has seven independent centers sharing one status. Its native
+    // movement never reads the separation accumulator. Only its opponent
+    // spends a share, but both local centers move during narrow phase.
+    unsigned key() const { return kind == Skeleton ? cyl : status; }
+    bool carriesPush() const { return kind != Skeleton; }
     bool identified() const {
         if (invalid || !cyl || !moved || !actor) return false;
         auto* st = gabi::at<dCcD_Stts>(status);
@@ -35,6 +41,7 @@ struct Body {
         return !(mask & 0x300) && (kind == Chu || (mask & 1));
     }
     bool native() const { return kind == Link || kind == Moblin; }
+    bool plantReader() const { return kind == Link || kind == Moblin || kind == Bokoblin; }
 };
 
 // Relative displacement still due from THIS pair, projected on the new
@@ -55,11 +62,23 @@ struct Pair {
     unsigned consumed[2]; // per side, bit 0 first installment, bit 1 tail
     XZ orient(Body* from, XZ v) const { return from == a ? v : v * -1.f; }
     XZ held(Body* body) const { return body == a ? heldA : heldB; }
-    bool delivered() const { return consumed[0] & consumed[1] & 1; }
+    bool delivered() const {
+        return (!a->carriesPush() || (consumed[0] & 1)) &&
+               (!b->carriesPush() || (consumed[1] & 1));
+    }
     bool valid() {
         if (!canceled && (!a->live() || !b->live())) canceled = true;
         return !canceled;
     }
+};
+
+// The tree/bush packet passes a stable pointer to its root. A second
+// plant can push in the same direction without paying the first one's debt.
+struct Plant {
+    Body* body;
+    unsigned root;
+    XZ half, nativeHalf;
+    bool paid;
 };
 
 // Keep the preceding interval while its last installment is consumed.
@@ -71,6 +90,12 @@ struct Server {
     // no body mustn't consume a slot needed to finish another pair.
     std::deque<Body> entries;
     std::vector<Pair> pairs;
+    std::vector<Plant> plants;
+    Plant* plant(Body* b, unsigned root) {
+        for (Plant& p : plants)
+            if (p.body == b && p.root == root) return &p;
+        return nullptr;
+    }
     std::unordered_map<unsigned, Body*> bodies;
     std::unordered_map<unsigned long long, unsigned> indices;
 
@@ -78,16 +103,22 @@ struct Server {
         auto it = bodies.find(status);
         return it == bodies.end() ? nullptr : it->second;
     }
-    Body* note(unsigned status) {
-        if (auto* b = find(status)) return b;
+    Body* collider(dCcD_GObjInf* obj) {
+        auto* b = find(gabi::ea(obj->mStts.get()));
+        if (!b) b = find(gabi::ea(obj));
+        return b;
+    }
+    Body* note(unsigned status, unsigned shape = 0) {
+        const unsigned index = shape ? shape : status;
+        if (auto* b = find(index)) return b;
         Body& b = entries.emplace_back();
         b.status = status;
         b.stop = ~0u;
-        bodies.emplace(status, &b);
+        bodies.emplace(index, &b);
         return &b;
     }
     static unsigned long long key(Body* a, Body* b) {
-        unsigned long long x = a->status, y = b->status;
+        unsigned long long x = a->key(), y = b->key();
         return x < y ? (x << 32) | y : (y << 32) | x;
     }
     Pair* lookup(Body* a, Body* b) {
@@ -121,13 +152,20 @@ struct Server {
             p.consumed[body == p.b] |= tail ? 2 : 1;
             sum = sum + (body == p.a ? p.da : p.db);
         }
+        if (body->plantReader() && body->live()) {
+            for (Plant& p : plants) {
+                if (p.body != body || (tail && !p.paid)) continue;
+                p.paid = true;
+                sum = sum + p.half;
+            }
+        }
         return sum;
     }
 };
 static Server frames[2];
 static Server *server = frames, *previous = frames + 1;
 
-inline Body* note(unsigned status) {
+inline Body* note(unsigned status, unsigned shape = 0) {
     const unsigned now = t60_step_counter();
     if (server->step != now) {
         Server* tmp = previous;
@@ -136,11 +174,33 @@ inline Body* note(unsigned status) {
         server->step = now;
         server->entries.clear();
         server->pairs.clear();
+        server->plants.clear();
         server->bodies.clear();
         server->indices.clear();
         server->started = server->closed = server->solved = false;
     }
-    return server->note(status);
+    return server->note(status, shape);
+}
+extern "C" __attribute__((visibility("default"))) void wwhd_fork_sphere(
+        unsigned kind, unsigned shape, unsigned status, float x, float y, float z, float radius) {
+    if (!active() || t60::tick30() || !status || !shape || (kind != Keese && kind != Skeleton)) return;
+    Body* b = note(status, kind == Skeleton ? shape : 0);
+    if (b->cyl) {
+        if (b->status != status || b->cyl != shape || b->kind != kind ||
+            !(b->center == XZ{x,z}) || b->y != y || b->radius != radius) b->blocked = true;
+        return;
+    }
+    b->kind = kind;
+    b->cyl = shape;
+    b->center = {x,z};
+    b->y = y;
+    b->radius = radius;
+    if (kind == Skeleton) {
+        auto* st = gabi::at<dCcD_Stts>(status);
+        b->moved = true;
+        b->id = st->m_apid;
+        b->actor = gabi::ea(st->mp_actor.get());
+    }
 }
 extern "C" __attribute__((visibility("default"))) void wwhd_fork_body(
     unsigned kind, unsigned cyl, unsigned status, float x, float y, float z, bool eligible) {
@@ -228,8 +288,8 @@ inline void barrier(Body* b, unsigned cyl) {
 inline void capture(dCcD_GObjInf* u, dCcD_GObjInf* v, XZ& da, XZ& db, bool vertical = false) {
     const bool closing = t60::tick30();
     if (t60_step_counter() - server->step != unsigned(closing)) return;
-    Body* a = server->find(gabi::ea(u->mStts.get()));
-    Body* b = server->find(gabi::ea(v->mStts.get()));
+    Body* a = server->collider(u);
+    Body* b = server->collider(v);
     const bool match = a && b && a->cyl == gabi::ea(u) && b->cyl == gabi::ea(v) && a->id != b->id;
     if (!closing) {
         if (server->solved) return;
@@ -250,21 +310,24 @@ inline void capture(dCcD_GObjInf* u, dCcD_GObjInf* v, XZ& da, XZ& db, bool verti
         if (!p) p = server->append(a,b);
         p->vertical |= vertical;
         if (!vertical && !p->recorded && p->delivered() && p->valid()) {
-            const float k = remaining(da, db, p->orient(a, p->db - p->da));
-            da = da * k;
-            db = db * k;
+            // Compare only shares that the actors actually spend. Including
+            // Stalfos's ignored accumulator undercredits the other actor.
+            const float k = remaining(a->carriesPush() ? da : XZ{}, b->carriesPush() ? db : XZ{},
+                                      p->orient(a, p->db - p->da));
+            if (a->carriesPush()) da = da * k;
+            if (b->carriesPush()) db = db * k;
         }
-        p->heldA = p->heldA + (a == p->a ? da : db) * .5f;
-        p->heldB = p->heldB + (a == p->a ? db : da) * .5f;
+        if (p->a->carriesPush()) p->heldA = p->heldA + (a == p->a ? da : db) * .5f;
+        if (p->b->carriesPush()) p->heldB = p->heldB + (a == p->a ? db : da) * .5f;
         p->recorded = true;
     }
-    if (a) a->closing = a->closing + da;
-    if (b) b->closing = b->closing + db;
+    if (a && a->carriesPush()) a->closing = a->closing + da;
+    if (b && b->carriesPush()) b->closing = b->closing + db;
 }
 
 inline Body* prior(Body& b) {
     if (server->step - previous->step != 2) return nullptr;
-    Body* old = previous->find(b.status);
+    Body* old = previous->find(b.key());
     return old && !old->invalid && old->id == b.id && old->actor == b.actor &&
            old->kind == b.kind && old->cyl == b.cyl ? old : nullptr;
 }
@@ -272,6 +335,8 @@ inline Body* prior(Body& b) {
 inline void close() {
     if (t60_step_counter() - server->step != 1 || server->closed) return;
     server->closed = true;
+    for (Plant& p : server->plants)
+        if (p.paid && !p.body->live()) p.paid = false;
     // A disabled or removed body at the closing boundary cancels the
     // pending tail even if it becomes active again before the next read.
     for (Pair& p : server->pairs) {
@@ -279,6 +344,37 @@ inline void close() {
         if (!p.valid() || !(p.a->shape()->mObjCo.mSPrm & p.b->shape()->mObjCo.mSPrm & 1))
             p.canceled = true;
     }
+}
+
+// After Move, before Clear. Only the closing sample writes the native
+// accumulator. Remove exactly the installment still in flight, projected
+// onto this root's new separation. A reversal earns no credit.
+extern "C" __attribute__((visibility("default"))) bool wwhd_fork_plant(
+        unsigned status, unsigned cyl, unsigned root, XZ* push) {
+    const bool closing = t60::tick30();
+    if (!active() || t60_step_counter() - server->step != unsigned(closing) ||
+        !server->solved || server->closed != closing || !finite(*push)) return false;
+    Body* b = server->find(status);
+    if (!b || !b->plantReader() || b->cyl != cyl || !b->live()) return false;
+    Plant* p = server->plant(b, root);
+    if (!closing) {
+        if (!b->eligible || p) return false;
+        Body* old = prior(*b);
+        Plant* held = old && previous->closed ? previous->plant(old, root) : nullptr;
+        if ((!old || !previous->closed || held) &&
+            !(b->owed == (old && previous->closed ? old->closing * .5f : XZ{}))) return false;
+        XZ half = *push * (.5f * remaining({}, *push, held ? held->nativeHalf : XZ{}));
+        server->plants.push_back({b, root, half, {}, false});
+    } else {
+        if (!p) {
+            server->plants.push_back({b, root, {}, {}, false});
+            p = &server->plants.back();
+        }
+        if (p->paid) *push = *push * remaining({}, *push, p->half);
+        p->nativeHalf = p->nativeHalf + *push * .5f;
+        b->closing = b->closing + *push;
+    }
+    return true;
 }
 
 // After a complete closing Move we know which pairs actually contributed.
@@ -304,16 +400,20 @@ inline bool prepare(Body& b) {
     auto* c = b.shape();
     if (impact(c) || (c->mGObjCo.mSPrm & 1) || !finite(b.owed) ||
         !c->mStts->m_weight || c->mStts->m_weight == 255) return false;
+    if (b.round())
+        return finite(b.center) && __builtin_isfinite(b.y) && b.radius > 0 && __builtin_isfinite(b.radius);
+    auto& cylinder = gabi::at<dCcD_Cyl>(b.cyl)->mCyl;
     if (b.native()) {
         // Native Co has already advanced these centers sequentially.
-        const auto& p = c->mCyl.mCenter;
+        const auto& p = cylinder.mCenter;
         b.center = {p.x,p.z};
         b.y = p.y;
     }
-    return finite(b.center) && __builtin_isfinite(b.y) && c->mCyl.mRadius > 0 && c->mCyl.mHeight > 0;
+    b.radius = cylinder.mRadius;
+    return finite(b.center) && __builtin_isfinite(b.y) && b.radius > 0 && cylinder.mHeight > 0;
 }
 
-// Append missing body cylinders after the native pass. Use local centers
+// Append missing spheres and cylinders after the native pass. Use local centers
 // so later pairs see the ranked correction, without registering extra hits,
 // attack/target shapes, callbacks or mass entries.
 inline void probe(dCcS* s, const unsigned char ranks[11][11], Body& a, Body& b) {
@@ -322,10 +422,22 @@ inline void probe(dCcS* s, const unsigned char ranks[11][11], Body& a, Body& b) 
     auto* v = b.shape();
     const unsigned p = u->mObjCo.mSPrm, q = v->mObjCo.mSPrm;
     if ((p & q & 0x80) || !(p & (q >> 3) & 14) || !(q & (p >> 3) & 14)) return;
-    if (!(b.y <= a.y + u->mCyl.mHeight && a.y <= b.y + v->mCyl.mHeight)) return;
+    if (!a.carriesPush() && !b.carriesPush()) return;
+    // cM3d_Cross_CylSphDepthHD tests vertical intervals separately, then
+    // uses horizontal penetration. Sph/Sph measures full spatial distance
+    // even when SetPosCorrect projects separation onto the ground plane.
+    const bool both = a.round() && b.round();
+    if (!both) {
+        const float al = a.round() ? a.y-a.radius : a.y, bl = b.round() ? b.y-b.radius : b.y;
+        const float ah = a.y + (a.round() ? a.radius : float(gabi::at<dCcD_Cyl>(a.cyl)->mCyl.mHeight));
+        const float bh = b.y + (b.round() ? b.radius : float(gabi::at<dCcD_Cyl>(b.cyl)->mCyl.mHeight));
+        if (!(bl <= ah && al <= bh)) return;
+    }
     const XZ d = b.center - a.center;
     const float distance = __builtin_sqrtf(gabi::fmadds(d.x, d.x, d.z*d.z));
-    const float depth = u->mCyl.mRadius + v->mCyl.mRadius - distance;
+    const float dy = b.y - a.y;
+    const float separation = both ? __builtin_sqrtf(gabi::fmadds(d.z,d.z,gabi::fmadds(d.x,d.x,dy*dy))) : distance;
+    const float depth = a.radius + b.radius - separation;
     constexpr float epsilon = 3.814697265625e-06f; // dCcS::SetPosCorrect
     if (!(depth >= epsilon && __builtin_isfinite(depth))) return;
     XZ due{};
@@ -338,6 +450,8 @@ inline void probe(dCcS* s, const unsigned char ranks[11][11], Body& a, Body& b) 
     pair->db = push * (.01f * (100-share));
     a.center = a.center + pair->da;
     b.center = b.center + pair->db;
+    if (!a.carriesPush()) pair->da = {};
+    if (!b.carriesPush()) pair->db = {};
 }
 
 inline void solve(dCcS* s, const unsigned char ranks[11][11]) {
@@ -357,7 +471,7 @@ inline void solve(dCcS* s, const unsigned char ranks[11][11]) {
     for (int i = 0; i < s->mObjCoCount; ++i) {
         auto* obj = s->mpObjCo[i].get();
         if (!obj) continue;
-        Body* b = server->find(gabi::ea(obj->mStts.get()));
+        Body* b = server->collider(obj);
         if (b && b->cyl == gabi::ea(obj)) b->registered = true;
     }
     for (Body& b : server->entries) b.eligible = prepare(b);
@@ -436,8 +550,8 @@ inline float stale(Body& u, Body& v, Pair* pair, XZ d) {
 }
 inline float credit(dCcD_GObjInf* a, cXyz* p, dCcD_GObjInf* b, cXyz* q, float depth) {
     if (t60_step_counter() - server->step != 1) return depth;
-    Body* u = server->find(gabi::ea(a->mStts.get()));
-    Body* v = server->find(gabi::ea(b->mStts.get()));
+    Body* u = server->collider(a);
+    Body* v = server->collider(b);
     if (!u || !v || u->cyl != gabi::ea(a) || v->cyl != gabi::ea(b)) return depth;
     if ((u->kind != Chu && v->kind != Chu) || !u->identified() || !v->identified()) return depth;
     Pair* pair = server->lookup(u,v);

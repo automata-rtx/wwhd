@@ -36,6 +36,7 @@
 #include "d/d_camera_run_t60.h"
 #include "d/d_camera_subjbase_t60.h"
 #include "d/d_camera_delta_t60.h" // FORK
+#include "d/d_camera_hybrid.h"
 
 namespace camera_follow_whole_t60 {
 constexpr u32 kFollowAlg = 1; /* dCamAlg_FOLLOW_CAMERA_e (d_camera_mode.h) */
@@ -131,6 +132,7 @@ struct FollowWhole {
     bool follow;           /* the frame started in a follow-engine style (or switched into one: switchIn) */
     bool valid;
     bool switchIn;         /* an earlier step's style decision entered a whole-form style */
+    bool tracking;         // FORK: keep the actual automatic engine's checked view
 };
 inline camera_key_t60::PerCam<FollowWhole> g_followWhole;
 /* top of Run on the frame's first step (after noteFrameStart): the frame's starting style family */
@@ -143,6 +145,7 @@ static inline void noteFrame(uint32_t objEa, uint32_t comEa, u32 alg) {
     f.comEa = comEa;
     f.restoredStep = 0xFFFFFFFFu;
     f.switchIn = false;
+    f.tracking = false;
     camera_delta_t60::beginFrame(); // FORK
     f.follow = alg == kFollowAlg || alg == kLockonAlg /* lock-on (see kLockonAlg) */ ||
                alg == kRideAlg /*: ride candidate (see kRideAlg) */ ||
@@ -151,6 +154,17 @@ static inline void noteFrame(uint32_t objEa, uint32_t comEa, u32 alg) {
                (alg == kTowerAlg && towerWholeOn()) /* (see kTowerAlg) */ ||
                (alg == kManualAlg && manualWholeOn()); /* (see kManualAlg) */
     f.valid = true;
+}
+static inline void checkedView(dCamera_c* c, u32 alg) {
+    if (!t60::first_step() || !hybridCamera::pair() || !hybridCamera::automatic(alg)) return;
+    FollowWhole& f = g_followWhole();
+    if (f.valid && f.follow && !f.switchIn && f.stamp == t60_step_counter() &&
+        f.objEa == gabi::ea(c) && c->mCurModeTimer && c->mCurStyleTimer && c->mStyleSettle0) {
+        f.tracking = true;
+        // FORK: t60_draw::note_execute keeps this checked sample, never an
+        // extrapolated picture or a manual-camera prediction.
+        wwhd_t60_latch_set(0xCA600000u ^ f.objEa, t60_step_counter());
+    }
 }
 /* Switch-in (2026-11-23; the follow form's counterpart of eventWholeSwitchIn). Boomerang
  * catch pair (frame 115 = step 3635): Link leaves BOOMERANG_SUBJECT on B's first step and the camera's
@@ -308,7 +322,7 @@ extern "C" __attribute__((visibility("default"))) void wwhd_t60_cam_follow_previ
     const camera_run_t60::RunFrameStart& F = camera_run_t60::g_runFrameStart();
     const uint32_t now = t60_step_counter();
     const uint32_t objEa = camEa + kBodyOff;
-    if (!f.valid || !f.follow || f.switchIn || now - f.stamp >= (uint32_t)(t60::steps() - 1) || !F.valid ||
+    if (!f.valid || !f.follow || f.switchIn || f.tracking || now - f.stamp >= (uint32_t)(t60::steps() - 1) || !F.valid ||
         F.stamp != f.stamp || f.objEa != objEa)
         return;
     /* the step's state (put back after the preview) */
@@ -389,7 +403,7 @@ extern "C" __attribute__((visibility("default"))) void wwhd_t60_cam_follow_pictu
     }
     const FollowWhole& f = g_followWhole();
     const uint32_t k = now - f.stamp + 1; /* this step's place in the frame: 1 .. N - 1 */
-    if (!f.valid || !f.follow || f.switchIn /* a switch-in frame keeps its per-step picture */ ||
+    if (!f.valid || !f.follow || f.tracking || f.switchIn /* a switch-in frame keeps its per-step picture */ ||
         k < 1 || k >= n || !L.valid || !L.dvValid || L.endStep + 1 != f.stamp)
         return;
     const f32 share = (f32)k / (f32)n;

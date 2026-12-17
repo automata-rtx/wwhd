@@ -2,6 +2,7 @@
 #include "SSystem/SComponent/c_cc_s.h"
 #include "SSystem/SComponent/c_cc_s_t60.h"
 #include "d/fork_blade_server.h" // FORK
+#include "d/fork_beam_server.h" // FORK
 #include "d/fork_enemy_server.h"
 #include "d/fork_pickup_server.h"
 #include "d/fork_projectile_server.h"
@@ -137,6 +138,8 @@ void cCcSState::SetAtTgCommonHitInf(cCcD_Obj *obj1, cCcD_Obj *obj2, cXyz *xyz) {
     if (!(atFlags & cCcD_AtSPrm_NoTgHitInfSet_e)) {
         obj2->mObjTg.mHitObj = obj1;
         obj2->mObjTg.mRPrm = 1;
+        fork60::stalfos::accepted(gabi::ea(obj1), gabi::ea(obj2)); // FORK: snapshot only accepted hits
+        fork60::beam::accepted(obj1,obj2); // FORK: accumulate before another hit replaces the direction
         fork60::pickup::accepted(obj1, obj2); // FORK: before callbacks can replace the hit
         call_ptr<void>(__vtbl->CalcTgPlusDmg, this, obj1, obj2, obj1Stts, obj2Stts);
         atFlags = obj1->mObjAt.mSPrm;
@@ -166,6 +169,13 @@ void cCcSState::ChkAtTg() {
     gptr<cCcD_Obj> *objTgEnd = mpObjTg + (u32)mObjTgCount;
     ClrAtHitInf();
     ClrTgHitInf();
+    fork60::beam::sample(this, [&](cCcD_Obj* ray, cCcD_Obj* tri) {
+        auto* a = getShapeAttr(ray);
+        auto* b = getShapeAttr(tri);
+        if (!a || !b) return false;
+        if (!crossState.initialized) crossState.initialized = 1;
+        return call_ptr<u32>(a->__vtbl->CrossAtTg, a, b, &crossState.cross) != 0;
+    });
     gptr<cCcD_Obj> *end = mpObjAt + (u32)mObjAtCount;
     for (gptr<cCcD_Obj> *pObjAt = mpObjAt; pObjAt < end; ++pObjAt) {
         cCcD_Obj *at = pObjAt->get();
@@ -175,12 +185,21 @@ void cCcSState::ChkAtTg() {
         if (!atShapeAttr)
             continue;
         auto blade = fork60::blade::Sweep(at); // FORK
+        fork60::stalfos::prepare(gabi::ea(at)); // FORK: publish reaction after both actors ran
         auto attack = fork60::combat::Attack(at);
         auto projectile = fork60::projectile::Sweep(at);
         for (gptr<cCcD_Obj> *pObjTg = mpObjTg; pObjTg < objTgEnd; ++pObjTg) {
             cCcD_Obj *tg = pObjTg->get();
             if (!tg || !((u32)tg->mObjTg.mSPrm & cCcD_TgSPrm_Set_e))
                 continue;
+            // FORK: extra body targets have no midpoint consumer for
+            // arbitrary attacks. Keep those sources on their full sweep.
+            if (!blade.base && !t60::tick30() && fork60::blade::active()) {
+                const auto id = fork60::blade::owner(tg);
+                const short profile = id.actor ? gabi::load<short>(id.actor+14) : 0;
+                if (!projectile.base &&
+                    fork60::blade::splitTarget(id, profile, tg, true)) continue;
+            }
             if (!blade.allow(tg) || !attack.allow(tg) || !projectile.allow(tg) ||
                 !fork60::pickup::allowTg(at, tg, blade.middle, projectile.base != 0)) continue; // FORK
             if (!blade.secondArc() && !projectile.secondArc() &&
@@ -629,6 +648,7 @@ void cCcSState::CalcArea() {
 /* 0200E558 */
 void cCcSState::Move() {
     ccsT60_saveArea(&mDivideArea); /* true60: an earlier step keeps the tick30 Move's area for readers */
+    fork60::beam::prepare(this); // FORK: final poses and wall clips before broad phase
     CalcArea();
     ChkAtTg();
     ChkCo();

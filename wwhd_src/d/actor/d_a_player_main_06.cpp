@@ -1849,7 +1849,9 @@ BOOL daPy_lk_c::setMoveBGCorrectClimb() {
     const bool carried = hybridClimb::ride.owns(this);
     if (carried && hybridClimb::ride.lost)
         return procFall_init(1, 6.0f);
-    if (!carried && playerMoveChkPolySafe(playerDemoPolyInfo(this)) && playerMoveChkMoveBG(playerDemoPolyInfo(this))) {
+    const bool enteringDown = mCurProc == player_move::daPyProc_CLIMB_DOWN_START_e &&
+                              hybridClimb::enabled(this) && hybridClimb::arriving(this);
+    if (!carried && !enteringDown && playerMoveChkPolySafe(playerDemoPolyInfo(this)) && playerMoveChkMoveBG(playerDemoPolyInfo(this))) {
         playerMoveMoveBgTransPos(playerDemoPolyInfo(this), true, &current.pos, &current.angle, &shape_angle);
     }
     if (noResetFlg1() & player_move::daPyFlg1_VINE_CATCH) {
@@ -1897,15 +1899,28 @@ BOOL daPy_lk_c::setMoveBGCorrectClimb() {
     m34EC = m34EC + (s16)(sVar1 - newShape);
     // FORK: a change of wall takes effect at the checked waist contact.
     // Keep the original hold for steep faces and unsupported passengers.
-    if (hybridClimb::enabled(this) && (mCurProc == player_move::daPyProc_CLIMB_MOVE_UP_DOWN_e ||
-                                      mCurProc == player_move::daPyProc_CLIMB_MOVE_SIDE_e)) {
+    if (hybridClimb::enabled(this) && hybridClimb::wall(mCurProc) &&
+        (!hybridClimb::starting(mCurProc) || mProcVar6)) {
         if (carried && newShape != sVar1) hybridClimb::interruptRoot(this);
         auto* saved = playerDemoPolyInfo(this);
         auto* hit = playerDemoLinePoly(this);
         const bool changed = saved->mBgIndex != hit->mBgIndex || saved->mActorId != hit->mActorId;
+        const bool sameFace = !changed && saved->mpBgW == hit->mpBgW && newShape == sVar1;
         const bool valid = playerMoveChkPolySafe(saved) && playerMoveChkPolySafe(hit) &&
                            (carried || changed || !playerMoveChkMoveBG(saved));
         const bool bound = valid && saveClimbContact(this, hit, playerMoveChkMoveBG(hit), false);
+        // The second waist snap removes the first half's motion normal
+        // to the wall. posMove will also subtract that root before adding
+        // the full interval. Retain its normal component on the same face
+        // only. A turn, transfer or failed probe owns its new placement.
+        if (mCurProc == 0x3d && bound && sameFace && hybridLink::split() && !t60::first_step() &&
+            lkT60_rootLive() && std::fabs(tri->mNormal.y) <= .05f &&
+            wwhd_t60_latch_pending(hybridClimb::key(this), t60_step_counter() - 1)) {
+            const float nx = cM_ssin(uVar6), nz = cM_scos(uVar6);
+            const float amount = float(nx * g_lkT60Root.w[0] + nz * g_lkT60Root.w[1]);
+            current.pos.x = gabi::fmadds(amount, nx, current.pos.x);
+            current.pos.z = gabi::fmadds(amount, nz, current.pos.z);
+        }
         if (valid && changed && !bound) {
             // The old mesh no longer owns Link, even if the new face
             // requires ordinary whole-frame correction.
@@ -2111,9 +2126,18 @@ void daPy_lk_c::checkBgClimbMove() {
     procFall_init(1, 6.0f);
 }
 
+// Keep checkPass's original one-interval lookahead, issued from the
+// actual playback position. A projected cue could precede wall loss.
+static bool climbStartPass(daPy_lk_c* p, J3DFrameCtrl* fc, float frame) {
+    if (hybridLink::split() && hybridClimb::enabled(p))
+        return t60::tick30() && lkT60_projectPass(fc, 0, frame);
+    return lkT60_pass(fc, frame);
+}
+
 /* 02429D8C */
 BOOL daPy_lk_c::procClimbUpStart() {
     if (setMoveBGCorrectClimb()) {
+        hybridClimb::interruptRoot(this);
         return TRUE;
     }
     if (mProcVar6 == 0) {
@@ -2123,19 +2147,21 @@ BOOL daPy_lk_c::procClimbUpStart() {
     } else {
         J3DFrameCtrl& frameCtrl = mFrameCtrlUnder[0];
         mRootMoveMode = 5;
-        if (lkT60_endRate(&frameCtrl) < 0.01f) {
+        // A projected stop is too early for let-go or a new stroke.
+        if ((hybridClimb::checked(this) ? frameCtrl.getRate() : lkT60_endRate(&frameCtrl)) < 0.01f) {
             dComIfGp_setDoStatus(player_move::dActStts_LET_GO_e);
             if (mProcVar2 == 0) {
                 setLadderFootSe();
                 mProcVar2 = 1;
             }
             if ((mItemTrigger & 1)) {
+                hybridClimb::interruptRoot(this);
                 mRootMoveMode = 0;
                 procFall_init(1, 6.0f);
             } else {
                 changeClimbMoveProc(1);
             }
-        } else if (lkT60_pass(&frameCtrl, 9.0f)) {
+        } else if (climbStartPass(this, &frameCtrl, 9.0f)) {
             setLadderFootSe();
         }
     }
@@ -2145,19 +2171,24 @@ BOOL daPy_lk_c::procClimbUpStart() {
 /* 02429E8C */
 BOOL daPy_lk_c::procClimbDownStart() {
     if (setMoveBGCorrectClimb()) {
+        hybridClimb::interruptRoot(this);
         return TRUE;
     }
     J3DFrameCtrl& frameCtrl = mFrameCtrlUnder[0];
     mRootMoveMode = 5;
-    if (lkT60_endRate(&frameCtrl) < 0.01f) {
+    // The waist check is deliberately absent while descending over the
+    // lip. Don't project a stop across that missing contact.
+    if ((hybridLink::split() && hybridClimb::enabled(this) ? frameCtrl.getRate() : lkT60_endRate(&frameCtrl)) < 0.01f) {
         dComIfGp_setDoStatus(player_move::dActStts_LET_GO_e);
         if ((mItemTrigger & 1)) {
+            hybridClimb::interruptRoot(this);
             mRootMoveMode = 0;
             procFall_init(1, 6.0f);
         } else {
             changeClimbMoveProc(1);
         }
-    } else if (lkT60_pass(&frameCtrl, 26.0f) || lkT60_pass(&frameCtrl, 36.0f) || lkT60_pass(&frameCtrl, 43.0f)) {
+    } else if (climbStartPass(this, &frameCtrl, 26.0f) || climbStartPass(this, &frameCtrl, 36.0f) ||
+               climbStartPass(this, &frameCtrl, 43.0f)) {
         setLadderFootSe();
     }
     return TRUE;

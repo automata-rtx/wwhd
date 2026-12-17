@@ -9,6 +9,7 @@
 #include "d/actor/d_a_npc_cb1_execute.h"
 #include "d/t60_npc.h" /* true60: the NPC form, the whole frame on the tick30 step (the whole-frame form rule) */
 #include "d/t60_npc_held.h" /* true60: carried by Link, the held picture */
+#include "d/actor/fork_companion.h"
 
 using namespace cb1_execute;
 static cb1_execute::ActionPtmf cbExec_waitNpcAction;
@@ -139,20 +140,25 @@ BOOL daNpc_Cb1_c::isFlyAction() {
            cb1_pmfIs(&mNpcAction, CB1_flyNpcAction);
 }
 
+static inline void cb1_landAt(daNpc_Cb1_c* a, void* poly, cXyz* pos) {
+    gabi::Local<s32> temp;
+    const float scale = a->mFallDist > 200.f ? 1.f : .5f;
+    if (scale == 1.f && cb1_GetSpecialCode(poly) != 1)
+        cb1_monsSeStart(a, cb1_execute::JA_SE_CV_CB_LANDING, 0);
+    cb1_setSimpleLand(poly, pos, &a->shape_angle, 1.25f*scale, 1.5f*scale, scale,
+                      &a->tevStr, temp.get(), 7);
+}
+
 /* 0221FCE4 */
 void daNpc_Cb1_c::checkLanding() {
-
-    gabi::Local<s32> temp;
-    if (mFallDist > 200.0f) {
-        if (cb1_GetSpecialCode(cb1_gnd(this)) != 1) {
-            cb1_monsSeStart(this, cb1_execute::JA_SE_CV_CB_LANDING, 0);
-        }
-        cb1_setSimpleLand(cb1_gnd(this), &current.pos, &shape_angle, 1.25f, 1.5f, 1.0f, &tevStr,
-                          temp, 7);
-    } else {
-        cb1_setSimpleLand(cb1_gnd(this), &current.pos, &shape_angle, 0.625f, 0.75f, 0.5f, &tevStr,
-                          temp, 7);
-    }
+    if (hybridCompanion::touched(this)) {
+        const auto& step = hybridCompanion::pending<daNpc_Cb1_c>;
+        gabi::Local<cBgS_PolyInfo> poly;
+        gabi::Local<cXyz> point;
+        memcpy(static_cast<void*>(poly.get()), step.polygon, sizeof(step.polygon));
+        step.checked.write(*point.get());
+        cb1_landAt(this, poly.get(), point.get());
+    } else cb1_landAt(this, cb1_gnd(this), &current.pos);
 }
 
 /* 0221FDF0 */
@@ -363,6 +369,7 @@ void daNpc_Cb1_c::setWaitAction(void *param_1) {
 
 /* 022220A8 */
 s16 daNpc_Cb1_c::getStickAngY() {
+    if (const auto* cmd = hybridCompanion::input(this)) return cmd->angle;
 
     u32 camera = gabi::ea(dComIfGp_getCamera(0)); /* dComIfGp_getCamera(0) */
     s32 stick = CbExec_stickAngle(0);             /* CPad_GET_STICK_ANGLE(0) */
@@ -373,7 +380,7 @@ s16 daNpc_Cb1_c::getStickAngY() {
 /* 02222234 */
 BOOL daNpc_Cb1_c::flyCheck() {
 
-    if (!CbExec_trigA(0)) { /* CPad_CHECK_TRIG_A(0) */
+    if (!hybridCompanion::pressed(this, CbExec_trigA(0))) { /* CPad_CHECK_TRIG_A(0) */
         return FALSE;
     }
     ProcFunc_l fn;
@@ -630,7 +637,7 @@ BOOL daNpc_Cb1_c::sowCheck() {
                     dComIfGp_getVibration_StartShock(4, -0x21, &pos);
                 }
                 dComIfGp_setDoStatus(0x2D); /* dComIfGp_setDoStatus */
-                if (CbExec_trigA(0)) {      /* CPad_CHECK_TRIG_A(0) */
+                if (hybridCompanion::pressed(this, CbExec_trigA(0))) {      /* CPad_CHECK_TRIG_A(0) */
                     eventInfo_onCondition(this, 1);
                     CbExec_orderTalkEvent(this, actor); /* fopAcM_orderTalkEvent */
                     return TRUE;
@@ -1007,12 +1014,20 @@ BOOL daNpc_Cb1_c::flyAction(BOOL param_1, f32 param_2, s16 param_3, BOOL param_4
     f32 temp3 = gabi::fmuls_ppc((f32)(s16)mPropellerSpeed, hio.mPropellerLiftScale);
     BOOL temp4 = FALSE;
 
-    if (mAcch.ChkGroundHit()) {
-        breaking();
+    const bool touched = isMakarPlayer && hybridCompanion::touched(this);
+    if (mAcch.ChkGroundHit() || touched) breaking();
+    if (mAcch.ChkGroundHit() || (touched && mActionStatus >= 3)) {
         cLib_chaseAngleS(&shape_angle.x, 0, hio.mFlyTiltStep);
         cLib_chaseAngleS(&shape_angle.z, 0, hio.mFlyTiltStep);
         gravity = gabi::fadds_ppc(hio.mFlyGravity, temp3);
-    } else if (mActionStatus < 3) {
+    }
+    // A short brush brakes once. If the propeller has left the floor,
+    // airborne steering, wind and the flight clock still own this dispatch.
+    if (!mAcch.ChkGroundHit() && mActionStatus < 3) {
+        if (touched) {
+            speed.x = speedF * cM_ssin(current.angle.y);
+            speed.z = speedF * cM_scos(current.angle.y);
+        }
         cb1_flyAir(this, isMakarPlayer, param_2, param_3, temp3, ySpeedLimit, temp4);
         gravity = 0.0f;
     }
@@ -1069,7 +1084,7 @@ BOOL daNpc_Cb1_c::flyAction(BOOL param_1, f32 param_2, s16 param_3, BOOL param_4
         if (param_4 || (!isMakarPlayer && mAcch.ChkWallHit()) ||
             (!mAcch.ChkGroundHit() && mPropellerSpeed == 0) ||
             (mAcch.ChkGroundHit() && mPropellerSpeed <= hio.mPropellerIdleSpeed &&
-             (!(CbExec_stickValue(0) /* CPad_GET_STICK_VALUE(0), f1 unrounded */ <
+             (!((hybridCompanion::input(this) ? hybridCompanion::input(this)->stick : CbExec_stickValue(0)) <
                 (f64)hio.mStickTurnMin) ||
               /* bge: unordered taken */ (mLandIdleCount = (s16)(mLandIdleCount + 1)) > hio.mLandIdleMax))) {
             setAnm(6);
@@ -1085,9 +1100,9 @@ BOOL daNpc_Cb1_c::flyAction(BOOL param_1, f32 param_2, s16 param_3, BOOL param_4
             setAnm(2);
             cb1_seStart(this, cb1_execute::JA_SE_CM_PRAPELLO_OPEN, 0);
         }
-        if (mAcch.ChkGroundHit()) {
+        if (mAcch.ChkGroundHit() || (touched && mActionStatus == 3)) {
             if (mGroundHit == 0 && mActionStatus == 3) {
-                if (cb1_GetSpecialCode(cb1_gnd(this)) != 1) {
+                if (touched ? !hybridCompanion::pending<daNpc_Cb1_c>.special : cb1_GetSpecialCode(cb1_gnd(this)) != 1) {
                     speed.y = hio.mFlyLandSpeedY;
                     checkLanding();
                 }
@@ -1219,7 +1234,7 @@ static inline BOOL cb1_execRoom(daNpc_Cb1_c *i_this) {
         i_this->setWaitNpcAction(nullptr);
         return TRUE;
     }
-    if (i_this->mGroundHit &&
+    if (!hybridCompanion::closing(i_this) && i_this->mGroundHit &&
         CbExec_checkPolySafe(dComIfG_Bgsp(), &i_this->mPolyInfo) /* ChkPolySafe */ &&
         CbExec_checkMoveBg(dComIfG_Bgsp(), &i_this->mPolyInfo) /* ChkMoveBG */) {
         CbExec_moveBgCrrPos(dComIfG_Bgsp(), &i_this->mPolyInfo, 1, &i_this->old.pos, 0,
@@ -1343,11 +1358,44 @@ static inline void cb1_execDamage(daNpc_Cb1_c *i_this, u32 pmf, bool player) {
     }
 }
 
+static inline void cb1_freeMove(daNpc_Cb1_c* a) {
+    if (!hybridCompanion::freeControl(a) || cb1_event_runCheck() || fopAcM_GetParam(a) == 5 ||
+        !(cbExec_roomStatus.mRoom[(s8)a->current.roomNo].mStatus & 0x10) ||
+        (cb1_m_status() & (daNpc_Cb1_c::daCbStts_SHIP_RIDE | daNpc_Cb1_c::daCbStts_NO_CARRY_ACTION |
+                           daNpc_Cb1_c::daCbStts_TACT | daNpc_Cb1_c::daCbStts_MUSIC))) return;
+    const bool walk = cb1_pmfIs(&a->mPlayerAction, CB1_walkPlayerAction);
+    const bool jump = cb1_pmfIs(&a->mPlayerAction, CB1_jumpPlayerAction) ||
+                      cb1_pmfIs(&a->mPlayerAction, CB1_hitPlayerAction);
+    const bool flight = cb1_pmfIs(&a->mPlayerAction, CB1_flyPlayerAction);
+    if (!walk && !jump && !flight && !cb1_pmfIs(&a->mPlayerAction, CB1_waitPlayerAction)) return;
+    if (auto* step = hybridCompanion::begin<false>(a, jump)) {
+        if (step->landed) step->special = cb1_GetSpecialCode(cb1_gnd(a)) == 1;
+        hybridCompanion::sample<false>(a, *step, false);
+        const auto& h = cb1_HIO();
+        if (!step->cmd.launch && step->cmd.stick >= h.mStickTurnMin) {
+            const int delta = s16(step->cmd.angle - step->yaw);
+            if (walk && (!a->speedF || (delta >= -0x6000 && delta <= 0x6000)))
+                hybridCompanion::turn(a, *step, h.mWalkTurnScale, h.mWalkTurnMaxStep, h.mWalkTurnMinStep);
+            else if (cb1_pmfIs(&a->mPlayerAction, CB1_waitPlayerAction))
+                hybridCompanion::turn(a, *step, 0x19, 0x7FFF, 1);
+        }
+        hybridCompanion::publish(a, &a->mCyl);
+        hybridCompanion::pose<false>(a, t60nh::morf1(a->mpMorf.get()));
+    }
+}
+
 /* 0222091C */
 BOOL daNpc_Cb1_c::execute() {
+    if (!fork60::step()) return TRUE;
     t60w::Guard<daNpc_Cb1_c> t60g(this, t60nh::Logic<daNpc_Cb1_c>::kOps); /* true60: whole frame on tick30, end at every return */
-    if (t60g.skip) /* true60: a step before the tick30 step: no logic (picture: frame interpolation; carried: d/t60_npc_held.h) */
+    if (t60g.skip) {
+        cb1_freeMove(this);
+        if (fork60::contact::midpoint() && t60nh::held(this) && !(cb1_m_status() & daCbStts_SHIP_RIDE)) {
+            hybridCompanion::pose<false>(this, t60nh::morf1(mpMorf.get()));
+            return TRUE;
+        }
         return t60nh::picture(this, t60nh::morf1(mpMorf.get()), t60nh::none(), t60nh::none());
+    }
 
     cb1_execute::daNpc_Cb1_HIO_c &hio = cb1_HIO();
     actor_status = actor_status & ~0x20u;     /* fopAcStts_SHOWMAP_e */
@@ -1368,18 +1416,31 @@ BOOL daNpc_Cb1_c::execute() {
     f32 temp3 = 3.0f;
 
     if (!(actor_status & 0x2000) && !(cb1_m_status() & daCbStts_SHIP_RIDE)) {
-        if (CbExec_checkNowPosMove(this, gabi::guest_str("Cb1")) /* checkNowPosMove("Cb1") */ &&
-            !(mNpcFlags & 1)) {
-            f32 temp4 = current.pos.y;
-            fopAcM_posMoveF(this, &mStts.m_cc_move /* mStts.GetCCMoveP() */);
-            mFallDist = gabi::fadds_ppc(mFallDist, gabi::fsubs_ppc(temp4, current.pos.y));
-            current.pos.x = gabi::fadds_ppc(current.pos.x, mSlideSpeed.x);
-            current.pos.z = gabi::fadds_ppc(current.pos.z, mSlideSpeed.z);
+        auto* step = hybridCompanion::take(this, mPlayerAction, hybridCompanion::closing(this) &&
+            (cb1_event_runCheck() || (cb1_m_status() & (daCbStts_NO_CARRY_ACTION | daCbStts_TACT | daCbStts_MUSIC))));
+        const bool moving = CbExec_checkNowPosMove(this, gabi::guest_str("Cb1")) && !(mNpcFlags & 1) &&
+                            (!step || !step->canceled);
+        if (moving) {
+            if (step) {
+                hybridCompanion::half<false>(this, *step, true);
+                // One fall-distance sample, before correction. A jump that
+                // already landed ends its fall at the checked floor.
+                float end = step->landed ? step->checked.y : (float)current.pos.y;
+                if (step->grounded && step->checked.y == step->start.y && step->vy == 0.f)
+                    end = step->start.y + (step->gravity < step->limit ? step->limit : step->gravity);
+                mFallDist = gabi::fadds_ppc(mFallDist, gabi::fsubs_ppc(step->start.y, end));
+            } else {
+                f32 temp4 = current.pos.y;
+                fopAcM_posMoveF(this, &mStts.m_cc_move /* mStts.GetCCMoveP() */);
+                mFallDist = gabi::fadds_ppc(mFallDist, gabi::fsubs_ppc(temp4, current.pos.y));
+                current.pos.x = gabi::fadds_ppc(current.pos.x, mSlideSpeed.x);
+                current.pos.z = gabi::fadds_ppc(current.pos.z, mSlideSpeed.z);
+            }
             maxFallSpeed = -100.0f;
             gravity = hio.mGravity;
         }
-        mGroundHit = mAcch.ChkGroundHit();
-        mAcch.CrrPos(dComIfG_Bgsp());
+        mGroundHit = step ? step->grounded : mAcch.ChkGroundHit();
+        hybridCompanion::correct<false>(this, step, moving);
         cb1_m_status() = cb1_m_status() | daCbStts_UNK_0100;
         if (mAcch.m_ground_h == -1000000000.0f ||
             CbExec_getGroundCode(dComIfG_Bgsp(), cb1_gnd(this)) == 4 /* GetGroundCode */) {
@@ -1446,11 +1507,11 @@ BOOL daNpc_Cb1_c::execute() {
                     setPlayerAction(&fn, nullptr);
                     mNpcFlags = mNpcFlags | 1; /* returnLink() */
                 }
-                if (!cb1_event_runCheck() &&
-                    (u8) reinterpret_cast<dComIfG_inf_c *>(dComIfGp_get())->play.mRStatusForce ==
-                        7 &&
-                    !cb1_event_runCheck() &&
-                    CbExec_trigROrStart(0) /* CPad_CHECK_TRIG_R(0) || CPad_CHECK_TRIG_START(0) */) {
+                auto dispatch = hybridCompanion::dispatchFor(this, mPlayerAction);
+                const auto* cmd = hybridCompanion::input(this);
+                if (!cb1_event_runCheck() && (cmd ? cmd->back :
+                    ((u8) reinterpret_cast<dComIfG_inf_c *>(dComIfGp_get())->play.mRStatusForce == 7 &&
+                     !cb1_event_runCheck() && CbExec_trigROrStart(0)))) {
                     mNpcFlags = mNpcFlags | 1; /* returnLink() */
                 }
                 playerAction(nullptr);

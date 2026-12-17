@@ -10,6 +10,7 @@
 #include "gc_api/m_Do/m_Do_mtx.h"
 #include "gc_api/JSystem/JUTAssert.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
+#include "d/actor/fork_rope_lifts.h"
 
 const gc_tu_data gc_tu = {.safeString = SAFESTRING_VTBL};
 using MflftWind = gptr<cXyz>;
@@ -76,9 +77,21 @@ static inline void J3DModel_setBaseScale_bits(J3DModel *m, const cXyz *s) {
 }
 static inline f32 fabsf_(f32 v) { return v < 0.0f ? -v : (v == 0.0f ? 0.0f * v + 0.0f : v); }
 
+static fork60::rope::Support mflftSupport[256]{};
+static fork60::rope::Window mflftWindow[256][3]{};
+#if defined(GABI_GAME_BUILD) && GABI_T60
+extern "C" __attribute__((visibility("default"))) void wwhd_fork_lift_flame(fopAc_ac_c*);
+#endif
+
 /* 021C3ECC */
 void mflft_class::setLiftUp(cXyz *arg1) {
 
+    if (fork60::rope::paired() && !t60::tick30()) {
+        if ((mMode != 0 || fabsf_(arg1->y - current.pos.y) < 200.f) && pm_bgw && pm_bgw->ChkUsed())
+            mflftSupport[u32(pm_bgw->m_id)].command(this, arg1,
+                [](be<f32>* p, float end, float rate, float cap) { cLib_addCalc2(p, end, rate, cap); });
+        return;
+    }
     if ((mMode != 0) || (fabsf_(arg1->y - current.pos.y) < 200.0f)) {
         fcopy(&current.pos.x, &arg1->x);
         fcopy(&current.pos.z, &arg1->z);
@@ -95,9 +108,43 @@ void mflft_class::setLiftUp(cXyz *arg1) {
     }
 }
 
+static fork60::rope::Rides mflftRides;
+static inline void mflftLoad(mflft_class* i_this, fork60::rope::Load load, bool brief) {
+    const s16 pitch = i_this->current.angle.x, roll = i_this->current.angle.z;
+    f32 k = REG0_F(0) + 10.0f;
+    s16 iVar2 = (s16)gabi::ftoi(load.z * (k / i_this->scale.z));
+    s16 iVar1 = (s16)gabi::ftoi(-(load.x * (k / i_this->scale.x)));
+
+    cLib_addCalcAngleS2(&i_this->current.angle.x, iVar2, 10, 0x800);
+    cLib_addCalcAngleS2(&i_this->current.angle.z, iVar1, 10, 0x800);
+
+    if (brief) {
+        i_this->current.angle.x = fork60::rope::halfAngle(pitch, i_this->current.angle.x);
+        i_this->current.angle.z = fork60::rope::halfAngle(roll, i_this->current.angle.z);
+    }
+    f32 fVar3 = fabsf_(load.dz) * (REG0_F(4) + 50.0f);
+    if (i_this->mWobbleAmpX < fVar3) {
+        i_this->mWobbleAmpX = fVar3;
+    }
+    fVar3 = fabsf_(load.dx) * (REG0_F(4) + 50.0f);
+    if (i_this->mWobbleAmpZ < fVar3) {
+        i_this->mWobbleAmpZ = fVar3;
+    }
+    fVar3 = fabsf_(load.dx) * (REG0_F(8) + 5.0f);
+    if ((fVar3 > 10.0f) && (i_this->mSwayX < fVar3)) {
+        cLib_addCalc2(&i_this->mSwayX, fVar3, 1.0f, (REG0_F(7) + 1.2f) * (brief ? .5f : 1.f));
+    }
+    fVar3 = fabsf_(load.dz) * (REG0_F(8) + 5.0f);
+    if ((fVar3 > 10.0f) && (i_this->mSwayZ < fVar3)) {
+        cLib_addCalc2(&i_this->mSwayZ, fVar3, 1.0f, (REG0_F(7) + 1.2f) * (brief ? .5f : 1.f));
+    }
+}
+
 /* 021C2064 */
 static void ride_call_back(dBgW *bg, fopAc_ac_c *arg1, fopAc_ac_c *arg2) {
-    if (t60objw::cbSkip()) /* true60: a callback on each of the rider's steps: only the tick30 step's call counts */
+    if (!fork60::step()) return;
+    const bool sample = fork60::rope::sampling(bg);
+    if (!sample && t60objw::cbSkip()) /* true60: a callback on each of the rider's steps: only the tick30 step's call counts */
         return;
     const f32 t60Prev = t60_set_dt(1.0f); /* true60: the counted call at dt 1, as plain calls (no scope object under the glue): A's once-a-frame eases (cLib) take the whole frame, not the rider's 1/N (kita cbBegin; half-ease audit, 2026-11-21) */
 
@@ -108,7 +155,13 @@ static void ride_call_back(dBgW *bg, fopAc_ac_c *arg1, fopAc_ac_c *arg2) {
     gabi::Local<cXyz> sp38;
     gabi::Local<cXyz> sp2C;
     gabi::Local<cXyz> sp20;
-    cXyz_mi(&arg2->current.pos, tmp.get(), &i_this->current.pos);
+    gabi::Local<cXyz> deck;
+    cXyz* center = &i_this->current.pos;
+    if (sample) {
+        deck->set(i_this->mBgMtx.m[0][3], i_this->mBgMtx.m[1][3], i_this->mBgMtx.m[2][3]);
+        center = deck.get();
+    }
+    cXyz_mi(&arg2->current.pos, tmp.get(), center);
     sp38->copy(*tmp);
     MtxPosition(sp38.get(), sp2C.get());
     /* true60 (the process-order read rule): the rider's old.pos as A reads it. The callback runs inside the rider's execute; a converted
@@ -116,31 +169,20 @@ static void ride_call_back(dBgW *bg, fopAc_ac_c *arg1, fopAc_ac_c *arg2) {
      * its last step's start. Else (unconverted, N = 1) the live old.pos */
     gabi::Local<cXyz> t60Old;
     cXyz* t60OldP = t60objw::fsOldEarlier(gabi::ea(arg2), t60Old.get()) ? t60Old.get() : &arg2->old.pos;
-    cXyz_mi(t60OldP, tmp.get(), &i_this->current.pos);
+    cXyz_mi(t60OldP, tmp.get(), center);
     sp38->copy(*tmp);
     MtxPosition(sp38.get(), sp20.get());
-    f32 k = REG0_F(0) + 10.0f;
-    s16 iVar2 = (s16)gabi::ftoi(sp2C->z * (k / i_this->scale.z));
-    s16 iVar1 = (s16)gabi::ftoi(-(sp2C->x * (k / i_this->scale.x)));
-
-    cLib_addCalcAngleS2(&i_this->current.angle.x, iVar2, 10, 0x800);
-    cLib_addCalcAngleS2(&i_this->current.angle.z, iVar1, 10, 0x800);
-
-    f32 fVar3 = fabsf_(sp2C->z - sp20->z) * (REG0_F(4) + 50.0f);
-    if (i_this->mWobbleAmpX < fVar3) {
-        i_this->mWobbleAmpX = fVar3;
-    }
-    fVar3 = fabsf_(sp2C->x - sp20->x) * (REG0_F(4) + 50.0f);
-    if (i_this->mWobbleAmpZ < fVar3) {
-        i_this->mWobbleAmpZ = fVar3;
-    }
-    fVar3 = fabsf_(sp2C->x - sp20->x) * (REG0_F(8) + 5.0f);
-    if ((fVar3 > 10.0f) && (i_this->mSwayX < fVar3)) {
-        cLib_addCalc2(&i_this->mSwayX, fVar3, 1.0f, REG0_F(7) + 1.2f);
-    }
-    fVar3 = fabsf_(sp2C->z - sp20->z) * (REG0_F(8) + 5.0f);
-    if ((fVar3 > 10.0f) && (i_this->mSwayZ < fVar3)) {
-        cLib_addCalc2(&i_this->mSwayZ, fVar3, 1.0f, REG0_F(7) + 1.2f);
+    fork60::rope::Load load{sp2C->x, sp2C->y, sp2C->z, sp2C->x - sp20->x,
+                                   sp2C->z - sp20->z, false, false};
+    bool brief = sample && t60Prev == .5f;
+    if (!sample || mflftRides.report(i_this, bg, arg2->mBsPcId, load, brief)) {
+        if (brief && t60OldP != &arg2->old.pos) {
+            cXyz_mi(&arg2->old.pos, tmp.get(), center);
+            MtxPosition(tmp.get(), sp20.get());
+            load.dx = sp2C->x - sp20->x;
+            load.dz = sp2C->z - sp20->z;
+        }
+        mflftLoad(i_this, load, brief);
     }
     t60_set_dt(t60Prev);
 }
@@ -225,7 +267,7 @@ static void himo_cut_control(mflft_class *i_this, cXyz *arg1, u8 *arg2, u8 arg3)
 }
 
 /* inlined into daMflft_Execute */
-static inline void mflft_move(mflft_class *i_this) {
+static inline void mflft_move(mflft_class *i_this, bool newCut) {
     i_this->mFrameCounter = i_this->mFrameCounter + 1;
     switch ((u16)i_this->mMode) {
     case 0: {
@@ -262,7 +304,7 @@ static inline void mflft_move(mflft_class *i_this) {
             }
             dBgS_GndChk_dt(gndChk.get());
         } else {
-            if (i_this->mCutCountTimer != 0) {
+            if (!newCut && i_this->mCutCountTimer != 0) {
                 s8 v = (s8)(i_this->mCutCountTimer - 1);
                 i_this->mCutCountTimer = v;
                 if ((v == 0) && (uVar6 != 0)) {
@@ -370,19 +412,81 @@ static inline void mflft_move(mflft_class *i_this) {
 }
 
 /* inlined into daMflft_Execute */
-static inline void himo_move(mflft_class *i_this) {
+static inline void mflftHit(mflft_class* i_this, int i, bool physical) {
+    auto* cyl = &i_this->mCyls[i];
+    if (i_this->mRopeCut[i] || !cyl->ChkTgHit()) return;
+    if (physical) {
+        if (!mflftWindow[u32(i_this->pm_bgw->m_id)][i].accept(i_this, i)) return;
+    } else if (i_this->mRopeHitTimer[i] >= 10) return;
+
     fopAc_ac_c *player = dComIfGp_getPlayer(0);
-    /* sp18 (csXyz) and sp48 (cXyz) are adjacent in the original frame (0x38 / 0x40): the
-     * particle call compares more than the 6 bytes of the angle */
     gabi::Local<MflftParticleFrame> fr;
     cXyz *sp48 = &fr->sp48;
     csXyz *sp18 = &fr->sp18;
+    gabi::Local<CcAtInfo> ccAtInfo;
+    i_this->mRopeHitTimer[i] = REG0_S(3) + 0xf;
+    ccAtInfo->mpObj = static_cast<dCcD_GObjInf *>(cyl->GetTgHitObj());
+    mflftAttackPower(ccAtInfo.get());
+
+    u8 dmg = ccAtInfo->mDamage;
+    if (dmg > 1) {
+        dmg = 4;
+        ccAtInfo->mDamage = 4;
+    }
+    s8 hp = (s8)(i_this->mRopeHp[i] - dmg);
+    i_this->mRopeHp[i] = hp;
+    fopAc_ac_c *actor = ccAtInfo->mpActor;
+
+    s32 soundId;
+    if (hp <= 0) {
+        i_this->mRopeCut[i] = 1;
+        i_this->mWobbleAmpZ = 2000.0f;
+        i_this->mWobbleAmpX = 2000.0f;
+        soundId = JA_SE_LK_CUT_SBRIDGE_ROPE; /* JA_SE_LK_CUT_SBRIDGE_ROPE */
+        i_this->mCutCountTimer = 0x14;
+    } else {
+        soundId = JA_SE_LK_HIT_SBRIDGE_ROPE; /* JA_SE_LK_HIT_SBRIDGE_ROPE */
+    }
+
+    if (actor != 0) {
+        if (physical) sp48->copy(cyl->mCyl.mCenter);
+        else sp48->copy(i_this->mRopeLiftPos[i]);
+        fcopy(&sp48->y, &actor->eyePos.y); /* eyePos.y */
+        dComIfGp_particle_set(dPa_name::ID_AK_JN_OK, sp48, &player->shape_angle);
+        /* kikuzu_set inlined */
+        fopAc_ac_c *pl = dComIfGp_getPlayer(0);
+        sp18->x = pl->shape_angle.x;
+        sp18->y = pl->shape_angle.y;
+        sp18->y = (s16)(pl->shape_angle.y - 0x8000);
+        sp18->z = pl->shape_angle.z;
+        GXColor *k0 = &i_this->tevStr.mColorK0; /* tevStr.mColorK0 */
+        JPABaseEmitter *e =
+            dComIfGp_particle_set(dPa_name::ID_AK_JN_ELEMENTKIKUZU00, sp48, sp18,
+                                  nullptr, 0xff, nullptr, -1, k0, k0, nullptr);
+        if (e != nullptr) {
+            MflftEmitterView *emitter = reinterpret_cast<MflftEmitterView *>(e);
+            emitter->mRate = 10.0f;
+            emitter->mSpread = 0.2f;
+            emitter->mMaxFrame = 1;
+            emitter->mVolumeSweep = 0.15f;
+            f32 s = REG0_F(16) + 0.7f;
+            emitter->mGlobalParticleScale.x = s;
+            emitter->mGlobalParticleScale.y = s;
+            emitter->mGlobalParticleScale.z = s;
+        }
+        s32 reverb = dComIfGp_getReverb(fopAcM_GetRoomNo(i_this));
+        mDoAud_seStart(soundId, &ccAtInfo->mpActor->eyePos, 0, reverb);
+    }
+}
+
+static inline void himo_move(mflft_class *i_this) {
+    gabi::Local<MflftParticleFrame> fr;
+    cXyz *sp48 = &fr->sp48;
     gabi::Local<cXyz> sp3C;
     gabi::Local<cXyz> t1;
     gabi::Local<cXyz> t2;
     gabi::Local<cXyz> tmi;
-    gabi::Local<CcAtInfo> ccAtInfo;
-
+    const bool physical = fork60::rope::sampling(i_this->pm_bgw);
     for (s32 i = 0; i < 3; i++) {
         cMtx_YrotS(calc_mtx(), i_this->mFrameCounter);
         sp48->x = 0.0f;
@@ -416,63 +520,12 @@ static inline void himo_move(mflft_class *i_this) {
                 *reinterpret_cast<be<u8> *>(lineSize) = 3;
             }
 
-            dCcD_Cyl *cyl = &i_this->mCyls[i];
-            if (cyl->ChkTgHit() && (i_this->mRopeHitTimer[i] < 10)) {
-                i_this->mRopeHitTimer[i] = REG0_S(3) + 0xf;
-                ccAtInfo->mpObj = static_cast<dCcD_GObjInf *>(cyl->GetTgHitObj());
-                mflftAttackPower(ccAtInfo.get());
-
-                u8 dmg = ccAtInfo->mDamage;
-                if (dmg > 1) {
-                    dmg = 4;
-                    ccAtInfo->mDamage = 4;
-                }
-                s8 hp = (s8)(i_this->mRopeHp[i] - dmg);
-                i_this->mRopeHp[i] = hp;
-                fopAc_ac_c *actor = ccAtInfo->mpActor;
-
-                s32 soundId;
-                if (hp <= 0) {
-                    i_this->mRopeCut[i] = 1;
-                    i_this->mWobbleAmpZ = 2000.0f;
-                    i_this->mWobbleAmpX = 2000.0f;
-                    soundId = JA_SE_LK_CUT_SBRIDGE_ROPE; /* JA_SE_LK_CUT_SBRIDGE_ROPE */
-                    i_this->mCutCountTimer = 0x14;
-                } else {
-                    soundId = JA_SE_LK_HIT_SBRIDGE_ROPE; /* JA_SE_LK_HIT_SBRIDGE_ROPE */
-                }
-
-                if (actor != 0) {
-                    sp48->copy(i_this->mRopeLiftPos[i]);
-                    fcopy(&sp48->y, &actor->eyePos.y); /* eyePos.y */
-                    dComIfGp_particle_set(dPa_name::ID_AK_JN_OK, sp48, &player->shape_angle);
-                    /* kikuzu_set inlined */
-                    fopAc_ac_c *pl = dComIfGp_getPlayer(0);
-                    sp18->x = pl->shape_angle.x;
-                    sp18->y = pl->shape_angle.y;
-                    sp18->y = (s16)(pl->shape_angle.y - 0x8000);
-                    sp18->z = pl->shape_angle.z;
-                    GXColor *k0 = &i_this->tevStr.mColorK0; /* tevStr.mColorK0 */
-                    JPABaseEmitter *e =
-                        dComIfGp_particle_set(dPa_name::ID_AK_JN_ELEMENTKIKUZU00, sp48, sp18,
-                                              nullptr, 0xff, nullptr, -1, k0, k0, nullptr);
-                    if (e != nullptr) {
-                        MflftEmitterView *emitter = reinterpret_cast<MflftEmitterView *>(e);
-                        emitter->mRate = 10.0f;
-                        emitter->mSpread = 0.2f;
-                        emitter->mMaxFrame = 1;
-                        emitter->mVolumeSweep = 0.15f;
-                        f32 s = REG0_F(16) + 0.7f;
-                        emitter->mGlobalParticleScale.x = s;
-                        emitter->mGlobalParticleScale.y = s;
-                        emitter->mGlobalParticleScale.z = s;
-                    }
-                    s32 reverb = dComIfGp_getReverb(fopAcM_GetRoomNo(i_this));
-                    mDoAud_seStart(soundId, &ccAtInfo->mpActor->eyePos, 0, reverb);
-                }
+            if (!physical) mflftHit(i_this, i, false);
+            auto* cyl = &i_this->mCyls[i];
+            if (!physical || mflftWindow[u32(i_this->pm_bgw->m_id)][i].submit(i_this, i)) {
+                cyl->SetC(&i_this->mRopeLiftPos[i]);
+                dComIfG_Ccsp_Set(cyl);
             }
-            cyl->SetC(&i_this->mRopeLiftPos[i]);
-            dComIfG_Ccsp_Set(cyl);
         } else {
             line1->copy(i_this->mRopeLiftPos[i]);
             himo_cut_control(i_this, line1, i_this->mLineMat.getSize(i), 0);
@@ -531,8 +584,136 @@ static inline void eff_cont(mflft_class *i_this) {
     }
 }
 
+static inline void mflftMatrix(mflft_class* i_this, s16 direction, s16 tilt) {
+    MtxTrans(i_this->current.pos.x, i_this->current.pos.y, i_this->current.pos.z, 0);
+    cMtx_YrotM(calc_mtx(), i_this->shape_angle.y);
+    cMtx_YrotM(calc_mtx(), direction);
+    cMtx_XrotM(calc_mtx(), tilt);
+    cMtx_YrotM(calc_mtx(), -direction);
+    cMtx_XrotM(calc_mtx(), i_this->shape_angle.x);
+    cMtx_ZrotM(calc_mtx(), i_this->shape_angle.z);
+    J3DModel_setBaseTRMtx(i_this->mpModel, calc_mtx());
+}
+
+static inline void mflftHalf(mflft_class* a, fork60::rope::Envelope e, int cuts) {
+    using namespace fork60::rope;
+    auto& pos = a->current.pos;
+    const float x = pos.x, y = pos.y, z = pos.z;
+    const s16 t = a->mFrameCounter, pitch = a->shape_angle.x, roll = a->shape_angle.z;
+    s16 direction = a->mTiltAngleY, tilt = a->mTiltX;
+    const bool falling = a->mMode == 1;
+    const auto& support = mflftSupport[u32(a->pm_bgw->m_id)];
+    const bool command = support.live(a);
+    if (falling) {
+        if (command) pos.set(support.x, support.y, support.z);
+        cLib_addCalc2(&pos.x, a->home.pos.x, .1f, 5.f);
+        cLib_addCalc2(&pos.z, a->home.pos.z, .1f, 5.f);
+        // A later-running flame may already have supplied the next position.
+        // Start from the actual deck. Never advance the geyser or its shock.
+        const float startX = a->mBgMtx.m[0][3], startY = a->mBgMtx.m[1][3], startZ = a->mBgMtx.m[2][3];
+        pos.x = startX + (pos.x - startX) * .5f;
+        pos.z = startZ + (pos.z - startZ) * .5f;
+        // A fresh geyser command zeros velocity, even while stationary.
+        // Do not add a free-flight arc to the supported plateau.
+        if (command || (a->mLiftUpTimer == 5 && a->speed.y == 0.f)) {
+            const float floor = a->mFallGroundY + 80.f;
+            const float end = pos.y;
+            pos.y = startY + ((end < floor ? floor : end) - startY) * .5f;
+        } else {
+            pos.y = fall(y, a->speed.y, a->mFallGroundY + 80.f);
+        }
+        tilt = ease(tilt, 0, 4, 512);
+    } else {
+        const s16 target = himo_off_ya[cuts];
+        direction = ease(direction, target, 2, 8192);
+        tilt = target == 1 ? 0 : ease(tilt, -0x3000, 4, 8192);
+        pos.x = a->home.pos.x + wave(t, 750) * e.x;
+        pos.y = a->home.pos.y + a->mSwayOffset.y;
+        pos.z = a->home.pos.z + wave(t, 900) * e.z;
+    }
+    const int cap = falling ? 768 : 512;
+    a->shape_angle.x = ease(a->current.angle.x, 0, 10, cap) +
+        gabi::ftoi(wave(t, falling ? 800 : 1500) * e.pitch);
+    a->shape_angle.z = ease(a->current.angle.z, 0, 10, cap) +
+        gabi::ftoi(wave(t, falling ? 700 : 1300) * e.roll);
+    mflftMatrix(a, direction, tilt);
+    // Same local endpoints as the closing cylinders, before the magma
+    // scale. Rope lines, damage, particles and progression still run once.
+    unsigned submitted = 0;
+    for (int i = 0; i < 3; ++i) {
+        if (a->mRopeCut[i] || !mflftWindow[u32(a->pm_bgw->m_id)][i].submit(a, i)) continue;
+        gabi::Local<cXyz> local, center;
+        local->set(xd[i] * a->scale.x, 15.f, zd[i] * a->scale.z);
+        MtxPosition(local.get(), center.get());
+        a->mCyls[i].SetC(center.get());
+        dComIfG_Ccsp_Set(&a->mCyls[i]);
+        submitted |= 1u << i;
+    }
+    if (submitted) fork60::rope::mark(gabi::ea(a), a->mBsPcId, submitted);
+    MtxScale(1.f, command || a->mLiftUpTimer ? 5.f : 1.f, 1.f, 1);
+    PSMTXCopy(calc_mtx(), &a->mBgMtx);
+    dBgW_Move(a->pm_bgw);
+    a->shape_angle.x = pitch;
+    a->shape_angle.z = roll;
+    pos.set(x, y, z);
+}
+
 /* 021C2748 */
 static BOOL daMflft_Execute(mflft_class *i_this) {
+    if (!fork60::step()) return TRUE;
+    const bool live = fork60::enabled() && i_this->pm_bgw && i_this->pm_bgw->ChkUsed();
+    unsigned fresh = 0;
+    bool newCut = false;
+    if (live && fork60::rope::paired()) {
+        // Resolve the last Move before choosing a tilt or registering any
+        // fresh targets. Break effects see the cylinder that was struck.
+        const float dt = t60_set_dt(1.f);
+        for (int i = 0; i < 3; ++i) {
+            mflftHit(i_this, i, true);
+            if (mflftWindow[u32(i_this->pm_bgw->m_id)][i].justHit(i_this)) {
+                fresh |= 1u << i;
+                if (i_this->mRopeCut[i]) newCut = true;
+            }
+        }
+        t60_set_dt(dt);
+    }
+    const int cuts = live ? (!!i_this->mRopeCut[0] | (!!i_this->mRopeCut[1] << 1) |
+                             (!!i_this->mRopeCut[2] << 2)) : 0;
+    // The last cut owns a lava query, switch and event, with no motion.
+    fork60::surface::Step physical{i_this, live && (i_this->mMode == 1 || cuts != 7)};
+#if defined(GABI_GAME_BUILD) && GABI_T60
+    if (live && fork60::rope::paired() && (t60::tick30() || (physical.midpoint() && !physical.held))) {
+        const float dt = t60_set_dt(1.f);
+        wwhd_fork_lift_flame(i_this);
+        t60_set_dt(dt);
+    }
+#endif
+    if (live) {
+        if (t60::steps() == 2)
+            mflftRides.consume(i_this, i_this->pm_bgw, mflftLoad);
+        auto e = fork60::rope::envelope(i_this, i_this->pm_bgw,
+            {i_this->mWobbleAmpX, i_this->mWobbleAmpZ, i_this->mSwayX, i_this->mSwayZ, 0.f});
+        if (physical.midpoint()) {
+            if (!physical.held) {
+                const s16 pitch = i_this->current.angle.x, roll = i_this->current.angle.z;
+                const float x = i_this->mSwayX, z = i_this->mSwayZ;
+                const float wx = i_this->mWobbleAmpX, wz = i_this->mWobbleAmpZ;
+                mflftRides.preview(i_this, i_this->pm_bgw, mflftLoad);
+                e.x += i_this->mSwayX - x;
+                e.z += i_this->mSwayZ - z;
+                e.pitch += i_this->mWobbleAmpX - wx;
+                e.roll += i_this->mWobbleAmpZ - wz;
+                mflftHalf(i_this, e, cuts);
+                i_this->current.angle.x = pitch;
+                i_this->current.angle.z = roll;
+                i_this->mSwayX = x;
+                i_this->mSwayZ = z;
+                i_this->mWobbleAmpX = wx;
+                i_this->mWobbleAmpZ = wz;
+            }
+            return TRUE;
+        }
+    }
     t60w::Guard<mflft_class> t60g(i_this, t60objw::Logic<mflft_class>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
     if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
         return TRUE;
@@ -549,16 +730,9 @@ static BOOL daMflft_Execute(mflft_class *i_this) {
     wy = cM_atan2s(wv->x, wv->z);
     wp = mflftWindPower();
     dComIfGp_get(); /* HD: an unused accessor call */
-    mflft_move(i_this);
+    mflft_move(i_this, newCut);
 
-    MtxTrans(i_this->current.pos.x, i_this->current.pos.y, i_this->current.pos.z, 0);
-    cMtx_YrotM(calc_mtx(), i_this->shape_angle.y);
-    cMtx_YrotM(calc_mtx(), i_this->mTiltAngleY);
-    cMtx_XrotM(calc_mtx(), i_this->mTiltX);
-    cMtx_YrotM(calc_mtx(), -i_this->mTiltAngleY);
-    cMtx_XrotM(calc_mtx(), i_this->shape_angle.x);
-    cMtx_ZrotM(calc_mtx(), i_this->shape_angle.z);
-    J3DModel_setBaseTRMtx(i_this->mpModel, calc_mtx());
+    mflftMatrix(i_this, i_this->mTiltAngleY, i_this->mTiltX);
 
     for (s32 i = 0; i < 3; i++) {
 
@@ -574,7 +748,7 @@ static BOOL daMflft_Execute(mflft_class *i_this) {
             i_this->mRopeTopPos[i].copy(i_this->mRopeLiftPos[i]);
             i_this->mRopeTopPos[i].y = i_this->home.pos.y + 2000.0f + REG0_F(19);
         }
-        if (i_this->mRopeHitTimer[i] != 0) {
+        if (!(fresh & (1u << i)) && i_this->mRopeHitTimer[i] != 0) {
             i_this->mRopeHitTimer[i] = i_this->mRopeHitTimer[i] - 1;
         }
         MtxPull();

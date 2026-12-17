@@ -2,6 +2,7 @@
  * All 29 entry points retain their guest ABI and explicit outgoing linkage slots. */
 #include "d/actor/d_a_st.h"
 #include "d/actor/d_a_st_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule addendum) */
+#include "d/actor/d_a_st_hybrid.h"
 namespace Stalfos {
 using namespace StalfosHD;
 
@@ -111,6 +112,16 @@ s16 player_angle(st_class *i_this) {
 
 /* inlined into ambush_trigger, jyunkai, fight, ue_move, sita_move */
 f64 player_distance(st_class *i_this) {
+    if (const auto* m = hybrid::closing(i_this)) {
+        // The action tests range before speed_pos_calc. Use that origin
+        // only for the distance query, keeping any midpoint correction.
+        hybrid::Point current;
+        current.read(i_this->current.pos);
+        m->start.write(i_this->current.pos);
+        const f64 result = fopAcM_searchActorDistance<f64>(i_this, at<void>(player_pointer()));
+        current.write(i_this->current.pos);
+        return result;
+    }
     return fopAcM_searchActorDistance<f64>(i_this, at<void>(player_pointer()));
 }
 
@@ -635,9 +646,10 @@ void wait_set(st_class *i_this) {
 /* 024961B8 */
 void speed_pos_calc(st_class *i_this) {
     gabi::Local<VectorLocal> direction, rotated;
-    if ((i_this->mAcch.m_flags & 0x20) && i_this->mTurnStep) {
-        f32 x = i_this->mPlayerPos.x - i_this->current.pos.x;
-        f32 z = i_this->mPlayerPos.z - i_this->current.pos.z;
+    auto* motion = hybrid::closing(i_this);
+    if ((motion ? motion->grounded : (i_this->mAcch.m_flags & 0x20)) && i_this->mTurnStep) {
+        f32 x = i_this->mPlayerPos.x - (motion ? motion->start.x : (f32)i_this->current.pos.x);
+        f32 z = i_this->mPlayerPos.z - (motion ? motion->start.z : (f32)i_this->current.pos.z);
         s16 angle = cM_atan2s<s16>(x, z);
         s16 step = i_this->mTurnStep;
         cLib_addCalcAngleS2(&i_this->current.angle.y, angle, 2, step);
@@ -667,6 +679,10 @@ void speed_pos_calc(st_class *i_this) {
     }
     f32 decay = REG0_F(9) + 2.5f;
     cLib_addCalc0(&i_this->mKnockbackSpeed, 1.0f, decay);
+    if (motion) {
+        hybrid::complete(i_this, *motion);
+        return;
+    }
     f32 x = i_this->current.pos.x, vertical = i_this->speed.y, dx = i_this->speed.x;
     f32 falling = vertical - 5.0f, y = i_this->current.pos.y;
     i_this->current.pos.x = x + dx;
@@ -692,7 +708,7 @@ void jyunkai(st_class *i_this) {
         i_this->mDragSmokeMode = 2;
         s32 frame = gabi::ftoi(stMorf(gabi::ea((void *)i_this->mpMorf)).mFrame);
         s16 start1 = l_HIO.mStepStartFrame1, start2 = l_HIO.mStepStartFrame2;
-        if ((frame >= start1 && frame <= l_HIO.mStepEndFrame1) || (frame >= start2 && frame <= l_HIO.mStepEndFrame2)) {
+        if (hybrid::walking(l_HIO, frame)) {
             i_this->mTargetSpeed = l_HIO.mPatrolSpeed;
             i_this->mTurnStep = 0x800;
             if (frame == start1 || frame == start2)
@@ -1088,7 +1104,8 @@ void fight(st_class *i_this) {
         gabi::Local<LineCheckLocal> line;
         initialize_line(line);
         i_this->mAtMode = 2;
-        if ((std::fabs(i_this->mSpinSpeed) > 0.9f) &&
+        auto* sample = hybrid::closing(i_this);
+        if (!(sample && sample->sweep) && (std::fabs(i_this->mSpinSpeed) > 0.9f) &&
             (std::fabs(i_this->speedF) > std::fabs(i_this->mTargetSpeed) * 0.9f)) {
             if (line_cross(line, &i_this->mWeaponLinePosOld, &i_this->mWeaponLinePos, i_this)) {
                 i_this->mActionState = ST_ACTION_PATROL;
@@ -1290,6 +1307,8 @@ void kan_wait(st_class *i_this) {
     }
 }
 
+#include "d/actor/d_a_st_parts.h"
+
 /* 024963A4 */
 void st_break_wait(st_class *i_this) {
     auto &state = i_this->mMode;
@@ -1299,6 +1318,11 @@ void st_break_wait(st_class *i_this) {
     if (!i_this->mReassembleWait)
         i_this->mNoHitTimer = 10;
     i_this->mTgMode = 1;
+    if (fork60::stalfos::pair() && i_this->mHeadState &&
+        (i_this->mParts[15].mPartState == 8 || i_this->mEnemyIce.mLightShrinkTimer)) {
+        i_this->mTgMode = 2;
+        return;
+    }
     switch ((s16)state) {
     case 0:
         anm_init(i_this, dRes_INDEX_ST_BCK_FUKKI_WAIT_e, 10.0f, 2, 1.0f, -1);
@@ -1310,6 +1334,7 @@ void st_break_wait(st_class *i_this) {
         if (!recoverTimer) {
             state = 2;
             i_this->mPartCommand = 2;
+            if (fork60::stalfos::pair()) i_this->mTgMode = 2;
             sound_at(i_this, 0x5892, &i_this->current.pos);
             lifetime = 0x1F3; // The HD body stores499, unlike GC500.
             return;
@@ -1320,7 +1345,7 @@ void st_break_wait(st_class *i_this) {
     case 0xB:
         i_this->mTgMode = 2;
         i_this->mBreakEffMode = 1;
-        if (i_this->mPartsAttached >= 25 && ((s16)state != 3 || i_this->mWeaponState == 10)) {
+        if (parts::ready(i_this) && ((s16)state != 3 || i_this->mWeaponState == 10)) {
             state = 100;
             recoverTimer = 10;
         }
@@ -1330,7 +1355,7 @@ void st_break_wait(st_class *i_this) {
         state = 0xB;
         i_this->mTgMode = 2;
         i_this->mBreakEffMode = 1;
-        if (i_this->mPartsAttached >= 25) {
+        if (parts::ready(i_this)) {
             state = 100;
             recoverTimer = 10;
         }
@@ -1376,7 +1401,7 @@ void st_break_wait(st_class *i_this) {
             u32 held = 0;
             if ((u32)weapon->id != 0xFFFFFFFF)
                 held = fopAcIt_Judge<u32>(at<void>(0x025E1234), &weapon->id);
-            if (held)
+            if (held && (!fork60::stalfos::pair() || parts::mace(i_this, held)))
                 fopAcM_cancelCarryNow(at<void>(held));
         }
     }
@@ -1439,15 +1464,12 @@ void ue_move(st_class *i_this) {
     case -1:
         anm_init(i_this, dRes_INDEX_ST_BCK_UE_JUMP1_e, 2.0f, 0, 1.0f, -1);
         state = 1;
-        i_this->speed.y = 30.0f;
+        if (!parts::prepared(i_this)) parts::launch(i_this, -1);
         break;
     case 0:
         anm_init(i_this, dRes_INDEX_ST_BCK_UE_JUMP1_e, 2.0f, 0, 1.0f, -1);
         state = 1;
-        i_this->current.angle.y = (s16)(player_angle(i_this) + 0x8000);
-        i_this->speed.y = 40.0f;
-        i_this->speedF = 20.0f;
-        i_this->mTargetSpeed = 20.0f;
+        if (!parts::prepared(i_this)) parts::launch(i_this, 0);
         break;
     case 1:
         if (i_this->mAcch.m_flags & 0x20) {
@@ -1462,19 +1484,7 @@ void ue_move(st_class *i_this) {
         }
         break;
     case 3: {
-        gabi::Local<VectorLocal> direction, rotated, target;
-        u32 matrix = stCalcMatrix().v.get();
-        s16 angle = player_angle(i_this);
-        f64 random = cM_rndFX<f64>(10000.0f);
-        angle = (s16)(angle + 0x8000 + (s16)gabi::ftoi(random));
-        mDoMtx_YrotS(at<void>(matrix), angle);
-        direction->value.x = 0.0f;
-        direction->value.y = 0.0f;
-        direction->value.z = 500.0f;
-        MtxPosition(&direction->value, &rotated->value);
-        cXyz___pl(at<void>(gabi::ea(&stActor(player).current.pos)), &target->value,
-                  &rotated->value);
-        copyVectorWords(gabi::ea(i_this) + 0x3EC, gabi::ea(&target->value));
+        if (!parts::prepared(i_this)) parts::waypoint(i_this, player);
         state = 4;
         i_this->mTimers[0] = 20;
         [[fallthrough]];
@@ -1516,7 +1526,9 @@ void ue_move(st_class *i_this) {
             state = -1;
         break;
     }
-    if (i_this->mAcch.m_ground_h == -1000000000.0f) {
+    // A split started with valid ground. A missing midpoint polygon
+    // still has a second terrain leg before the next home reset.
+    if (i_this->mAcch.m_ground_h == -1000000000.0f && !hybrid::closing(i_this)) {
         u32 x = word(gabi::ea(i_this) + 0x2EC), y = word(gabi::ea(i_this) + 0x2F0),
             z = word(gabi::ea(i_this) + 0x2F4);
         stFloatWord(i_this->current.pos.x) = x;
@@ -1591,12 +1603,21 @@ void sita_move(st_class *i_this) {
     u32 upper = 0;
     if ((u32)upperID->id != 0xFFFFFFFF)
         upper = fopAcIt_Judge<u32>(at<void>(0x025E1234), &upperID->id);
-    if (upper) {
+    if (upper && (!fork60::stalfos::pair() || parts::upperActor(i_this, upper))) {
         s16 timer = i_this->mTimers[1];
         if (timer < 5)
             i_this->mTgMode = 2;
         i_this->mUpperSeparate = 1;
         if (!timer) {
+            if (fork60::stalfos::pair()) {
+                auto* u = at<st_class>(upper);
+                if (u->mEnemyIce.mLightShrinkTimer || u->mEnemyIce.mDeathState ||
+                    u->mParts[15].mPartState == 8) return;
+                // Copy at the handoff, even if the upper ran after our midpoint.
+                for (unsigned j = 0; j < 19; ++j)
+                    if (i_this->mParts[j].mPartState == 10)
+                        i_this->mParts[j].mPartPos.copy(u->mParts[j].mPartPos);
+            }
             i_this->mPartCommand = 11;
             i_this->mActionState = ST_ACTION_BREAK_WAIT;
             state = 10;
@@ -1667,7 +1688,7 @@ void St_move(st_class *i_this) {
 void damage_check(st_class *i_this) {
     u32 player = player_pointer();
     dCcD_GStts_Move(&i_this->mStts.__vtbl_gstts);
-    if (!i_this->mNoHitTimer) {
+    if (hybrid::mayRead(i_this)) {
         gabi::Local<AttackInfoLocal> local;
         auto &atInfo = local->value;
         atInfo.mPlCutBit = 0;
@@ -1677,12 +1698,22 @@ void damage_check(st_class *i_this) {
             if (!dCcD_GObjInf_ChkTgHit<s32>(at<void>(sphere)))
                 continue;
             u32 object = dCcD_GObjInf_GetTgHitObj<u32>(at<void>(sphere));
+            const auto* contact = hybrid::received(i_this, sphere, object);
+            gabi::Local<dCcD_GObjInf> snapshot;
+            if (contact) {
+                __builtin_memcpy((void*)snapshot.get(), at<void>(object), sizeof(dCcD_GObjInf));
+                snapshot->mAtType = contact->type;
+                snapshot->mAtp = contact->power;
+                snapshot->mGObjAt.mSpl = contact->spl;
+                snapshot->mGObjAt.mSe = contact->se;
+                object = gabi::ea(snapshot.get());
+            }
             atInfo.mpObj = at<void>(object);
             atInfo.pParticlePos = at<cXyz>(sphere + 0xCC);
             if (word(object + 0x10) & 0x100000) {
                 i_this->mEnemyIce.mLightShrinkTimer = 1;
                 u32 held = find_actor(i_this->mHeldWeaponEntityId);
-                if (held)
+                if (held && (!fork60::stalfos::pair() || parts::mace(i_this, held)))
                     fopAcM_cancelCarryNow(at<void>(held));
                 i_this->mWeaponState = 0;
                 return;
@@ -1732,7 +1763,7 @@ void damage_check(st_class *i_this) {
                     monster_sound(i_this, 0x487B, 0);
                 }
             } else {
-                at_power_check(&atInfo);
+                hybrid::classify(atInfo, player, contact);
                 if (atInfo.mDamage)
                     mDoAud_onEnemyDamage();
                 u32 attacker = gabi::ea((void *)atInfo.mpActor);
@@ -1753,9 +1784,10 @@ void damage_check(st_class *i_this) {
                     i_this->mBreakHealth = (s8)i_this->mBreakHealth - (u8)atInfo.mDamage;
                     i_this->mShakeTimer = REG6_S(atInfo.mResultingAttackType == 9 ? 7 : 6) +
                                     (atInfo.mResultingAttackType == 9 ? 20 : 10);
-                    if (atInfo.mResultingAttackType == 1 && stPlayer(player).mStrongJumpCut) {
+                    if (atInfo.mResultingAttackType == 1 &&
+                        (contact ? contact->strong : u8(stPlayer(player).mStrongJumpCut))) {
                         i_this->mNoHitTimer = 2;
-                        u8 cut = stPlayer(player).mCutType;
+                        u8 cut = contact ? contact->cut : u8(stPlayer(player).mCutType);
                         if (cut == 8 || cut == 9)
                             i_this->mBreakHealth = (u8)i_this->mBreakHealth - (u8)atInfo.mDamage;
                     }
@@ -1805,6 +1837,7 @@ void damage_check(st_class *i_this) {
                     }
                 }
             }
+            hybrid::protect(i_this);
             break;
         }
     }
@@ -1823,12 +1856,18 @@ f32 part_posmove(st_class *i_this, st_p *part) {
     *at<be<u32>>(gabi::ea(part), 0x14) = x;
     *at<be<u32>>(gabi::ea(part), 0x1C) = z;
     *at<be<u32>>(gabi::ea(part), 0x18) = y;
-    PSVECAdd(&part->mPartPos, &part->mPartVelocity, &part->mPartPos);
-    f32 vertical = part->mPartVelocity.y;
-    if (!(vertical < -50.0f))
-        part->mPartVelocity.y = vertical - 5.0f;
+    auto* leg = parts::leg(i_this, part);
+    if (leg) {
+        parts::integrate(part, *leg, parts::sampling != nullptr);
+    } else {
+        PSVECAdd(&part->mPartPos, &part->mPartVelocity, &part->mPartPos);
+        f32 vertical = part->mPartVelocity.y;
+        if (!(vertical < -50.0f))
+            part->mPartVelocity.y = vertical - 5.0f;
+    }
     f32 floor = (f32)part->mPartPos.y - 100.0f;
-    csXyz___apl(&part->mPartRot, &part->mPartRotAdd);
+    if (!leg)
+        csXyz___apl(&part->mPartRot, &part->mPartRotAdd);
     f32 px = part->mPartPos.x, py = part->mPartPos.y, pz = part->mPartPos.z;
     start->value.x = px;
     start->value.y = py + 100.0f;
@@ -1888,6 +1927,13 @@ f32 part_posmove(st_class *i_this, st_p *part) {
         }
     }
     finish_line(line);
+    if (leg && parts::sampling) {
+        const float offset = part->mPartState == 5 ? 10.f : part->mPartState == 8 ? 20.f : 0.f;
+        // A zero velocity resting on support does not get a free .625 rise.
+        if (leg->velocity.y == 0.f && leg->start.y == floor + offset)
+            part->mPartPos.y = leg->start.y;
+        leg->landed = part->mPartPos.y <= floor + offset;
+    }
     return floor;
 }
 
@@ -1900,9 +1946,33 @@ void part_move(st_class *i_this, s32 joint) {
     direction->value.y = 0.0f;
     direction->value.z = 0.0f;
     u32 weapon = joint == 11 ? find_actor(i_this->mHeldWeaponEntityId) : 0;
-    ++part->mWobbleCount;
-    if (part->mWaitTimer)
-        --part->mWaitTimer;
+    if (weapon && fork60::stalfos::pair() && !parts::mace(i_this, weapon))
+        weapon = 0;
+    auto* leg = parts::leg(i_this, part);
+    const bool middle = leg && parts::sampling;
+    const bool returning = leg && (leg->state == 1 || leg->state == 2) &&
+                           leg->state == part->mPartState;
+    if (joint == 11 && fork60::stalfos::pair() && i_this->mWeaponState >= 2 &&
+        (part->mDetached || (leg && leg->state == 2)) &&
+        (!weapon || !(stActor(weapon).actor_status & 0x2000))) {
+        // Another carrier or an interrupted claim owns the model now.
+        i_this->mWeaponState = 0;
+        part->mPartState = 5;
+        part->mDetached = 1;
+        if (i_this->mActionState == ST_ACTION_BREAK_WAIT && i_this->mMode == 3)
+            i_this->mMode = 2;
+        if (i_this->mActionState == ST_ACTION_FIGHT_UNARMED && i_this->mMode >= 50 &&
+            i_this->mMode <= 100) {
+            i_this->mMode = 0;
+            i_this->mNunMode = 0;
+        }
+        return;
+    }
+    if (!middle) {
+        ++part->mWobbleCount;
+        if (part->mWaitTimer && !(leg && leg->newWait))
+            --part->mWaitTimer;
+    }
     if (!i_this->mEnemyIce.mLightShrinkTimer) {
         switch ((s8)part->mPartState) {
         case 0:
@@ -1945,24 +2015,38 @@ void part_move(st_class *i_this, s32 joint) {
             }
             break;
         case 1:
-            if (part->mWaitTimer) {
+            if (returning && leg->waiting) {
+                const int remaining = part->mWaitTimer - int(middle);
+                part->mPartRot.y += (remaining & 4) ? 0x80 : -0x80;
+                break;
+            }
+            if (returning && !middle) {
+                if (leg->docking) part->mPartState = 2;
+                else {
+                    parts::fly(part, *leg, false);
+                    parts::flightTurn(part, *leg, false);
+                }
+                break;
+            }
+            if (part->mWaitTimer && !middle) {
                 part->mPartRot.y =
                     (s16)((s16)part->mPartRot.y + ((part->mWaitTimer & 4) ? 0x100 : -0x100));
             } else {
-                joint_matrix(i_this, joint);
+                parts::jointMatrix(i_this, joint);
                 MtxPosition(&direction->value, &target->value);
                 if (joint == 15)
                     target->value.y = (f32)target->value.y - (REG6_F(13) + 20.0f);
                 cXyz___mi(&target->value, &difference->value, &part->mPartPos);
                 copyVectorWords(gabi::ea(&direction->value), gabi::ea(&difference->value));
                 f64 distance = magnitude(&direction->value);
-                if (distance < REG13_F(3) + 60.0f)
-                    part->mPartState = 2;
-                else {
+                if (distance < REG13_F(3) + 60.0f) {
+                    if (middle) leg->docking = true;
+                    else part->mPartState = 2;
+                } else {
                     f32 amplitude = (f32)(distance - 50.0f) * (REG8_F(8) + 1.0f);
                     if (amplitude > REG8_F(9) + 300.0f)
                         amplitude = REG8_F(10) + 300.0f;
-                    s16 count = part->mWobbleCount;
+                    s16 count = (s16)(part->mWobbleCount + (middle ? 1 : 0));
                     direction->value.x =
                         gabi::fmadds(amplitude, angle_sine(count * 1000), direction->value.x);
                     f32 oscillation = (amplitude * angle_cosine(count * 1100)) * 0.7f;
@@ -1982,7 +2066,8 @@ void part_move(st_class *i_this, s32 joint) {
                     direction->value.y = 0.0f;
                     direction->value.z = (f32)part->mFlySpeed * 20.0f;
                     MtxPosition(&direction->value, &part->mPartVelocity);
-                    PSVECAdd(&part->mPartPos, &part->mPartVelocity, &part->mPartPos);
+                    if (middle) parts::fly(part, *leg, true);
+                    else PSVECAdd(&part->mPartPos, &part->mPartVelocity, &part->mPartPos);
                     if (joint == 15) {
                         part->mPartRot.x = part->mFlyAngleX;
                         part->mPartRot.y = part->mFlyAngleY;
@@ -1990,24 +2075,29 @@ void part_move(st_class *i_this, s32 joint) {
                     } else
                         csXyz___apl(&part->mPartRot, &part->mPartRotAdd);
                     cLib_addCalc2(&part->mFlySpeed, 1.0f, 1.0f, 0.01f);
+                    if (middle) parts::flightTurn(part, *leg, true);
                 }
             }
             break;
         case 2: {
-            joint_matrix(i_this, joint);
+            parts::jointMatrix(i_this, joint);
             MtxPosition(&direction->value, &target->value);
             if (joint == 15)
                 target->value.y = (f32)target->value.y - (REG6_F(13) + 20.0f);
-            cLib_addCalc2(&part->mPartPos.x, (f32)target->value.x, 1.0f,
-                          std::fabs((f32)part->mPartVelocity.x) + 5.0f);
-            cLib_addCalc2(&part->mPartPos.y, (f32)target->value.y, 1.0f,
-                          std::fabs((f32)part->mPartVelocity.y) + 5.0f);
-            cLib_addCalc2(&part->mPartPos.z, (f32)target->value.z, 1.0f,
-                          std::fabs((f32)part->mPartVelocity.z) + 5.0f);
+            if (returning) parts::dock(part, *leg, target->value, middle);
+            else {
+                cLib_addCalc2(&part->mPartPos.x, (f32)target->value.x, 1.0f,
+                              std::fabs((f32)part->mPartVelocity.x) + 5.0f);
+                cLib_addCalc2(&part->mPartPos.y, (f32)target->value.y, 1.0f,
+                              std::fabs((f32)part->mPartVelocity.y) + 5.0f);
+                cLib_addCalc2(&part->mPartPos.z, (f32)target->value.z, 1.0f,
+                              std::fabs((f32)part->mPartVelocity.z) + 5.0f);
+                csXyz___apl(&part->mPartRot, &part->mPartRotAdd);
+            }
             cXyz___mi(&part->mPartPos, &difference->value, &target->value);
             copyVectorWords(gabi::ea(&direction->value), gabi::ea(&difference->value));
-            csXyz___apl(&part->mPartRot, &part->mPartRotAdd);
             if (!(magnitude(&direction->value) > 5.0f)) {
+                if (middle) parts::sampling->joined = true;
                 part->mPartState = 0;
                 part->mDetached = 0;
                 if (i_this->mPartsAttached < 25 && joint != 11)
@@ -2028,6 +2118,13 @@ void part_move(st_class *i_this, s32 joint) {
             if (!(part->mPartPos.y > floor)) {
                 part->mPartPos.y = floor;
                 if (joint == 11 && weapon && i_this->mWeaponState >= 2) {
+                    // procCarry reads the model even on release. Hand off
+                    // the checked impact, including a first-half landing.
+                    if (fork60::stalfos::pair() && stHeldWeapon(weapon).mpModel) {
+                        parts::place(i_this, part);
+                        copy_model_matrix(stHeldWeapon(weapon).mpModel.v.get(), stCalcMatrix().v.get());
+                        stActor(weapon).current.pos.copy(part->mPartPos);
+                    }
                     fopAcM_cancelCarryNow(at<void>(weapon));
                     i_this->mWeaponState = 0;
                 }
@@ -2044,16 +2141,20 @@ void part_move(st_class *i_this, s32 joint) {
                     part->mPartRotAdd.x = 0;
                     part->mPartRotAdd.y = 0;
                     part->mPartRotAdd.z = 0;
-                    cLib_addCalcAngleS2(&part->mPartRot.x, (s16)-0x8000, 1, 0xC00);
-                    cLib_addCalcAngleS2(&part->mPartRot.y, 0, 1, 0xC00);
+                    if (!middle) {
+                        cLib_addCalcAngleS2(&part->mPartRot.x, (s16)-0x8000, 1, 0xC00);
+                        cLib_addCalcAngleS2(&part->mPartRot.y, 0, 1, 0xC00);
+                    }
                 }
             }
+            if (middle) break;
             s8 command = i_this->mPartCommand;
             if (command == 2 || command == 11) {
                 part->mWobbleCount = (s16)gabi::ftoi(random_positive(65536.0f));
                 part->mFlySpeed = 0.0f;
                 if (joint == 11) {
-                    if (weapon && !((u32)stActor(weapon).actor_status & 0x2000)) {
+                    if (weapon && !((u32)stActor(weapon).actor_status & 0x2000) &&
+                        (!fork60::stalfos::pair() || !gabi::load<u8>(weapon + 0x430))) {
                         fopAcM_setCarryNow(at<void>(weapon), 0);
                         copyVectorWords(gabi::ea(&part->mPartPos),
                                         gabi::ea(&stActor(weapon).current.pos));
@@ -2082,7 +2183,8 @@ void part_move(st_class *i_this, s32 joint) {
             break;
         }
         case 6: {
-            if (!i_this->mReassembleWait && !(part->mPartVelocity.y > 0.0f)) {
+            if (!middle && !i_this->mReassembleWait && !(part->mPartVelocity.y > 0.0f) &&
+                !(leg && leg->velocity.y > 0.f)) {
                 part->mWobbleCount = (s16)gabi::ftoi(random_positive(65536.0f));
                 part->mFlySpeed = 0.0f;
                 part->mPartState = 1;
@@ -2098,6 +2200,8 @@ void part_move(st_class *i_this, s32 joint) {
             if (!(part->mPartPos.y > floor)) {
                 part->mPartPos.y = floor;
                 if (part->mPartVelocity.y < -10.0f) {
+                    parts::phase(i_this, false, middle);
+                    if (middle) leg->newWait = true;
                     part->mWaitTimer = (s8)gabi::ftoi((f32)(random_positive(10.0f) + 2.0f));
                     head_anm_init(i_this, dRes_INDEX_ST_BCK_HEADB_JUMP2_e, 1.0f, 0, 1.0f, -1);
                     sound_at(i_this, 0x5896, &i_this->eyePos);
@@ -2106,7 +2210,11 @@ void part_move(st_class *i_this, s32 joint) {
                     part->mPartVelocity.x = 0.0f;
                     part->mPartVelocity.y = 0.0f;
                     part->mPartVelocity.z = 0.0f;
-                    if (part->mWaitTimer == 1) {
+                    const bool relaunch = middle && !leg->newWait && part->mWaitTimer == 2 &&
+                                          parts::earlyPhase(i_this, false);
+                    if (relaunch) --part->mWaitTimer;
+                    if ((!middle || relaunch) && part->mWaitTimer == 1) {
+                        parts::phase(i_this, false, false);
                         cXyz___mi(&i_this->current.pos, &difference->value, &part->mPartPos);
                         copyVectorWords(gabi::ea(&direction->value), gabi::ea(&difference->value));
                         s16 angle =
@@ -2125,9 +2233,11 @@ void part_move(st_class *i_this, s32 joint) {
                         mDoAud_monsSeStart(0x487D, &i_this->eyePos, actorID, 0, reverb);
                     }
                 }
+                if (middle) break;
                 cLib_addCalcAngleS2(&part->mPartRot.x, 0, 2, 0xC00);
                 cLib_addCalcAngleS2(&part->mPartRot.y, (s16)i_this->mHeadTargetAngleY, 2, 0xC00);
             } else {
+                if (middle) break;
                 s32 frame = gabi::ftoi(stMorf(gabi::ea((void *)i_this->mpMorf2)).mFrame);
                 if (frame == 5) {
                     u32 emitter = particle(0x8179, &part->mPartPos);
@@ -2141,7 +2251,8 @@ void part_move(st_class *i_this, s32 joint) {
             break;
         }
         case 7: {
-            if (!i_this->mReassembleWait && !(part->mPartVelocity.y > 0.0f)) {
+            if (!middle && !i_this->mReassembleWait && !(part->mPartVelocity.y > 0.0f) &&
+                !(leg && leg->velocity.y > 0.f)) {
                 part->mWobbleCount = (s16)gabi::ftoi(random_positive(65536.0f));
                 part->mFlySpeed = 0.0f;
                 part->mPartState = 1;
@@ -2155,13 +2266,13 @@ void part_move(st_class *i_this, s32 joint) {
                 }
                 if (!(part->mPartPos.y > floor)) {
                     part->mPartPos.y = floor;
-                    if (animation_stopped(i_this) || part->mPartVelocity.y < -20.0f)
+                    if ((!middle && animation_stopped(i_this)) || part->mPartVelocity.y < -20.0f)
                         head_anm_init(i_this, dRes_INDEX_ST_BCK_HEADB_WAIT_e, 1.0f, 2, 1.0f, -1);
                     part->mPartVelocity.x = 0.0f;
                     part->mPartVelocity.y = 0.0f;
                     part->mPartVelocity.z = 0.0f;
                 }
-                if (!part->mWaitTimer)
+                if (!middle && !part->mWaitTimer)
                     part->mPartState = 6;
             }
             break;
@@ -2182,23 +2293,28 @@ void part_move(st_class *i_this, s32 joint) {
                         particle(0x817E, &i_this->mParts[i].mPartPos);
                 }
             }
-            i_this->mCountdownToDeath = 5;
+            // A midpoint death also passes through this pair's closing decrement.
+            parts::phase(i_this, true, middle);
+            i_this->mCountdownToDeath = middle ? 6 : 5;
             if (i_this->mDeathSwitch)
                 dSv_info_c_onSwitch(at<void>((u32)stSaveContext() + 0x20), (u8)i_this->mDeathSwitch,
                                     (s8)i_this->current.roomNo);
             dSv_info_c_onActor(at<void>((u32)stSaveContext() + 0x20), (u16)i_this->setID,
                                (s8)i_this->home.roomNo);
             u32 held = find_actor(i_this->mHeldWeaponEntityId);
-            if (held)
+            if (held && (!fork60::stalfos::pair() ||
+                         (i_this->mWeaponState >= 2 && parts::mace(i_this, held))))
                 fopAcM_cancelCarryNow(at<void>(held));
             return;
         }
         case 10:
             if (i_this->mPartCommand == 11) {
-                u32 upper = find_actor(i_this->mUpperBodyEntityId);
-                if (upper) {
+                const bool saved = fork60::stalfos::pair() && joint >= 0 && joint < 19;
+                u32 upper = saved ? 0 : find_actor(i_this->mUpperBodyEntityId);
+                if (upper || saved) {
                     part->mPartState = 1;
-                    copyVectorWords(gabi::ea(&part->mPartPos), upper + 0xFF8 + (u32)joint * 0x6C);
+                    if (upper)
+                        copyVectorWords(gabi::ea(&part->mPartPos), upper + 0xFF8 + (u32)joint * 0x6C);
                     if (joint != 15) {
                         part->mPartRotAdd.x = (s16)gabi::ftoi(random_signed(4000.0f));
                         part->mPartRotAdd.y = (s16)gabi::ftoi(random_signed(4000.0f));
@@ -2223,9 +2339,20 @@ void part_move(st_class *i_this, s32 joint) {
             break;
         }
     }
+    if (joint == 15 && fork60::stalfos::pair())
+        parts::headPosition(i_this, part, middle);
     switch ((s8)part->mDetached) {
     case 0: {
-        joint_matrix(i_this, joint);
+        parts::jointMatrix(i_this, joint);
+        if (returning && !part->mPartState) {
+            const auto& mat = *stCalcMatrix().get();
+            part->mPartPos.set(mat.m[0][3], mat.m[1][3], mat.m[2][3]);
+            if (joint == 15 && !i_this->mUpperSeparate) {
+                i_this->eyePos.copy(part->mPartPos);
+                i_this->attention_info.position.copy(part->mPartPos);
+                i_this->attention_info.position.y += 30.f;
+            }
+        }
         s8 shake = i_this->mShakeTimer;
         if (shake) {
             f32 amplitude = (f32)shake * (REG8_F(7) + 2.0f);
@@ -2243,15 +2370,7 @@ void part_move(st_class *i_this, s32 joint) {
                 i_this->mWeaponState = 10;
                 return;
             } else if (state >= 2 && ((u32)stActor(weapon).actor_status & 0x2000)) {
-                mDoMtx_YrotM(stCalcMatrix().get(), (s16)(REG8_S(1) + 16000));
-                mDoMtx_XrotM(stCalcMatrix().get(), (s16)REG8_S(2));
-                mDoMtx_ZrotM(stCalcMatrix().get(), (s16)REG8_S(3));
-                MtxTrans(1, (f32)REG8_F(9), (f32)REG8_F(10), REG8_F(11) + 65.0f);
-                if (i_this->mAmbushTrigger)
-                    MtxTrans(0, 20000.0f, 20000.0f, 20000.0f);
-                u32 model = stHeldWeapon(weapon).mpModel.v.get();
-                if (model)
-                    copy_model_matrix(model, stCalcMatrix().v.get());
+                parts::hand(i_this, weapon, middle || returning);
             }
         }
         if (joint == 15) {
@@ -2265,14 +2384,10 @@ void part_move(st_class *i_this, s32 joint) {
         break;
     }
     case 1: {
-        MtxTrans(0, (f32)part->mPartPos.x, (f32)part->mPartPos.y, (f32)part->mPartPos.z);
-        mDoMtx_YrotM(stCalcMatrix().get(), (s16)part->mPartRot.y);
-        mDoMtx_XrotM(stCalcMatrix().get(), (s16)part->mPartRot.x);
-        f32 scaleX = i_this->mEnemyIce.mScaleXZ, scaleY = i_this->mEnemyIce.mScaleY;
-        MtxScale(1, scaleX, scaleY, scaleX);
+        parts::place(i_this, part);
         if (joint == 15 && i_this->mHeadState) {
             auto &shakeTimer = i_this->mHeadShakeTimer;
-            if (shakeTimer) {
+            if (!middle && shakeTimer) {
                 --shakeTimer;
                 f32 amplitude = (f32)(s16)shakeTimer * (REG8_F(5) + 1.0f);
                 u32 count = i_this->mFrameCounter;
@@ -2289,6 +2404,8 @@ void part_move(st_class *i_this, s32 joint) {
         } else
             copy_model_matrix(gabi::ea((void *)part->mpPartModel), stCalcMatrix().v.get());
         if (weapon && joint == 11 && i_this->mWeaponState >= 2) {
+            if (fork60::stalfos::pair() && (stActor(weapon).actor_status & 0x2000))
+                stActor(weapon).current.pos.copy(part->mPartPos);
             u32 model = stHeldWeapon(weapon).mpModel.v.get();
             if (model)
                 copy_model_matrix(model, stCalcMatrix().v.get());
@@ -2296,6 +2413,7 @@ void part_move(st_class *i_this, s32 joint) {
         break;
     }
     }
+    if (middle) return;
     if (joint == 15) {
         if (!i_this->mUpperSeparate) {
             copyVectorWords(gabi::ea(&i_this->eyePos), gabi::ea(&part->mPartPos));
@@ -2332,6 +2450,8 @@ void part_move(st_class *i_this, s32 joint) {
 
 /* inlined into daSt_Execute */
 void cc_set(st_class *i_this) {
+    if (fork60::stalfos::pair())
+        fork60::stalfos::clearHits(gabi::ea(i_this), i_this->mBsPcId);
     gabi::Local<VectorLocal> zero, center, disabled, disabledWeapon;
     zero->value.x = 0.0f;
     zero->value.y = 0.0f;
@@ -2370,6 +2490,20 @@ void cc_set(st_class *i_this) {
         collision_register(sphere);
     }
     u32 weapon = gabi::ea(&i_this->mWeaponSph);
+    // The midpoint Move used the same sphere. Tag the closing sample
+    // even on interruption so an accepted guard cannot pay twice.
+    if (fork60::stalfos::pair() && t60::tick30()) {
+        if (wwhd_t60_latch_pending(weapon + 5, t60_step_counter() - 1))
+            fork60::stalfos::weapon(weapon);
+        if (i_this->mAtMode) {
+            const bool lost = i_this->mAtMode != 3 && !i_this->mNunMode &&
+                (i_this->mWeaponState != 10 || i_this->mParts[11].mDetached ||
+                 !parts::mace(i_this, find_actor(i_this->mHeldWeaponEntityId)));
+            if (lost || i_this->mEnemyIce.mLightShrinkTimer || i_this->mPartCommand == 1 ||
+                i_this->mPartCommand == 10 || i_this->mActionState == ST_ACTION_HEAD_DAMAGE)
+                i_this->mAtMode = 0;
+        }
+    }
     if (i_this->mAtMode && !i_this->mTgMode) {
         if (i_this->mNunMode) {
             copyVectorWords(gabi::ea(&center->value), gabi::ea(i_this) + 0x1FCC);
@@ -2383,6 +2517,7 @@ void cc_set(st_class *i_this) {
             cM3dGSph_SetR(&stSphere(weapon).mSph, 30.0f);
             stSphere(weapon).mGObjAt.mSpl = 0;
         } else {
+            const u8 oldSpl = stSphere(weapon).mGObjAt.mSpl;
             stSphere(weapon).mGObjAt.mSpl = 6;
             joint_matrix(i_this, ST_JNT_BUKI_e);
             f32 factor = 1.0f;
@@ -2392,6 +2527,7 @@ void cc_set(st_class *i_this) {
                     stSphere(weapon).mGObjAt.mSpl = 7;
                 factor = blend * 1.5f;
             }
+            fork60::stalfos::stage(weapon, oldSpl);
             bool odd = (u32)i_this->mFrameCounter & 1;
             zero->value.x = REG0_F(10) + (odd ? 80.0f : 30.0f);
             cM3dGSph_SetR(&stSphere(weapon).mSph, factor * (odd ? 70.0f : 50.0f));
@@ -2454,10 +2590,17 @@ void eff_move(st_class *i_this) {
 /* 02493FB0 */
 s32 daSt_Execute(st_class *i_this) {
     t60w::Guard<st_class> t60g(i_this, st_t60::ops()); /* true60: the whole frame on the tick30 step */
-    if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
+    if (t60g.skip) {
+        parts::midpoint(i_this, cc_j_no);
+        hybrid::midpoint(i_this, l_HIO, cc_j_no);
         return 1;
+    }
     t60g.model = true;
     stGetGameInfoWithLinkage<u32>();
+    if (i_this->mCountdownToDeath == 1 && fork60::stalfos::pair() &&
+        wwhd_t60_latch_pending(gabi::ea(&i_this->mParts[15]) + 8, t60_step_counter()) &&
+        wwhd_t60_latch_pending(gabi::ea(&i_this->mParts[15]) + 9, i_this->mBsPcId))
+        return 1; // deletion requested on the preceding half-step
     if (i_this->mCountdownToDeath) {
         --i_this->mCountdownToDeath;
         if (!i_this->mCountdownToDeath)
@@ -2486,13 +2629,17 @@ s32 daSt_Execute(st_class *i_this) {
     another_hit = 0;
     if (i_this->mUpperBodyEntityId != 0xFFF) {
         u32 upper = find_actor(i_this->mUpperBodyEntityId);
-        if (upper && *at<be<s8>>(upper, 0x20CD)) {
+        const bool split = fork60::stalfos::pair();
+        const bool linked = split ? parts::upperActor(i_this, upper) : upper != 0;
+        if ((linked && (*at<be<s8>>(upper, 0x20CD) ||
+                        (split && at<st_class>(upper)->mDeleteRequest))) ||
+            (split && !linked && i_this->mUpperSeparate)) {
             fopAcM_delete(i_this);
             for (u32 index = 0; index < 26; ++index)
                 if (i_this->mParts[index].mPartState < 10)
                     particle(0x817E, &i_this->mParts[index].mPartPos);
             u32 weapon = find_actor(i_this->mHeldWeaponEntityId);
-            if (weapon)
+            if (weapon && (!fork60::stalfos::pair() || parts::mace(i_this, weapon)))
                 fopAcM_cancelCarryNow(at<void>(weapon));
             return 1;
         }
@@ -2502,11 +2649,29 @@ s32 daSt_Execute(st_class *i_this) {
         if (i_this->mTimers[index])
             --i_this->mTimers[index];
     if (i_this->mNoHitTimer)
-        --i_this->mNoHitTimer;
+        hybrid::countdown(i_this);
+    const bool lastHit = parts::lastHit(i_this);
     if (i_this->mReassembleWait)
         --i_this->mReassembleWait;
+    auto* combatMotion = hybrid::closing(i_this);
+    if (auto* m = combatMotion) {
+        if (m->swung) m->weaponOrigin.write(i_this->mWeaponSph.mSph.mCenter);
+        m->redirected = i_this->speedF != m->midForward || i_this->current.angle.y != m->yaw;
+        if (i_this->speedF == m->midForward) i_this->speedF = m->forward;
+        // The whole guard can put old back even with zero picture fields.
+        // Terrain must sweep only from the resolved first leg.
+        m->middle.write(i_this->old.pos);
+    }
+    if (lastHit) damage_check(i_this);
     St_move(i_this);
-    damage_check(i_this);
+    if (fork60::stalfos::pair() && i_this->mActionState == ST_ACTION_LOWER_BODY) {
+        i_this->eyePos.copy(i_this->current.pos);
+        i_this->eyePos.y += 70.f;
+        i_this->attention_info.position.copy(i_this->eyePos);
+    }
+    if (!lastHit) damage_check(i_this);
+    if (fork60::stalfos::pair() && !i_this->mNoHitTimer)
+        wwhd_t60_latch_set(gabi::ea(&i_this->mNoHitTimer), ~0u);
     cLib_addCalcAngleS2(&i_this->shape_angle.y,
                         (s16)((s16)i_this->current.angle.y + (s16)i_this->mMoveAngleOffset), 2, 0x1000);
     i_this->mMoveAngleOffset = 0;
@@ -2522,6 +2687,8 @@ s32 daSt_Execute(st_class *i_this) {
     copy_model_matrix(model, stCalcMatrix().v.get());
     mDoExt_McaMorf_calc((void *)i_this->mpMorf);
     mDoExt_McaMorf_calc((void *)i_this->mpMorf2);
+    if (combatMotion && combatMotion->sweep)
+        hybrid::finishSweep(i_this, *combatMotion);
     cc_set(i_this);
     for (u32 joint = 0; joint < 26; ++joint)
         if (i_this->mParts[joint].mpPartModel && (!i_this->mNunMode || (joint != 3 && joint != 4)))
@@ -2546,6 +2713,7 @@ BOOL daSt_IsDelete(st_class *i_this) { return 1; }
 
 /* 024957B4 */
 BOOL daSt_Delete(st_class *i_this) {
+    hybrid::retire(i_this);
     dComIfG_resDelete(&i_this->mPhase, stArcDelete);
     if (i_this->mHioOwner) {
         s8 child = l_HIO.mNo;

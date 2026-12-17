@@ -7,6 +7,7 @@
  */
 #include "d/actor/d_a_obj_swflat.h"
 #include "bindings.h"
+#include "d/actor/d_a_obj_swflat_hybrid.h"
 #include "gc_api/f_op/f_op_actor_mng.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
 using daObjSwflat::Act_c;
@@ -126,6 +127,7 @@ BOOL daObjSwflat::Act_c::CreateHeap() {
 
 /* 02391BB8 */
 BOOL daObjSwflat::Act_c::Create() {
+    hybridPuzzle::reset<hybridPuzzle::Flat>(this);
     auto model = (J3DModel*)mpModel;
     cullMtx = model ? gabi::ea(&model->mBaseTransformMtx) : 0;
     init_mtx();
@@ -306,13 +308,21 @@ void daObjSwflat::Act_c::init_mtx() {
 
 /* 02391F58 */
 BOOL daObjSwflat::Act_c::Execute(Mtx34** output) {
+    if (!fork60::step()) return TRUE;
+    auto* clock = hybridPuzzle::pair() && t60::dt() == .5f ?
+        hybridPuzzle::history<hybridPuzzle::Flat>(this) : nullptr;
     t60w::Guard<daObjSwflat::Act_c> t60g(this, t60objw::Logic<daObjSwflat::Act_c>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
-    if (t60g.skip) { /* true60: a step before the tick30 step: the picture only (frame interpolation); the background stays: the
+    if (t60g.skip && !clock) { /* true60: a step before the tick30 step: the picture only (frame interpolation); the background stays: the
                       * wrapper gets the actor's own mtx, as on the tick30 step */
         *reinterpret_cast<gptr<Mtx34>*>(output) = &mtx;
         return TRUE;
     }
     BOOL statue = FALSE, contact = FALSE, spawned = FALSE;
+    if (clock) {
+        wwhd_t60_latch_set(t60wc::key(gabi::ea(this)), ~t60wc::frameTag());
+        wwhd_t60_latch_set(t60wc::keyWhole(gabi::ea(this)), ~u32(mBsPcId));
+        clock->read(contact, statue);
+    }
     mCyl.mCyl.SetC(&current.pos);
     if (l_HIO.mbDebug) {
         mCyl.mCyl.SetR(l_HIO.mRadius);
@@ -323,9 +333,9 @@ BOOL daObjSwflat::Act_c::Execute(Mtx34** output) {
         auto actor = reinterpret_cast<SwflatContactView*>(mCyl.GetCoHitAc());
         if (actor && (actor->actor_status & CONTACT_SWITCH_WEIGHT)) {
             contact = TRUE;
-            if (actor->mProfName == PLAYER_PROFILE)
-                statue = TRUE;
-            else if (actor->mProfName == fpcNm_TSUBO_e)
+            statue = actor->mProfName == PLAYER_PROFILE;
+            if (clock) clock->note(actor,statue);
+            if (!statue && actor->mProfName == fpcNm_TSUBO_e)
                 actor->mPressed = 1;
         }
     }
@@ -346,15 +356,18 @@ BOOL daObjSwflat::Act_c::Execute(Mtx34** output) {
             mLockTimer = l_HIO.mLockTime;
         }
     }
+    const bool advance = !clock || clock->animation(mPressed);
+    // A press can begin while the last press's emitter is still fading.
+    const bool beginPress = clock && mPressed && !mWasPressed && !mLocked;
     if (mPressed == 1) {
         if (!mWasPressed)
             swflatSeStart(JA_SE_SWITCH_PRESS, &current.pos);
-        if (!mLocked)
+        if (!mLocked && advance)
             swflatSeStart(JA_SE_SWITCH_ACTIVE, &current.pos);
         s16 frame = mFrame, end = mPressEndFrame;
-        if (frame < end)
+        if (advance && frame < end)
             setFrame(this, (s16)(frame + 1));
-        if (!statue)
+        if (!statue && (!clock || (mEventState == EVENT_WAIT && !isSwitch(this,mSwitch))))
             onSwitch(this);
         if (!mLocked) {
             if (!mpActiveEmitter) {
@@ -365,14 +378,14 @@ BOOL daObjSwflat::Act_c::Execute(Mtx34** output) {
                     mLocked = 1;
                     mLockTimer = l_HIO.mLockTime;
                 }
-            } else if (mActiveAlpha < 250) {
+            } else if (advance && mActiveAlpha < 250) {
                 u8 alpha = (u8)mActiveAlpha + 25;
                 mActiveAlpha = alpha;
                 setEmitterAlpha(mpActiveEmitter, alpha);
-                onSwitch(this);
+                if (!clock) onSwitch(this);
             }
         }
-        if (mpInactiveEmitter) {
+        if (advance && mpInactiveEmitter) {
             u8 alpha = (u8)mInactiveAlpha - 25;
             mInactiveAlpha = alpha;
             setEmitterAlpha(mpInactiveEmitter, alpha);
@@ -383,18 +396,18 @@ BOOL daObjSwflat::Act_c::Execute(Mtx34** output) {
         }
     } else {
         s16 frame = mFrame;
-        if (frame > 0)
+        if (advance && frame > 0)
             setFrame(this, (s16)(frame - 1));
-        offSwitch(this, mSwitch);
+        if (!clock || isSwitch(this,mSwitch)) offSwitch(this, mSwitch);
         if (!mpInactiveEmitter) {
             mpInactiveEmitter = spawnEmitter(this, ID_INACTIVE);
             mInactiveAlpha = 250;
-        } else if (mInactiveAlpha < 250) {
+        } else if (advance && mInactiveAlpha < 250) {
             u8 alpha = (u8)mInactiveAlpha + 25;
             mInactiveAlpha = alpha;
             setEmitterAlpha(mpInactiveEmitter, alpha);
         }
-        if (mpActiveEmitter) {
+        if (advance && mpActiveEmitter) {
             u8 alpha = (u8)mActiveAlpha - 25;
             mActiveAlpha = alpha;
             setEmitterAlpha(mpActiveEmitter, alpha);
@@ -404,10 +417,10 @@ BOOL daObjSwflat::Act_c::Execute(Mtx34** output) {
             }
         }
     }
-    switch ((u8)mEventState) {
+    if (!clock || clock->event(mEventState)) switch ((u8)mEventState) {
     case EVENT_WAIT:
         mEventTimer = 0;
-        if (spawned && statue) {
+        if ((clock ? beginPress : spawned) && statue) {
             mEventState = EVENT_ORDER;
             mEventTimer = 30;
         }
@@ -428,7 +441,7 @@ BOOL daObjSwflat::Act_c::Execute(Mtx34** output) {
         if (timer <= 1) {
             dComIfGp_event_reset();
             mEventState = EVENT_WAIT;
-            onSwitch(this);
+            if (!clock || !isSwitch(this,mSwitch)) onSwitch(this);
         }
         break;
     }
@@ -436,8 +449,9 @@ BOOL daObjSwflat::Act_c::Execute(Mtx34** output) {
     if (mLocked) {
         mPressed = 1;
         s16 lockTimer = mLockTimer;
-        if (lockTimer != 0) {
-            mLockTimer = lockTimer - 1;
+        const bool lockStep = !clock || clock->lock();
+        if (lockTimer != 0 || !lockStep) {
+            if (lockStep) mLockTimer = lockTimer - 1;
             t60g.model = true; /* true60: the frame reached its model step */
             set_mtx();
             // HD: the output slot holds a four-byte guest pointer.

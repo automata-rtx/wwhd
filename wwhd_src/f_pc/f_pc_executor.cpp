@@ -7,12 +7,14 @@
 // eligibility must change together, including when toggled mid-scene.
 #if defined(GABI_GAME_BUILD) && GABI_T60
 extern "C" __attribute__((visibility("default"))) int wwhd_fork_hlift_profile();
+extern "C" __attribute__((visibility("default"))) void wwhd_fork_lock_step();
 #endif
-static inline bool forkLiftProfile(int profile) {
+static inline bool forkHybridProfile(int profile) {
 #if defined(GABI_GAME_BUILD) && GABI_T60
     return profile > 0 && fork60::enabled() && wwhd_t60_test_convert != -2 &&
            (!wwhd_t60_test_unconvert || !wwhd_t60_test_unconverted(profile)) &&
-           profile == wwhd_fork_hlift_profile();
+           (profile == 0x13 /* KANKYO wind */ || profile == 0x1d5 /* Tag_Light */ ||
+            profile == wwhd_fork_hlift_profile());
 #else
     (void)profile;
     return false;
@@ -98,8 +100,14 @@ BOOL fpcEx_Execute(base_process_class* i_proc) {
 #if defined(GABI_GAME_BUILD) && GABI_T60
         wwhd_t60_ran = t60::first_step() ? 1.0f : 0.0f;
 #endif
-        if (!t60::first_step())
+        if (!t60::first_step()) {
+#if defined(GABI_GAME_BUILD) && GABI_T60
+            // FORK: only the live lock decision gets this second scene turn.
+            if (fork60::mode() == 1 && t60::steps() == 2)
+                wwhd_fork_lock_step();
+#endif
             return FALSE;
+        }
         u32 t60Tick = t60_frame_work_begin();
         f32 previousDt = t60_set_dt(1.0f);
         t60_cull_exec(true); /* true60 (f_op_actor_mng_t60_cull.h): an execute; the frame's first copies the view */
@@ -111,7 +119,7 @@ BOOL fpcEx_Execute(base_process_class* i_proc) {
         return ret;
     }
     // (a converted process coupled to an unconverted carrier this frame runs as an unconverted one: t60_held)
-    bool converted = (t60_converted(i_proc->mProfName) || forkLiftProfile(i_proc->mProfName)) && !t60_held(i_proc->mBsPcId);
+    bool converted = (t60_converted(i_proc->mProfName) || forkHybridProfile(i_proc->mProfName)) && !t60_held(i_proc->mBsPcId);
     // (rule 14, carrier-bg pair: the camera follows Link; while Link is held on an unconverted carrier the
     // converted camera chased a target that moves on the tick30 step only and lagged it (eye 2-10 units). The camera
     // (0x1DC) is held with Link: both run on the tick30 step at dt 1 then, as at 30 Hz.)
@@ -163,7 +171,7 @@ BOOL fpcEx_Execute(base_process_class* i_proc) {
  * table, true60.h kT60Converted, plus the test override). The port's draw alignment asks it for the process whose draw
  * runs (runtime/src/: converted processes are drawn at the interpolated world's phase). */
 extern "C" __attribute__((visibility("default"))) int wwhd_t60_proc_converted(int profName) {
-    return t60_converted(profName) || forkLiftProfile(profName) ? 1 : 0;
+    return t60_converted(profName) || forkHybridProfile(profName) ? 1 : 0;
 }
 #endif
 

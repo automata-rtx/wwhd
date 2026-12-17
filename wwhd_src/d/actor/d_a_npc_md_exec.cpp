@@ -8,8 +8,19 @@
  * cking.rpx. "HD:" marks where WWHD's code differs from the GameCube source.
  */
 #include "d/actor/d_a_npc_md_exec.h"
+#include "d/fork_beam.h"
 #include "d/t60_npc.h" /* true60: the NPC form, the whole frame on the tick30 step (the whole-frame form rule) */
 #include "d/t60_npc_held.h" /* true60: carried by Link, the held picture */
+#include "d/actor/fork_companion.h"
+
+#if defined(GABI_GAME_BUILD) && GABI_T60
+namespace hybridCompanion {
+extern "C" __attribute__((visibility("default"))) Command** wwhd_fork_companion_input() {
+    static Command* slot;
+    return &slot;
+}
+}
+#endif
 using namespace MdExec;
 static RoomTable roomStatus;
 static NamePointer l_staff_name;
@@ -374,6 +385,8 @@ BOOL daNpc_Md_c::isFallAction() {
 
 /* 022884D4 */
 BOOL daNpc_Md_c::returnLinkCheck() {
+    if (const auto* cmd = hybridCompanion::input(this))
+        return !md_event_runCheck() && cmd->back;
     if (!md_event_runCheck()) {
         // HD: one pad call (GameCube CPad_CHECK_TRIG_R(0) || CPad_CHECK_TRIG_START(0))
         if (md_padTrigRorStart(0)) {
@@ -395,6 +408,11 @@ BOOL daNpc_Md_c::lightHitCheck() {
     if (md_chk_light(&current.pos)) {
         setBitStatus(daMdStts_LIGHT_BODY_HIT);
         lightHit = TRUE;
+    } else if (fork60::beam::split()) {
+        if (fork60::beam::incoming(mCyl3,mBsPcId)) {
+            setBitStatus(daMdStts_LIGHT_BODY_HIT);
+            lightHit = fork60::beam::reflecting(mCyl3,mBsPcId);
+        }
     } else {
         void* hitObj = mCyl3.GetTgHitObj();
         if (hitObj && (reinterpret_cast<HitObject*>(hitObj)->mAtType & 0x00800000) /* ChkAtType(AT_TYPE_LIGHT) */) {
@@ -407,7 +425,7 @@ BOOL daNpc_Md_c::lightHitCheck() {
 
     if (lightHit) {
         setBitStatus(daMdStts_LIGHT_HIT);
-        if (mCps.ChkAtHit()) {
+        if (mCps.ChkAtHit() && fork60::beam::feedback(gabi::ea(&mCps),mBsPcId,true)) {
             fopAc_ac_c* hitActor = mCps.GetAtHitAc();
             if ((actor_status & fopAcStts_CARRY_e) /* fopAcM_checkCarryNow */ && !checkStatus(daMdStts_CARRY_ACTION)) {
                 if (hitActor != dComIfGp_getLinkPlayer() && mHitShieldLightCb.mpEmitter.get() == nullptr) {
@@ -890,6 +908,51 @@ BOOL daNpc_Md_c::checkCommandTalk() {
     }
 }
 
+// The live harp transform is available after midpoint movement. Keep
+// animation, body damage, emitter ownership and mass with setCollision.
+static inline void mdHybridLight(daNpc_Md_c* a) {
+    using namespace fork60::beam;
+    if (!split() || t60::tick30() || !a->mpHarpModel || a->mCylH <= 0.f ||
+        !md_roomStatus10(a->current.roomNo)) return;
+    auto& c = a->mCyl3;
+    c.SetC(&a->current.pos);
+    c.SetR(30.f);
+    c.SetH(a->mCylH);
+    probe(c,a->mBsPcId,[](auto* cylinder) { dComIfG_Ccsp_Set(cylinder); });
+}
+
+// The closing execute binds the animated harp after setCollision. Use
+// that final transform for the outgoing capsule and the receiving face.
+extern "C" __attribute__((visibility("default"))) void wwhd_fork_harp_light(unsigned actor, float* normal) {
+    using namespace fork60::beam;
+    auto* a = gabi::at<daNpc_Md_c>(actor);
+    if (!a->mpHarpModel) return;
+    gabi::Local<cXyz> start, end, vec;
+    auto* matrix = J3DModel_getBaseTRMtx(a->mpHarpModel);
+    PSMTXMultVecSR(matrix, &l_ms_light_local_vec, vec.get());
+    normal[0] = vec->x;
+    normal[1] = vec->y;
+    normal[2] = vec->z;
+    if (t60::tick30()) {
+        if (!a->checkStatus(daNpc_Md_c::daMdStts_LIGHT_HIT)) return;
+    } else if (!md_chk_light(&a->current.pos) && !reflecting(a->mCyl3,a->mBsPcId)) return;
+    PSMTXCopy(matrix,mDoMtx_stack_c::get());
+    auto& m = l_HIO().mMirror;
+    mDoMtx_stack_c::transM(m.mLightOffsetX,m.mLightOffsetY,m.mLightOffsetZ);
+    md_mDoMtx_XYZrotM(mDoMtx_stack_c::get(),m.mLightRotX,m.mLightRotY,m.mLightRotZ);
+    PSMTXMultVec(mDoMtx_stack_c::get(), &l_ms_light_local_start, start.get());
+    PSMTXMultVecSR(mDoMtx_stack_c::get(), &l_ms_light_local_vec, vec.get());
+    cXyz_pl(start.get(),end.get(),vec.get());
+    dBgS_LinChk_Set(a->mLinChk,start.get(),end.get(),a);
+    if (cBgS_LineCross(dComIfG_Bgsp(),a->mLinChk)) {
+        md_xyz_copy(end.get(),&reinterpret_cast<dBgS_LinChk*>(a->mLinChk)->mLin.mEnd);
+        cXyz_mi(end.get(),vec.get(),start.get());
+    }
+    cM3dGLin_SetStartEnd(gabi::ea(&reinterpret_cast<Capsule*>(&a->mCps)->mGeometry), start.get(),end.get());
+    md_xyz_copy(&a->mCps.mGObjAt.mVec,vec.get());
+    if (!t60::tick30()) mark(gabi::ea(&a->mCps)+1,a->mBsPcId);
+}
+
 /* 02287A74 */
 void daNpc_Md_c::setCollision() {
     cXyz local_44;
@@ -934,6 +997,7 @@ void daNpc_Md_c::setCollision() {
         cM3dGLin_SetStartEnd(gabi::ea(&reinterpret_cast<Capsule*>(&mCps)->mGeometry), &local_44, &local_50); /* mCps.SetStartEnd */
         md_xyz_copy(&mCps.mGObjAt.mVec, &local_38);                       /* mCps.SetAtVec */
         mCps.mObjAt.mSPrm = mCps.mObjAt.mSPrm | 1;                       /* OnAtSetBit */
+        if (fork60::beam::split()) fork60::beam::mark(gabi::ea(&mCps)+5,mBsPcId);
         dComIfG_Ccsp_Set(&mCps);
         md_dCcMassS_Set(&mCps, 1);
         actor_status &= ~fopAcStts_CULL_e; /* fopAcM_OffStatus(this, fopAcStts_CULL_e) */
@@ -1139,11 +1203,88 @@ void daNpc_Md_c::checkPlayerRoom() {
     }
 }
 
+static inline void md_stepDown(daNpc_Md_c* a) {
+    f32 gndY = a->mAcch.GetGroundH();
+    f32 delta = gndY - a->current.pos.y;
+    if (delta < 0.001f && delta >= -30.1f && a->speed.y < 0.001f) {
+        a->speed.y = 0.0f;
+        a->current.pos.y = gndY;
+        a->mAcch.m_flags = a->mAcch.m_flags | dBgS_Acch::GROUND_HIT;
+    }
+}
+
+static inline void md_freeMove(daNpc_Md_c* a) {
+    if (!hybridCompanion::freeControl(a) || md_event_runCheck() || a->mType == 6 ||
+        !md_roomStatus10(a->current.roomNo) ||
+        a->checkStatus(daNpc_Md_c::daMdStts_SHIP_RIDE | daNpc_Md_c::daMdStts_CARRY_ACTION)) return;
+    auto* action = &a->mCurrPlayerActionFunc;
+    const bool walk = md_pmf_is(action, WALK_PLAYER_ACTION);
+    const bool fly = md_pmf_is(action, FLY_PLAYER_ACTION);
+    const bool jump = md_pmf_is(action, JUMP_PLAYER_ACTION) || md_pmf_is(action, 0x02293DDC) /* hitPlayerAction */;
+    const bool mirror = md_pmf_is(action, 0x02294984); // mkamaePlayerAction
+    if (!walk && !fly && !jump && !mirror && !md_pmf_is(action, 0x02293840) /* waitPlayerAction */ &&
+        !md_pmf_is(action, 0x02294838) /* landPlayerAction */) return;
+    const bool wind = a->checkStatus(daNpc_Md_c::daMdStts_UNK4) &&
+                      (a->mCyl2.ChkTgHit() || a->mWindVelocity.x || a->mWindVelocity.z);
+    const bool airborne = fly && a->mActionStatus == 2;
+    auto* step = hybridCompanion::begin<true>(a, jump || airborne, wind, airborne);
+    if (step && walk && !a->mAcch.ChkGroundHit()) {
+        md_stepDown(a);
+        step->checked.read(a->current.pos);
+    }
+    if (step) {
+        hybridCompanion::sample<true>(a, *step, false);
+        const auto& w = l_HIO().mWalk;
+        if (walk && !step->cmd.launch && step->cmd.stick > .05f)
+            hybridCompanion::turn(a, *step, w.mTurnScale, w.mTurnMaxStep, w.mTurnMinStep);
+        else if (step->cmd.stick >= l_HIO().mStickTurnMin) {
+            if (airborne && !step->cmd.cancel)
+                hybridCompanion::turn(a, *step, 8, 0x2000, 0x400);
+            else if (md_pmf_is(action, 0x02293840) && !step->cmd.launch)
+                hybridCompanion::turn(a, *step, w.mStickTurnScale, w.mStickTurnMaxStep, w.mStickTurnMinStep);
+        }
+        if (mirror && a->mActionStatus == 2 && !step->cmd.cancel) {
+            // Sample the native waist solver once without advancing its
+            // command clock. Keep half the turn for this checked pose.
+            step->mirror = true;
+            step->waistX = a->mWaistRotX;
+            step->waistY = a->mWaistRotY;
+            step->facing = a->shape_angle.y;
+            const float stick = a->mStickValue;
+            const short angle = a->mStickAngY;
+            a->mStickValue = step->cmd.stick >= l_HIO().mStickTurnMin ? float(step->cmd.stick) : 0.f;
+            a->mStickAngY = a->mStickValue ? step->cmd.angle : 0;
+            const float dt = t60_set_dt(1.f);
+            a->lookBackWaist(a->mStickAngY, a->mStickValue);
+            t60_set_dt(dt);
+            a->mWaistRotX = step->waistX + s16(a->mWaistRotX - step->waistX)/2;
+            a->mWaistRotY = step->waistY + s16(a->mWaistRotY - step->waistY)/2;
+            a->shape_angle.y = step->facing + s16(a->shape_angle.y - step->facing)/2;
+            a->mStickValue = stick;
+            a->mStickAngY = angle;
+        }
+        hybridCompanion::publish(a, &a->mCyl1);
+        hybridCompanion::pose<true>(a, t60nh::morf2(a->mpMorf.get()), t60nh::morf2(a->mpArmMorf.get()),
+                             t60nh::morf1(a->mpWingMorf.get()));
+    }
+}
+
 /* 02288B08 */
 BOOL daNpc_Md_c::execute() {
+    if (!fork60::step()) return TRUE;
     t60w::Guard<daNpc_Md_c> t60g(this, t60nh::Logic<daNpc_Md_c>::kOps); /* true60: whole frame on tick30, end at every return */
-    if (t60g.skip) /* true60: a step before the tick30 step: no logic (picture: frame interpolation; carried: d/t60_npc_held.h) */
-        return t60nh::picture(this, t60nh::morf2(mpMorf.get()), t60nh::morf2(mpArmMorf.get()), t60nh::morf1(mpWingMorf.get()));
+    if (t60g.skip) {
+        md_freeMove(this);
+        // The receiver needs the actual holder placement. A presentation
+        // bounce from t60hp::picture must not steer a gameplay ray.
+        if (fork60::contact::midpoint() && t60nh::held(this) && !checkStatus(daMdStts_SHIP_RIDE))
+            hybridCompanion::pose<true>(this, t60nh::morf2(mpMorf.get()), t60nh::morf2(mpArmMorf.get()), t60nh::morf1(mpWingMorf.get()));
+        else
+            t60nh::picture(this, t60nh::morf2(mpMorf.get()), t60nh::morf2(mpArmMorf.get()), t60nh::morf1(mpWingMorf.get()));
+        if (fork60::beam::split() && (unsigned)current.roomNo < 64 && home.roomNo >= 0)
+            mdHybridLight(this);
+        return TRUE;
+    }
     clearStatus(daMdStts_UNK20000);
     mOldLightBodyHit = checkStatus(daMdStts_LIGHT_BODY_HIT) ? 1 : 0; /* setOldLightBodyHit() */
     actor_status &= ~fopAcStts_SHOWMAP_e;                                         /* fopAcM_OffStatus(SHOWMAP) */
@@ -1180,7 +1321,8 @@ BOOL daNpc_Md_c::execute() {
             return TRUE;
         }
         u32 poly = gabi::ea(&mPolyInfo);
-        if (mGroundHit != 0 && cBgS_ChkPolySafe(dComIfG_Bgsp(), poly) && dBgS_ChkMoveBG(dComIfG_Bgsp(), poly)) {
+        if (!hybridCompanion::closing(this) && mGroundHit != 0 &&
+            cBgS_ChkPolySafe(dComIfG_Bgsp(), poly) && dBgS_ChkMoveBG(dComIfG_Bgsp(), poly)) {
             dBgS_MoveBgCrrPos(dComIfG_Bgsp(), poly, true, &old.pos, nullptr, nullptr);
         }
         daNpc_Md_HIO_l& h = l_HIO();
@@ -1194,7 +1336,13 @@ BOOL daNpc_Md_c::execute() {
             md_setGroundInfo(this);
         }
     } else if (!checkStatus(daMdStts_SHIP_RIDE) && !(mNpcFlags & 1) /* isReturnLink() */ && !(actor_status & fopAcStts_CARRY_e)) {
-        if (daPy_npc_checkNowPosMove(this, gabi::ea(l_staff_name.mpName.get()))) {
+        auto* step = hybridCompanion::take(this, mCurrPlayerActionFunc, hybridCompanion::closing(this) &&
+            (md_event_runCheck() || checkStatus(daMdStts_CARRY_ACTION)));
+        const bool moving = daPy_npc_checkNowPosMove(this, gabi::ea(l_staff_name.mpName.get())) &&
+                            (!step || !step->canceled);
+        if (moving && step) {
+            hybridCompanion::half<true>(this, *step, true);
+        } else if (moving) {
             f32 fVar1 = maxFallSpeed;
             f32 fVar2 = speed.y;
             if (fVar1 < fVar2) {
@@ -1212,10 +1360,10 @@ BOOL daNpc_Md_c::execute() {
             speed.z = speedF * cM_scos(current.angle.y);
             fopAcM_posMove(this, &mStts.m_cc_move); /* mStts.GetCCMoveP() */
         }
-        if (checkStatus(daMdStts_UNK4)) {
+        if (checkStatus(daMdStts_UNK4) && (!step || (!step->wind && moving))) {
             daPy_py_objWindHitCheck(this, &mCyl2);
         }
-        mAcch.CrrPos(dComIfG_Bgsp());
+        hybridCompanion::correct<true>(this, step, moving);
         setBitStatus(daMdStts_UNK20000);
         bool bVar10 = false;
         /* mAcch.m_wtr.GetHeight() (+0x1BC) */
@@ -1235,19 +1383,21 @@ BOOL daNpc_Md_c::execute() {
             if (md_pmf_is(&mCurrPlayerActionFunc, WALK_PLAYER_ACTION /* walkPlayerAction */) ||
                 md_pmf_is(&mCurrNpcActionFunc, SEARCH_NPC_ACTION /* searchNpcAction */) ||
                 md_pmf_is(&mCurrNpcActionFunc, WAIT_NPC_ACTION /* waitNpcAction */)) {
-                f32 gndY = mAcch.GetGroundH();
-                f32 delta = gndY - current.pos.y;
-                if (delta < 0.001f && delta >= -30.1f && speed.y < 0.001f) {
-                    speed.y = 0.0f;
-                    current.pos.y = gndY;
-                    mAcch.m_flags = mAcch.m_flags | dBgS_Acch::GROUND_HIT; /* SetGroundHit() */
-                }
+                md_stepDown(this);
             }
         }
         if (mAcch.GetGroundH() != -1000000000.0f) {
             md_setGroundInfo(this);
         }
-        if (mAcch.ChkGroundHit() && mGroundHit == 0) {
+        if (step && step->confirmed) hybridCompanion::sample<true>(this, *step, true);
+        if (step && step->cmd.touch) {
+            gabi::Local<cBgS_PolyInfo> poly;
+            gabi::Local<cXyz> point;
+            gabi::Local<be<s32>> id;
+            memcpy(static_cast<void*>(poly.get()), step->polygon, sizeof(step->polygon));
+            step->checked.write(*point.get());
+            md_setSimpleLand(gabi::ea(poly.get()), point.get(), &shape_angle, 1.25f, 1.5f, 1.0f, &tevStr, (s32*)(void*)id.get(), 7);
+        } else if (mAcch.ChkGroundHit() && mGroundHit == 0) {
             gabi::Local<be<s32>> iStack_88;
             md_setSimpleLand(gabi::ea(static_cast<cBgS_PolyInfo*>(&mAcch.m_gnd)), &current.pos, &shape_angle, 1.25f, 1.5f, 1.0f, &tevStr, (s32*)(void*)iStack_88.get(), 7);
         }
@@ -1306,6 +1456,7 @@ BOOL daNpc_Md_c::execute() {
                     setPlayerAction(fn, nullptr);
                     mNpcFlags = mNpcFlags | 1; /* returnLink() */
                 }
+                auto dispatch = hybridCompanion::dispatchFor(this, mCurrPlayerActionFunc);
                 playerAction(nullptr);
                 if (returnLinkCheck()) {
                     mNpcFlags = mNpcFlags | 1;

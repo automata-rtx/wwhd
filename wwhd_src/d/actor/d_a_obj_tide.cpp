@@ -3,6 +3,7 @@
 #include "bindings.h"
 #include "d/actor/d_a_obj_tide.h"
 #include "d/actor/d_a_obj_tide_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule) */
+#include "d/actor/fork_surface.h"
 using Tide = daObjTide::Act_c;
 static const u32 dBgS_MoveBGProc_Trans = 0x024EE76C;
 dComIfG_inf_c* tideGetGameInfo();
@@ -450,6 +451,41 @@ void daObjTide::Act_c::mode_gmtw_init() {
     mMode = MODE_GMTW;
 }
 
+// FORK: the Tower's minimum and maximum chase steps are both 1 (the
+// minimum wins a .001 tie break). Split the resulting travel, including
+// the final short move. Two half-size chases would change the snap test.
+static void tideChase(Tide* a, f32 aim, bool midpoint = false) {
+    struct Rise {
+        const Tide* actor;
+        u32 process, stamp;
+        f32 aim, half, end;
+    };
+    static Rise rise; // one Tower rescue surface
+    const bool closing = !midpoint && fork60::mode() == 1 && t60::steps() == 2 && t60::tick30() &&
+                         rise.actor == a && rise.process == a->mBsPcId &&
+                         t60_step_counter() - rise.stamp == 1;
+    if (closing) {
+        rise.actor = nullptr;
+        if (rise.aim == aim && a->current.pos.y == rise.half) {
+            a->current.pos.y = rise.end;
+            return;
+        }
+        // A changed switch or placement cancels the pending travel.
+        // Only half an interval remains at the new aim, from the live Y.
+    }
+    if (midpoint || closing) {
+        const f32 start = a->current.pos.y;
+        a->move_to_aim(0, aim);
+        const f32 end = a->current.pos.y;
+        const f32 half = start + (end - start) * .5f;
+        if (midpoint)
+            rise = {a, a->mBsPcId, t60_step_counter(), aim, half, end};
+        a->current.pos.y = half;
+    } else {
+        a->move_to_aim(0, aim);
+    }
+}
+
 // HD: the completed-water height is 2923.5, followed by the rescue deletion countdown.
 /* 023A1B78 */
 void daObjTide::Act_c::mode_gmtw() {
@@ -480,7 +516,7 @@ void daObjTide::Act_c::mode_gmtw() {
     if (animation)
         tidePlayAnimation(animation);
     if (stopped)
-        move_to_aim(0, aim);
+        tideChase(this, aim);
     se_set_gmtw();
     if (tideIsTmpBit(&tideSave->mSaveInfo.mTmp, tideHD::RESCUE_COMPLETE)) {
         s32 count = mRescueTimer;
@@ -549,7 +585,7 @@ void daObjTide::Act_c::mode_gmtw_demo() {
                 mBtk->mFrameCtrl.mLoop = 400;
         }
         if (stopped)
-            move_to_aim(0, aim);
+            tideChase(this, aim);
     }
     se_set_gmtw();
 }
@@ -687,6 +723,38 @@ void daObjTide::Act_c::se_pos_up() {
 // HD: deleting the actor after the mode and matrix updates is part of Execute.
 /* 023A0F08 */
 BOOL daObjTide::Act_c::Execute(be<u32>* matrixOut) {
+    if (!fork60::step()) {
+        *matrixOut = gabi::ea(&mBgMtx);
+        return 1;
+    }
+    fork60::surface::Step water{this, fork60::enabled() && mBgRegistered && !mDeleteReq};
+    if (water.midpoint()) {
+        if (mMode == MODE_NORM) {
+            // The schedule tag already supplies the physical step's level.
+            current.pos.y = gabi::fmadds(1.f - tideWaterLevel, (f32)attr(this)->mLevelHeight, home.pos.y);
+        } else if (mBck1 && (mBck1->mFrameCtrl.mRate == 0.f ||
+                             (mBck1->mFrameCtrl.mAttribute == J3DFrameCtrl::EMode_NONE &&
+                              mBck1->mFrameCtrl.mRate > 0.f &&
+                              mBck1->mFrameCtrl.mFrame >= (f32)mBck1->mFrameCtrl.mEnd))) {
+            // A running animation still owns the transition. Never play it,
+            // register the mesh or spend a rescue timer on this extra step.
+            if (mMode == MODE_GMTW) {
+                const u32 sw = tidePrmAbstract(this, PRM_SWSAVE_W, PRM_SWSAVE_S);
+                if (tideIsSwitch(&tideSave->mSaveInfo, sw, (s32)(s8)home.roomNo)) {
+                    mSwLatched = 1;
+                    tideChase(this, (f32)home.pos.y + 2923.5f, true);
+                } else if (!mSwLatched) {
+                    tideChase(this, (f32)home.pos.y + 100.f, true);
+                }
+            } else if (mMode == MODE_GMTW_DEMO && (mDemoStep == 2 || mDemoStep == 3)) {
+                tideChase(this, (f32)home.pos.y + 100.f, true);
+            }
+        }
+        eyePos.y = current.pos.y;
+        set_mtx();
+        *matrixOut = gabi::ea(&tideTemporaryMatrix);
+        return 1;
+    }
     t60w::Guard<daObjTide::Act_c> t60g(this, t60objw::Logic<daObjTide::Act_c>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
     if (t60g.skip) { /* true60: a step before the tick30 step: the picture only (frame interpolation); the background stays: the
                       * wrapper gets the actor's own mBgMtx (tideTemporaryMatrix is a static shared by all tides) */

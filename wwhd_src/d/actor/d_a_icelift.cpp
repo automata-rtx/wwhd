@@ -3,6 +3,7 @@
 #include "d/actor/d_a_icelift.h"
 #include "bindings.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
+#include "d/actor/fork_rope_lifts.h"
 // HD: original ROM tables and singleton slots are mapped without invented initializers.
 static u32 l_arcName[2] = {};
 static u32 l_bmdIdx[2] = {};
@@ -48,15 +49,13 @@ static void quatCopy(IliftQuat *d, const IliftQuat *source) {
         dst[i] = (u32)src[i];
 }
 
-/* 0217C874 */
-void rideCallBack(void *bg, daIlift_c *a, fopAc_ac_c *rider) {
-    if (t60objw::cbSkip()) /* true60: a rider's tilt counts once a frame, on the tick30 step */
-        return;
+static fork60::rope::Rides iceRides;
+static inline void iceLoad(daIlift_c* a, fork60::rope::Load load, bool brief) {
     gabi::Local<cXyz> offset;
-    ilift_call::vectorSubtract(&rider->current.pos, offset.get(), &a->current.pos);
+    offset->set(load.x, load.y, load.z);
     a->mRiderOffset.copy(*offset);
-    if (!rider || fopAcM_GetName(rider) != IliftPlayerProcess)
-        return;
+    if (!load.player) return;
+    const s16 start = a->mWaveAngle;
     gabi::Local<cXyz> up, cross;
     up->y = 1.0f;
     up->z = 0.0f;
@@ -72,6 +71,7 @@ void rideCallBack(void *bg, daIlift_c *a, fopAc_ac_c *rider) {
     s16 target = s16(gabi::ftoi(-(f32(a->mRiderRadius) * 4.0f)));
     a->mWaveTarget = target;
     ilift_call::addCalcAngleS2(&a->mWaveAngle, target, 8, 0x200);
+    if (brief) a->mWaveAngle = fork60::rope::halfAngle(start, a->mWaveAngle);
     f32 s = sine(u16(a->mWaveAngle));
     f32 x = offset->x, y = offset->y, z = offset->z;
     a->mTargetQuat.x = x * s;
@@ -79,6 +79,33 @@ void rideCallBack(void *bg, daIlift_c *a, fopAc_ac_c *rider) {
     a->mTargetQuat.z = z * s;
     a->mTargetQuat.w = cosine(u16(a->mWaveAngle));
     a->mWaveDecay = 10.0f;
+}
+
+/* 0217C874 */
+void rideCallBack(void *bg, daIlift_c *a, fopAc_ac_c *rider) {
+    if (!fork60::step()) return;
+    auto* mesh = static_cast<dBgW*>(bg);
+    const bool sample = fork60::rope::sampling(mesh);
+    // Release uses Link's radius and last offset together. A different
+    // rider must not overwrite just the axis, even on a queued exit.
+    if (sample && (!rider || fopAcM_GetName(rider) != IliftPlayerProcess)) return;
+    if (!sample && t60objw::cbSkip()) /* true60: a rider's tilt counts once a frame, on the tick30 step */
+        return;
+    gabi::Local<cXyz> offset;
+    if (sample) {
+        offset->set(rider->current.pos.x - a->mBgMtx[3], rider->current.pos.y - a->mBgMtx[7],
+                    rider->current.pos.z - a->mBgMtx[11]);
+    } else {
+        ilift_call::vectorSubtract(&rider->current.pos, offset.get(), &a->current.pos);
+    }
+    const fork60::rope::Load load{offset->x, offset->y, offset->z, 0.f, 0.f,
+        rider && fopAcM_GetName(rider) == IliftPlayerProcess, false};
+    bool brief = sample && t60::dt() == .5f;
+    if (!sample || iceRides.report(a, mesh, rider->mBsPcId, load, brief)) {
+        const float dt = sample ? t60_set_dt(1.f) : 1.f;
+        iceLoad(a, load, brief);
+        if (sample) t60_set_dt(dt);
+    }
 }
 
 /* 0217C9E0 */
@@ -319,6 +346,16 @@ void daIlift_c::path_move() {
         lift_normal_move();
 }
 
+// Only Link (0xA8) supplies a rider radius. A command changing slot
+// zero must not turn the distance between two actors into a wave.
+static inline u32 icePlayer(u32 play) {
+    if (fork60::rope::paired()) {
+        const u32 link = gabi::ea(dComIfGp_getLinkPlayer());
+        if (link) return link;
+    }
+    return gabi::ea(gabi::at<dComIfG_inf_c>(play)->play.mPlayerInfo[0].mpPlayer.get());
+}
+
 /* 0217D2A4 */
 void daIlift_c::lift_wave() {
     gabi::Local<cXyz> up;
@@ -326,7 +363,7 @@ void daIlift_c::lift_wave() {
     up->y = 1.0f;
     up->x = 0.0f;
     u32 play = ilift_call::getPlay();
-    u32 player = gabi::ea(gabi::at<dComIfG_inf_c>(play)->play.mPlayerInfo[0].mpPlayer.get());
+    u32 player = icePlayer(play);
     if (u8(mRiderPresent))
         return;
     if (u8(mRiderPrevious)) {
@@ -371,15 +408,96 @@ void daIlift_c::lift_wave() {
         mWaveTarget = 0;
 }
 
+// Switch-controlled material affects the rider's traction on this mesh.
+static inline void iceAttributes(daIlift_c* a) {
+    const u32 sw = a->mSwitchIndex;
+    if (sw == 0xff) return;
+    const u32 mesh = a->mpBgW;
+    const s32 on = ilift_call::isSwitch(u32(l_save) + 0x20, sw, s32(a->home.roomNo));
+    ilift_call::changeAttributeCode(mesh, 0x40, on ? 0xF : 0x15);
+    ilift_call::changeAttributeCode(mesh, 0x41, on ? 0 : 9);
+}
+
+// FORK: preview only private path and wave state. The verified 0200F164
+// callee is cLib_addCalcPos2 (3D), despite the local addCalcPosXZ name.
+// Keep the real half-step model and BG, then let the closing decision read
+// any intervening ride. No duplicate waypoint, switch or wave clock update.
+static inline void iceHalf(daIlift_c* a, const fork60::rope::Load* board = nullptr) {
+    auto& pos = a->current.pos;
+    const float x = pos.x, y = pos.y, z = pos.z;
+    const float speed = a->mMoveSpeed, goal = a->mTargetSpeed;
+    const u16 timer = a->mMoveTimer;
+    const u8 state = a->mMoveState;
+    const s8 index = a->mPointIndex, dir = a->mPointDirection;
+    gabi::Local<cXyz> target, previous;
+    target->copy(a->mTargetPoint);
+    previous->copy(a->mPreviousPoint);
+    if (a->mPathIndex != 0xff) {
+        a->mTargetSpeed = 4.f;
+        a->lift_normal_move();
+        pos.set(x, y, z);
+        ilift_call::addCalcPosXZ(&pos, &a->mTargetPoint, 1.f,
+            fork60::rope::travel(speed, a->mMoveSpeed));
+        a->mTargetPoint.copy(*target);
+        a->mPreviousPoint.copy(*previous);
+        a->mPointIndex = index;
+        a->mPointDirection = dir;
+        a->mMoveTimer = timer;
+        a->mMoveState = state;
+        a->mMoveSpeed = speed;
+        a->mTargetSpeed = goal;
+    }
+    const s32 time = a->mWaveTime;
+    const s16 angle = a->mWaveAngle, wave = a->mWaveTarget;
+    const float radius = a->mRiderRadius;
+    const float decay = a->mWaveDecay;
+    const u8 present = a->mRiderPresent;
+    gabi::Local<cXyz> offset;
+    offset->copy(a->mRiderOffset);
+    gabi::Local<IliftQuat> from, to;
+    quatCopy(from.get(), &a->mCurrentQuat);
+    quatCopy(to.get(), &a->mTargetQuat);
+    // A rider earlier in the process list already reported on this
+    // sample. Include that input before testing release. Only the normal
+    // report/consume pair commits the tilt and resets the wave clock.
+    if (board) iceLoad(a, *board, false);
+    a->mWaveTime = u32(a->mWaveTime) + 1;
+    a->lift_wave();
+    // 028E9BC0 is QUATSlerp. Half of the original quarter arc.
+    ilift_call::quaternionLerp(&a->mCurrentQuat, &a->mTargetQuat, &a->mCurrentQuat, .125f);
+    iceAttributes(a);
+    a->set_mtx();
+    ilift_call::moveBgW(u32(a->mpBgW));
+    quatCopy(&a->mCurrentQuat, from.get());
+    quatCopy(&a->mTargetQuat, to.get());
+    a->mWaveTime = time;
+    a->mWaveAngle = angle;
+    a->mWaveTarget = wave;
+    a->mRiderRadius = radius;
+    a->mRiderOffset.copy(*offset);
+    a->mWaveDecay = decay;
+    a->mRiderPresent = present;
+    pos.set(x, y, z);
+}
+
 /* 0217D4E0 */
 // HD: preserve register-width BOOL results for the actor profile wrappers.
 BOOL daIlift_c::_execute() {
+    if (!fork60::step()) return TRUE;
+    dBgW* mesh = fork60::enabled() && mpBgW ? gabi::at<dBgW>(mpBgW) : nullptr;
+    fork60::surface::Step physical{this, mesh && mesh->ChkUsed()};
+    if (fork60::rope::sampling(mesh))
+        iceRides.consume(this, mesh, iceLoad);
+    if (physical.midpoint()) {
+        if (!physical.held) iceHalf(this, iceRides.playerAtMidpoint(this, mesh));
+        return TRUE;
+    }
     t60w::Guard<daIlift_c> t60g(this, t60objw::Logic<daIlift_c>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
     if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
         return TRUE;
     u32 play = ilift_call::getPlay();
     u32 count = mFrameCount;
-    u32 player = gabi::ea(gabi::at<dComIfG_inf_c>(play)->play.mPlayerInfo[0].mpPlayer.get());
+    u32 player = icePlayer(play);
     u32 time = mWaveTime;
     mFrameCount = count + 1;
     mWaveTime = time + 1;
@@ -388,14 +506,8 @@ BOOL daIlift_c::_execute() {
     lift_wave();
     ilift_call::quaternionLerp(&mCurrentQuat, &mTargetQuat, &mCurrentQuat, 0.25f);
     mRiderPrevious = u8(mRiderPresent);
-    u32 sw = mSwitchIndex;
     mRiderPresent = 0;
-    if (sw != 0xFF) {
-        u32 save = (u32)l_save;
-        s32 on = ilift_call::isSwitch(save + 0x20, sw, s32(home.roomNo));
-        ilift_call::changeAttributeCode(u32(mpBgW), 0x40, on ? 0xF : 0x15);
-        ilift_call::changeAttributeCode(u32(mpBgW), 0x41, on ? 0 : 9);
-    }
+    iceAttributes(this);
     t60g.model = true; /* true60: the frame reached its model step */
     set_mtx();
     ilift_call::moveBgW(u32(mpBgW));

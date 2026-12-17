@@ -10,6 +10,7 @@
 #include "d/actor/d_a_ki.h"
 #define KI_T60_UNIT 3
 #include "d/actor/d_a_ki_t60.h" /* true60 */
+#include "d/actor/d_a_ki_hybrid.h"
 
 /* functions of d_a_ki.cpp / d_a_ki_exec.cpp (guest calls by address) */
 static inline void ki_check(ki_class* i_this) { kiExecute_check(i_this); }
@@ -20,6 +21,7 @@ static inline void tex_anm_set(ki_class* i_this, unsigned short idx) { kiExecute
 static inline BOOL ki_player_bg_check(ki_class* i_this) { return kiExecute_playerBackground(i_this); }
 static inline void ki_pos_move(ki_class* i_this, s8 arg1) { kiExecute_position(i_this, arg1); }
 static inline void ki_atack_move(ki_class* i_this) { kiExecute_attack(i_this); }
+#include "d/actor/d_a_ki_attack_end.h"
 
 // HD: named call bindings preserve this split translation unit's signatures.
 static inline BOOL enemy_ice(enemyice_l* e) { return kiExecute_ice(e); }
@@ -167,8 +169,26 @@ static void kiT60_fall(ki_class* i_this, s32, s32, s32) {
     }
 }
 
+// The wake threshold is one unit per original interval. Link's old.pos
+// is already the midpoint if he has executed on this closing step.
+static void ki_wake_motion(fopAc_ac_c* player, cXyz* delta) {
+    cXyz start, end;
+    if (fork60::contact::active()) {
+        const unsigned id = gabi::ea(player);
+        if (t60objw::fsOldEarlier(id, &start)) {
+            cXyz_mi(&player->current.pos, delta, &start);
+            return;
+        }
+        if (t60objw::fsPos(id, &end) && t60objw::fsOld(id, &start)) {
+            cXyz_mi(&end, delta, &start);
+            return;
+        }
+    }
+    cXyz_mi(&player->current.pos, delta, &player->old.pos);
+}
+
 /* inlined into daKi_Execute */
-static void ki_wait_move(ki_class* i_this) {
+static void ki_wait_move(ki_class* i_this, bool traveled = false) {
     fopAc_ac_c* player = dComIfGp_getPlayer(0);
     fopAc_ac_c* a_this = &i_this->actor;
     cXyz sp58;
@@ -188,7 +208,7 @@ static void ki_wait_move(ki_class* i_this) {
         /* true60 (the first-step input rule addendum): Link's distance and motion decide on the tick30 step */
         if (t60c::end() && std_sqrtf(gabi::fmadds(x, x, z * z)) < i_this->mMaxAttackMoveDist300) {
             cXyz tmp2;
-            cXyz_mi(&player->current.pos, &tmp2, &player->old.pos);
+            ki_wake_motion(player, &tmp2);
             sp58.copy(*&tmp2);
             if (std_sqrtf(PSVECSquareMag(&sp58)) > 1.0f) {
                 i_this->mBehaviorType = 2;
@@ -212,7 +232,7 @@ static void ki_wait_move(ki_class* i_this) {
         /* true60 (the first-step input rule addendum): the wake-up's end reads Link's motion: tick30 step */
         if (t60c::end() && i_this->mTimers[0] == 0) {
             cXyz tmp;
-            cXyz_mi(&player->current.pos, &tmp, &player->old.pos);
+            ki_wake_motion(player, &tmp);
             sp58.copy(*&tmp);
             f32 d = std_sqrtf(PSVECSquareMag(&sp58));
             i_this->mBehaviorType = 0;
@@ -247,7 +267,7 @@ static void ki_wait_move(ki_class* i_this) {
         i_this->mPosMoveMaxSpeed = 20.0f;
         i_this->mTurnScale = 10000.0f;
         i_this->mPosMoveDist = 1.0f;
-        ki_t60_do(i_this, kiT60_posMove, 0);
+        if (!traveled) ki_t60_do(i_this, kiT60_posMove, 0);
 
         {
             cXyz tmp;
@@ -263,7 +283,7 @@ static void ki_wait_move(ki_class* i_this) {
         break;
 
     case 0xB:
-        ki_t60_do(i_this, kiT60_settle);
+        if (!traveled) ki_t60_do(i_this, kiT60_settle);
         if (t60c::first() && i_this->mTimers[0] == 0) { /* true60 (first-step AI-timer) */
             i_this->mBehaviorType = 0;
             i_this->mTimers[0] = (s16)gabi::ftoi(cM_rndF(50.0f) + 70.0f);
@@ -275,7 +295,7 @@ static void ki_wait_move(ki_class* i_this) {
 }
 
 /* inlined into daKi_Execute */
-static void ki_fly_move(ki_class* i_this) {
+static void ki_fly_move(ki_class* i_this, const fork60::keese::Flight* flight = nullptr) {
     fopAc_ac_c* player = dComIfGp_getPlayer(0);
     fopAc_ac_c* a_this = &i_this->actor;
     kiHIO_c& hio = l_kiHIO;
@@ -300,7 +320,8 @@ static void ki_fly_move(ki_class* i_this) {
 
     case 1:
         /* true60 (first-step AI-timer): the wander timer, the target arrival (before the frame's motion) and the draws: first step */
-        if (t60c::first() && (i_this->mTimers[1] == 0 || sqrt < 50.0f)) {
+        if (t60c::first() && (flight ? flight->route == fork60::keese::Route::Retarget :
+                              i_this->mTimers[1] == 0 || sqrt < 50.0f)) {
             i_this->mTimers[1] = (s16)gabi::ftoi(cM_rndF(50.0f) + 50.0f);
             // HD: home.pos.x is kept in a register across the random call
             f32 hx = a_this->home.pos.x;
@@ -312,6 +333,7 @@ static void ki_fly_move(ki_class* i_this) {
             i_this->mPosMove.y -= cM_rndF(200.0f);
             i_this->mPosMove.z += cM_rndFX(hio.mFlyWanderRange);
             i_this->mPosMoveDist = 0.0f;
+            if (flight) cLib_addCalc2(&i_this->mPosMoveDist, 1.f, 1.f, .04f);
         }
 
         /* true60 (the first-step input rule addendum): Link's distance decides on the tick30 step */
@@ -319,6 +341,11 @@ static void ki_fly_move(ki_class* i_this) {
             cXyz tmp;
             cXyz_mi(&player->current.pos, &tmp, &a_this->current.pos);
             f32 x = tmp.x, z = tmp.z;
+            // This range check precedes the wander command.
+            if (flight && !flight->corrected) {
+                x = player->current.pos.x - flight->start.x;
+                z = player->current.pos.z - flight->start.z;
+            }
             if (std_sqrtf(gabi::fmadds(x, x, z * z)) < i_this->mMaxAttackMoveDist300) {
                 i_this->mAction = ki_class::ACT_ATTACK_MOVE_INDEX_e;
                 i_this->mBehaviorType = 0;
@@ -328,12 +355,17 @@ static void ki_fly_move(ki_class* i_this) {
     }
 
     /* true60 (first-step AI-timer): the turn timer and the previous ground check's wall: first step */
-    if (t60c::first() && i_this->mTimers[2] == 0 && i_this->mAcch.ChkWallHit()) {
+    // CrrPos clears WALL_HIT at the start of each check. Consume a
+    // midpoint-only wall once before the closing check replaces it.
+    if (flight && flight->turned) {
+        i_this->mTimers[2] = 20;
+    } else if (t60c::first() && i_this->mTimers[2] == 0 &&
+        (flight ? flight->wall && i_this->mAction == ki_class::ACT_FLY_MOVE_e : i_this->mAcch.ChkWallHit())) {
         a_this->current.angle.y -= -0x8000;
         i_this->mTimers[2] = 20;
     }
 
-    ki_t60_do(i_this, kiT60_posMove, 0);
+    if (!flight) ki_t60_do(i_this, kiT60_posMove, 0);
     ki_t60_do(i_this, kiT60_turnShape, 1, 0x2000);
 }
 
@@ -763,8 +795,341 @@ static inline void ki_t60_push(ki_class* i, f32* x, f32* y, f32* z) {
     *x = t60c::step(*x), *y = t60c::step(*y), *z = t60c::step(*z);
 }
 
+// Returns true for the elemental early exit. Both physical phases use
+// the same native damage, sound, status and elemental response.
+static BOOL ki_take_hit(ki_class* i_this, u32 t60Entry) {
+    fopAc_ac_c* a_this = &i_this->actor;
+    kiHIO_c& hio = l_kiHIO;
+    // The path dispatcher precedes damage. Keep the configured path
+    // for the normal return decision, but release its active override.
+    if (fork60::mode() == 1 && t60::steps() == 2)
+        i_this->mCurrKiPathIndex = 0;
+    {
+        i_this->mNoHitTimer = 10;
+
+        KiAttackInfo atInfo;
+        void* obj = i_this->mDamageSphere.GetTgHitObj();
+        atInfo.mpObj = gabi::ea(obj);
+        atInfo.pParticlePos = i_this->mDamageSphere.GetTgHitPosP();
+
+        if (cCcD_Obj_ChkAtType(obj, KiAttackType::LIGHT_ARROW | KiAttackType::ICE_ARROW)) {
+            if (cCcD_Obj_ChkAtType(obj, KiAttackType::ICE_ARROW)) {
+                i_this->mEnemyIce.mFreezeDuration = REG0_S(3) + 300;
+                i_this->mAction = ki_class::ACT_ATTACK_MOVE_INDEX_e;
+                i_this->mBehaviorType = 0;
+            } else {
+                i_this->mEnemyIce.mLightShrinkTimer = 1;
+            }
+            enemy_fire_remove_x(&i_this->mEnemyFire);
+            ki_t60_note(i_this, t60Entry); /* true60: a state entered on a non-tick30 step holds the frame */
+            return TRUE;
+        }
+
+        if (cCcD_Obj_ChkAtType(obj, KiAttackType::FIRE_ARROW | KiAttackType::FIRE)) {
+            i_this->mEnemyFire.mFireDuration = REG0_S(2) + 100;
+            i_this->mNoHitTimer = 0x32;
+            i_this->mAtSph.OnAtSPrmBit(2 /* cCcD_AtSPrm_VsEnemy_e */);
+        }
+
+        if (cCcD_Obj_ChkAtType(obj, KiAttackType::WIND)) {
+            i_this->mKnockbackSpeed = 100.0f;
+        } else {
+            atInfo.mpActor = cc_at_check(a_this, &atInfo);
+
+            fopAc_ac_c* ac = atInfo.mpActor;
+            if (ac != nullptr) {
+                if (fpcM_GetName(ac) == fpcNm_BGN_e || fpcM_GetName(ac) == fpcNm_BGN2_e ||
+                    fpcM_GetName(ac) == fpcNm_BGN3_e) {
+                    a_this->health = -10;
+                }
+            }
+
+            if (hio.mDebugNoDeath != 0) {
+                a_this->health = 10;
+            }
+
+            if (atInfo.mResultingAttackType == 9) {
+                i_this->mKnockbackSpeed = 150.0f;
+            } else if (i_this->mStts.mAtSpl == 1 /* dCcG_At_Spl_UNK1 */) {
+                i_this->mKnockbackSpeed = hio.mHitKnockbackSpl;
+            } else {
+                i_this->mKnockbackSpeed = hio.mHitKnockback;
+            }
+        }
+
+        i_this->mKnockbackAngleY = fopAcM_searchPlayerAngleY(a_this);
+        i_this->mRand2000 = (s16)gabi::ftoi(cM_rndF(2000.0f));
+        i_this->mAction = ki_class::ACT_DAMAGE_MOVE_e;
+        i_this->mBehaviorType = 0;
+
+        fopAcM_monsSeStart(a_this, JA_SE_CV_KI_DAMAGE, 0);
+    }
+    return FALSE;
+}
+
+static void ki_extra(ki_class* k, float x, float z, fork60::keese::Flight* opening = nullptr) {
+    const float dt = t60_set_dt(.5f);
+    const auto part = fork60::contact::extra(gabi::ea(&k->mStts), x, z);
+    t60_set_dt(dt);
+    if (part.x) k->actor.current.pos.x += part.x;
+    if (part.z) k->actor.current.pos.z += part.z;
+    if (opening) {
+        // Re-aim may replace only flight, never this already paid displacement.
+        opening->extraX = part.x;
+        opening->extraZ = part.z;
+        opening->middle = k->actor.current.pos.get();
+        if (part.x) opening->end.x += part.x;
+        if (part.z) opening->end.z += part.z;
+    }
+}
+
+static void ki_correct(ki_class* k) {
+    auto& a = k->actor;
+#if defined(GABI_GAME_BUILD) && GABI_T60
+    const float x = a.current.pos.x, z = a.current.pos.z;
+#endif
+    const float y = a.current.pos.y;
+    a.current.pos.y -= REG0_F(5) + 30.0f;
+    a.old.pos.y -= REG0_F(5) + 30.0f;
+    const float lowered = a.current.pos.y;
+    k->mAcch.CrrPos(dComIfG_Bgsp());
+    if (!t60::tick30() && a.current.pos.y == lowered) a.current.pos.y = y;
+    else a.current.pos.y += REG0_F(5) + 30.0f;
+    a.old.pos.y += REG0_F(5) + 30.0f;
+#if defined(GABI_GAME_BUILD) && GABI_T60
+    fork60::contact::wwhd_fork_contact_clip(gabi::ea(&k->mStts), a.current.pos.x - x, a.current.pos.z - z);
+#endif
+}
+
+static void ki_rebound(ki_class* k) {
+    k->mBehaviorType = 4;
+    k->mTimers[1] = 30;
+    k->actor.speedF = -15.f;
+    k->mPosMoveTarget = 0.f;
+    k->mPosMoveMaxSpeed = 1.f;
+}
+
+// ki_pos_move leaves its rotation in calc_mtx, so rotate the initial
+// speed on exactly the same heading.
+static void ki_begin_flight(ki_class* k, fork60::keese::Route route) {
+    using namespace fork60::keese;
+    auto& a = k->actor;
+    const unsigned id = fopAcM_GetID(&a);
+    auto& f = flights[k];
+    f.id = id;
+    f.stamp = fork60::hit_clock::stamp();
+    f.route = route;
+    f.pending = true;
+    f.reaim = false;
+    f.rebound = false;
+    f.stopped = false;
+    f.turned = false;
+    f.start = a.current.pos.get();
+    f.push = k->mStts.m_cc_move.get();
+    k->mStts.Move();
+    if (route == Route::Hit || (!k->mNoHitTimer && k->mDamageSphere.ChkTgHit())) {
+        // A hit from the closing Move precedes the next flight command.
+        f.route = Route::Whole;
+        ki_take_hit(k, ki_t60_state(k));
+        // A closing strike cancels the next command, but both bodies
+        // have already been assigned their shares of separation.
+        auto& due = k->mStts.m_cc_move;
+        due.set(f.push.x*.5f, f.push.y*.5f, f.push.z*.5f);
+        a.current.pos.x += due.x;
+        a.current.pos.y += due.y;
+        a.current.pos.z += due.z;
+        ki_extra(k, due.x, due.z);
+        return;
+    }
+    if (route == Route::Pursuit) {
+        f.yaw = a.current.angle.y;
+        f.pitch = a.current.angle.x;
+        f.before = a.speedF;
+        k->mPosMove.copy(dComIfGp_getPlayer(0)->current.pos);
+        k->mPosMove.y += 80.f;
+        k->mPosMoveTarget = l_kiHIO.mFlySpeed;
+        k->mPosMoveMaxSpeed = 2.f;
+        k->mTurnScale = 10000.f;
+        k->mPosMoveDist = 1.f;
+    } else if (route == Route::Path || route == Route::Home) {
+        if (route == Route::Home) k->mPosMove.copy(a.home.pos);
+        k->mPosMoveTarget = route == Route::Home ? 20.f : float(l_kiHIO.mFlySpeed);
+        k->mPosMoveMaxSpeed = route == Route::Home ? 20.f : 2.f;
+        k->mTurnScale = route == Route::Home ? 10000.f : 4000.f;
+        k->mPosMoveDist = 1.f;
+    }
+    if (route == Route::Lunge && (k->mAtSph.ChkAtHit() || k->mDamageSphere.ChkCoHit())) {
+        ki_rebound(k);
+        f.rebound = true;
+        f.route = Route::Retreat;
+    } else if (route == Route::Lunge && k->mTimers[1] == 11) {
+        k->mPosMoveTarget = 0.f;
+        k->mPosMoveMaxSpeed = 3.f;
+    }
+    f.state = ki_t60_state(k);
+    f.shapeStart = f.shapeMiddle = a.shape_angle.y;
+    if (f.route == Route::Circle || f.route == Route::Reserve)
+        f.face(a, fopAcM_searchPlayerAngleY(&a), 2, 0x1000);
+    else if (f.route == Route::Pursuit)
+        f.face(a, a.current.angle.y, 2, 0x1000);
+    else if (f.route == Route::Knock)
+        f.face(a, k->mKnockbackAngleY, 1, 0x3000);
+    if ((route == Route::Wander || route == Route::Retarget) && k->mTimers[2] <= 1 && k->mAcch.ChkWallHit()) {
+        a.current.angle.y -= -0x8000;
+        f.turned = true;
+    }
+    if (route == Route::Knock) {
+        f.knock(k);
+    } else if (route == Route::Wait) {
+        f.middle = f.end = f.start;
+        f.remaining = {};
+        f.velocity = f.halfVelocity = a.speed.get();
+        f.speed = f.halfSpeed = a.speedF;
+    } else if (route == Route::Settle) {
+        f.settle(a);
+    } else if (route == Route::Flame || route == Route::Rise) {
+        if (route == Route::Flame) {
+            a.shape_angle.x += 0xA00;
+            a.shape_angle.y += 0x800;
+        }
+        gabi::Local<cXyz> local, travel;
+        local->set(0.f, 0.f, a.speedF);
+        cMtx_YrotS(calc_mtx(), a.current.angle.y);
+        MtxPosition(local, travel);
+        travel->y = route == Route::Rise ? 20.f : float(a.speed.y);
+        f.flame(a, travel->get(), REG8_F(10) + 8.f);
+    } else if (route == Route::Circle || route == Route::Reserve) {
+        f.circle(k);
+    } else {
+        const float before = a.speedF;
+        // A wander retarget resets the turn cap to zero. Its draw
+        // cannot affect this leg, only the next command.
+        ki_pos_move(k, route == Route::Lunge || route == Route::Retarget ? 1 : 0);
+        gabi::Local<cXyz> local;
+        gabi::Local<cXyz> initial;
+        local->set(0.f, 0.f, before);
+        MtxPosition(local, initial);
+        f.advance(a, initial->get(), before);
+    }
+    if (f.route == Route::Wait || f.route == Route::Settle || f.route == Route::Home)
+        f.face(a, a.current.angle.y, 1, 0x1000);
+    else if (f.route == Route::Wander || f.route == Route::Retarget || f.route == Route::Path)
+        f.face(a, a.current.angle.y, 1, 0x2000);
+    else if (f.route == Route::Lunge)
+        f.face(a, a.current.angle.y, 2, 0x2000);
+    f.separate(k);
+    ki_extra(k, f.push.x*.5f, f.push.z*.5f, &f);
+    f.midPitch = a.current.angle.x;
+    f.midYaw = a.current.angle.y;
+    k->mBgCheckOn = f.background();
+    if (k->mBgCheckOn) ki_correct(k);
+    f.wall = k->mBgCheckOn && k->mAcch.ChkWallHit();
+    f.corrected = !f.untouched(a) || f.wall;
+    a.eyePos.copy(a.current.pos);
+    // Sample both eyes together. A target hit cancels this pending
+    // return decision along with the rest of the flight.
+    f.blocked = f.attacking() && k->mParameters != 3 && ki_player_bg_check(k);
+    a.attention_info.position.copy(a.current.pos);
+    a.attention_info.position.y += 50.f;
+    k->mDamageSphere.SetR(40.f);
+    // Invulnerable knockback has a live body but no extra target.
+    if (route != Route::Knock) mark(gabi::ea(k), id);
+    if (f.route == Route::Lunge) {
+        lunge(k);
+        submit(k, k->mAtSph);
+    } else {
+        k->mCoSph.SetR(l_kiHIO.mCoSphRadius);
+        k->mCoSph.mSph.SetC(&a.current.pos);
+        fork60::contact::sphere(fork60::contact::Keese, &k->mCoSph, &k->mStts, &a.current.pos, l_kiHIO.mCoSphRadius);
+    }
+    if (route != Route::Knock) submit(k, k->mDamageSphere);
+}
+
+static BOOL ki_finish_flight(ki_class* k, fork60::keese::Flight* flight) {
+    if (flight->route == fork60::keese::Route::Knock) {
+        flight->resumeFacing(k->actor);
+        if (flight->wall) {
+            // Let the ordinary stun test read the speed at impact.
+            // Its wall branch has zero displacement.
+            flight->stopped = true;
+        } else {
+            flight->finish(k->actor);
+            k->mKnockbackSpeed = flight->knockEnd;
+        }
+        return FALSE;
+    }
+    if (k->mDamageSphere.ChkTgHit()) {
+        flight->stopped = true;
+        return TRUE;
+    }
+    const bool bite = flight->route == fork60::keese::Route::Lunge && k->mAtSph.ChkAtHit();
+    if (!bite) flight->resumeFacing(k->actor);
+    if (flight->route == fork60::keese::Route::Circle || flight->route == fork60::keese::Route::Reserve) {
+        // Facing precedes the easing command. Use the closing Link sample
+        // with the original origin unless the midpoint was displaced.
+        auto& a = k->actor;
+        const Vec3f checked = a.current.pos.get();
+        if (!flight->corrected && flight->untouched(a)) a.current.pos = flight->start;
+        cLib_addCalcAngleS2(&a.shape_angle.y, fopAcM_searchPlayerAngleY(&a), 2, 0x1000);
+        a.current.pos = checked;
+    }
+    if (bite) {
+        // Stop at the accepted sample. Do not submit another active bite.
+        ki_rebound(k);
+        flight->rebound = true;
+        flight->stopped = true;
+    } else {
+        flight->finish(k->actor);
+    }
+    // Both reads start the animation after the old animation's last
+    // play. An opening recoil can be interrupted before that play.
+    if (flight->rebound)
+        anm_init(k, dRes_INDEX_KI_BCK_FLY2_e, 2.f, 2, l_kiHIO.mFly2AnmSpeed, dRes_INDEX_KI_BAS_FLY2_e);
+    return FALSE;
+}
+
+// Evaluate the live skeleton on both simulation steps. Play remains
+// before animation changes and calc after them. The morph's BAS gate
+// owns the single sound update, even when the AI command is unsplit.
+static void ki_model(ki_class* k) {
+    auto& a = k->actor;
+    MtxTrans(a.current.pos.x, a.current.pos.y, a.current.pos.z, false);
+    cMtx_YrotM(calc_mtx(), a.shape_angle.y);
+    cMtx_XrotM(calc_mtx(), a.shape_angle.x);
+    cMtx_ZrotM(calc_mtx(), a.shape_angle.z);
+    J3DModel* model = k->mpMorf->getModel();
+    J3DModel_setBaseScale(model, &a.scale);
+    J3DModel_setBaseTRMtx(model, calc_mtx());
+    k->mpMorf->calc();
+}
+
 /* 0219AAE8 */
 static BOOL daKi_Execute(ki_class* i_this) {
+    using namespace fork60::keese;
+    if (fork60::enemy::midpoint()) {
+        const Route path = opening(i_this);
+        const auto& ice = i_this->mEnemyIce;
+        if (!l_kiHIO.mDebugPause && !i_this->mAppearSwitch && !i_this->mVanish &&
+            ice.mMode == 1 && !ice.mFreezeDuration && !ice.mLightShrinkTimer) {
+            auto& a = i_this->actor;
+            poses[i_this] = {fopAcM_GetID(&a), fork60::hit_clock::stamp()};
+            if (!i_this->mAnmPause) i_this->mpMorf->play(&a.current.pos, 0, 0);
+            if (path != Route::Whole) {
+                const float dt = t60_set_dt(1.f);
+                ki_begin_flight(i_this, path);
+                t60_set_dt(dt);
+            }
+            // An AI decision may follow a paired contact.
+            // Collect its tail even when there is no new body to publish.
+            if (path == Route::Whole) ki_extra(i_this, 0.f, 0.f);
+            if (i_this->mDamageType) mDoExt_baseAnm_play(i_this->mBtkAnm);
+            ki_model(i_this);
+            return TRUE;
+        }
+    }
+    const bool pairedPose = closePose(i_this);
+    Flight* flight = take(i_this);
+    bool attackEnd = false;
     /* true60 (the whole-frame form rule addendum): the whole frame on the tick30 step
      * (d_a_ki_t60.h; end at every return) */
     t60w::Guard<ki_class> t60g(i_this, ki_t60w::ops());
@@ -784,7 +1149,18 @@ static BOOL daKi_Execute(ki_class* i_this) {
     const bool t60Held = ki_t60_held(i_this);
     const bool t60FrameVanish = t60c::heldInt(i_this->mVanish != 0 ? 1 : 0, 1, i_this) != 0;
 
+    if (pairedPose && (i_this->mEnemyIce.mFreezeDuration || i_this->mEnemyIce.mLightShrinkTimer)) {
+        // The elemental handler takes over the body and returns before
+        // the ordinary movement code. Finish the interrupted pair first.
+        auto& due = i_this->mStts.m_cc_move;
+        a_this->current.pos.x += due.x;
+        a_this->current.pos.y += due.y;
+        a_this->current.pos.z += due.z;
+        ki_extra(i_this, due.x, due.z);
+        due.set(0.f, 0.f, 0.f);
+    }
     if (enemy_ice(&i_this->mEnemyIce)) {
+        const float dt = pairedPose ? t60_set_dt(.5f) : 0.f;
         i_this->mpMorf->setPlayMode(J3DFrameCtrl::EMode_NONE);
         i_this->mpMorf->setPlaySpeed(3.0f);
         i_this->mpMorf->play(&a_this->eyePos, 0, 0);
@@ -792,6 +1168,7 @@ static BOOL daKi_Execute(ki_class* i_this) {
         t60g.model = true; /* true60 (whole form): the matrix step */
         J3DModel_setBaseTRMtx(model, mDoMtx_stack_c::get());
         i_this->mpMorf->calc();
+        if (pairedPose) t60_set_dt(dt);
         return TRUE;
     }
 
@@ -864,13 +1241,37 @@ static BOOL daKi_Execute(ki_class* i_this) {
          * play, before the dispatch (d_a_ki_t60.h ki_t60_anm_apply) */
         const bool t60Pause = t60c::held(i_this->mAnmPause != 0, 2, i_this);
         if (!t60Pause) {
+            const float dt = pairedPose ? t60_set_dt(.5f) : 0.f;
             i_this->mpMorf->play(&a_this->current.pos, 0, 0);
+            if (pairedPose) t60_set_dt(dt);
         } else if (t60c::first()) {
             i_this->mAnmPause = 0;
         }
         ki_t60_anm_apply(i_this);
 
-        if (t60Held) {
+        const bool interrupted = flight && ki_finish_flight(i_this, flight);
+        attackEnd = flight && flight->attacking() && !interrupted;
+        if (attackEnd) defer(gabi::ea(i_this), flight->id);
+        if (flight && !flight->reaim && flight->route != Route::Knock) mark(gabi::ea(i_this), flight->id);
+        if (interrupted) {
+            // The damage read below owns the contact. No pre-hit command,
+            // target change or return transition may run past this sample.
+            i_this->mBgCheckOn = flight->background();
+        } else if (flight && flight->route == Route::Knock && !flight->wall) {
+            i_this->mBgCheckOn = 1;
+            i_this->mNoHitTimer = 3;
+            cLib_addCalcAngleS2(&a_this->shape_angle.y, i_this->mKnockbackAngleY, 1, 0x3000);
+        } else if (flight && (flight->route == Route::Flame || flight->route == Route::Rise)) {
+            if (flight->route == Route::Flame) {
+                a_this->shape_angle.x += 0xA00;
+                a_this->shape_angle.y += 0x800;
+            } else {
+                i_this->mBgCheckOn = 1;
+            }
+        } else if (flight && flight->route == Route::Path) {
+            kiT60_turnShape(i_this, 1, 0x2000, 0);
+            ki_t60_path_end(i_this);
+        } else if (t60Held) {
             /* true60: the state changed on an earlier step of this frame: the frame's dispatch motion again (each
              * unit replays its own journal; the attack is in d_a_ki_exec.cpp), and on the tick30 step the decisions
              * that follow that call's motion */
@@ -896,15 +1297,18 @@ static BOOL daKi_Execute(ki_class* i_this) {
         } else if (i_this->mCurrKiPathIndex != 0) {
             ki_path_move(i_this);
         } else if (i_this->mAction == ki_class::ACT_WAIT_MOVE_e) {
-            ki_wait_move(i_this);
+            ki_wait_move(i_this, flight != nullptr);
         } else if (i_this->mAction == ki_class::ACT_FIRE_SET_MOVE_e) {
             ki_fire_set_move(i_this);
         } else if (i_this->mAction == ki_class::ACT_FLY_MOVE_e) {
-            ki_fly_move(i_this);
+            ki_fly_move(i_this, flight);
         } else if (i_this->mAction == ki_class::ACT_ATTACK_MOVE_INDEX_e) {
             ki_atack_move(i_this);
         } else if (i_this->mAction == ki_class::ACT_DAMAGE_MOVE_e) {
             ki_damage_move(i_this);
+            // The stun branch saw the half-step speed. Complete just
+            // the remaining decay, with no second full decrement.
+            if (flight && flight->route == Route::Knock) i_this->mKnockbackSpeed = flight->knockEnd;
         } else if (i_this->mAction == ki_class::ACT_FAIL_MOVE_e) {
             ki_fail_move(i_this);
         }
@@ -914,7 +1318,9 @@ static BOOL daKi_Execute(ki_class* i_this) {
     }
 
     if (i_this->mDamageType != 0) {
+        const float dt = pairedPose ? t60_set_dt(.5f) : 0.f;
         mDoExt_baseAnm_play(i_this->mBtkAnm);
+        if (pairedPose) t60_set_dt(dt);
         /* true60 (the sound-gate rule, 11): the burning smoke and sound once per frame, on the tick30 step */
         if (t60c::end() && i_this->mAction != ki_class::ACT_FAIL_MOVE_e) {
             dComIfGp_particle_setSimple(dPa_ID_IT_SN_O_FIREK_KASU, &a_this->current.pos);
@@ -922,8 +1328,13 @@ static BOOL daKi_Execute(ki_class* i_this) {
         }
     }
 
+    // Only uninterrupted pursuit recomputes from the pre-move origin.
+    // A stopped command still owes half the native separation.
+    if (flight && flight->reaim) i_this->mStts.m_cc_move = flight->push;
+    if (flight && flight->stopped)
+        i_this->mStts.m_cc_move.set(flight->push.x*.5f, flight->push.y*.5f, flight->push.z*.5f);
     cXyz* ccMoveP = &i_this->mStts.m_cc_move; /* mStts.GetCCMoveP() (GHS null-checks the address) */
-    if (gabi::ea(&i_this->mStts) != 0) {
+    if ((!flight || flight->reaim || flight->stopped) && gabi::ea(&i_this->mStts) != 0) {
         /* operand order as the recompiled original computes it (matters only for NaN payloads,
          * which an integer copy to eyePos makes observable) */
         f32 t60Px = ccMoveP->x, t60Py = ccMoveP->y, t60Pz = ccMoveP->z;
@@ -933,16 +1344,25 @@ static BOOL daKi_Execute(ki_class* i_this) {
         a_this->current.pos.z = t60Pz + a_this->current.pos.z;
     }
 
-    MtxTrans(a_this->current.pos.x, a_this->current.pos.y, a_this->current.pos.z, false);
-    cMtx_YrotM(calc_mtx(), a_this->shape_angle.y);
-    cMtx_XrotM(calc_mtx(), a_this->shape_angle.x);
-    cMtx_ZrotM(calc_mtx(), a_this->shape_angle.z);
-
-    J3DModel* model = i_this->mpMorf->getModel();
-    J3DModel_setBaseScale(model, &a_this->scale);
+    if (flight && flight->reaim) {
+        if (flight->extraX) a_this->current.pos.x += flight->extraX;
+        if (flight->extraZ) a_this->current.pos.z += flight->extraZ;
+    }
+    if (flight)
+        ki_extra(i_this, flight->push.x*.5f, flight->push.z*.5f);
+    else if (pairedPose)
+        ki_extra(i_this, ccMoveP->x, ccMoveP->z);
+    if (flight && i_this->mBgCheckOn) ki_correct(i_this);
+    if (attackEnd) {
+        ki_t60_atk_end(i_this, flight->blocked);
+    } else if (flight && !flight->stopped && (flight->route == Route::Rise || flight->route == Route::Flame)) {
+        a_this->eyePos.copy(a_this->current.pos);
+        ki_t60_fire_end(i_this);
+    }
     t60g.model = true; /* true60 (whole form): the matrix step */
-    J3DModel_setBaseTRMtx(model, calc_mtx());
-    i_this->mpMorf->calc();
+    const float modelDt = pairedPose ? t60_set_dt(.5f) : 0.f;
+    ki_model(i_this);
+    if (pairedPose) t60_set_dt(modelDt);
     enemy_fire(&i_this->mEnemyFire);
 
     a_this->eyePos.copy(a_this->current.pos);
@@ -957,11 +1377,23 @@ static BOOL daKi_Execute(ki_class* i_this) {
     i_this->mDamageSphere.mSph.SetC(&a_this->current.pos);
 
     ki_t60_cc_mask(i_this); /* true60 (the one-sweep-per-frame attack rule): At and Co for the tick30 Move only */
-    dComIfG_Ccsp_Set(&i_this->mAtSph);
+    if (flight && flight->reaim) mark(gabi::ea(i_this), flight->id);
+    const bool hybrid = fork60::mode() == 1 && t60::steps() == 2;
+    const bool active = hybrid && i_this->mAtSph.mSph.mRadius > 0.f;
+    if (flight || active)
+        moves[i_this] = {fopAcM_GetID(a_this), fork60::hit_clock::stamp(), ki_t60_state(i_this),
+                         active && i_this->mBehaviorType == 1 && !i_this->mTimers[1]};
+    if (!hybrid || active) {
+        if (flight) fork60::enemy::mark(i_this->mAtSph);
+        dComIfG_Ccsp_Set(&i_this->mAtSph);
+    } else {
+        // A zero-radius center inside Link can still overlap his cylinder.
+        i_this->mAtSph.ClrAtHit();
+    }
     dComIfG_Ccsp_Set(&i_this->mCoSph);
     dComIfG_Ccsp_Set(&i_this->mDamageSphere);
 
-    if (i_this->mBgCheckOn != 0) {
+    if (!flight && i_this->mBgCheckOn != 0) {
         a_this->current.pos.y -= REG0_F(5) + 30.0f;
         a_this->old.pos.y -= REG0_F(5) + 30.0f;
         i_this->mAcch.CrrPos(dComIfG_Bgsp());
@@ -974,66 +1406,9 @@ static BOOL daKi_Execute(ki_class* i_this) {
      * masked on the in-between Moves); the reaction's state starts next frame, as in A */
     if (t60c::end())
         i_this->mStts.Move();
-    if (t60c::end() && i_this->mDamageSphere.ChkTgHit() && i_this->mNoHitTimer == 0) {
-        i_this->mNoHitTimer = 10;
-
-        KiAttackInfo atInfo;
-        void* obj = i_this->mDamageSphere.GetTgHitObj();
-        atInfo.mpObj = gabi::ea(obj);
-        atInfo.pParticlePos = i_this->mDamageSphere.GetTgHitPosP();
-
-        if (cCcD_Obj_ChkAtType(obj, KiAttackType::LIGHT_ARROW | KiAttackType::ICE_ARROW)) {
-            if (cCcD_Obj_ChkAtType(obj, KiAttackType::ICE_ARROW)) {
-                i_this->mEnemyIce.mFreezeDuration = REG0_S(3) + 300;
-                i_this->mAction = ki_class::ACT_ATTACK_MOVE_INDEX_e;
-                i_this->mBehaviorType = 0;
-            } else {
-                i_this->mEnemyIce.mLightShrinkTimer = 1;
-            }
-            enemy_fire_remove_x(&i_this->mEnemyFire);
-            ki_t60_note(i_this, t60Entry); /* true60: a state entered on a non-tick30 step holds the frame */
-            return TRUE;
-        }
-
-        if (cCcD_Obj_ChkAtType(obj, KiAttackType::FIRE_ARROW | KiAttackType::FIRE)) {
-            i_this->mEnemyFire.mFireDuration = REG0_S(2) + 100;
-            i_this->mNoHitTimer = 0x32;
-            i_this->mAtSph.OnAtSPrmBit(2 /* cCcD_AtSPrm_VsEnemy_e */);
-        }
-
-        if (cCcD_Obj_ChkAtType(obj, KiAttackType::WIND)) {
-            i_this->mKnockbackSpeed = 100.0f;
-        } else {
-            atInfo.mpActor = cc_at_check(a_this, &atInfo);
-
-            fopAc_ac_c* ac = atInfo.mpActor;
-            if (ac != nullptr) {
-                if (fpcM_GetName(ac) == fpcNm_BGN_e || fpcM_GetName(ac) == fpcNm_BGN2_e ||
-                    fpcM_GetName(ac) == fpcNm_BGN3_e) {
-                    a_this->health = -10;
-                }
-            }
-
-            if (hio.mDebugNoDeath != 0) {
-                a_this->health = 10;
-            }
-
-            if (atInfo.mResultingAttackType == 9) {
-                i_this->mKnockbackSpeed = 150.0f;
-            } else if (i_this->mStts.mAtSpl == 1 /* dCcG_At_Spl_UNK1 */) {
-                i_this->mKnockbackSpeed = hio.mHitKnockbackSpl;
-            } else {
-                i_this->mKnockbackSpeed = hio.mHitKnockback;
-            }
-        }
-
-        i_this->mKnockbackAngleY = fopAcM_searchPlayerAngleY(a_this);
-        i_this->mRand2000 = (s16)gabi::ftoi(cM_rndF(2000.0f));
-        i_this->mAction = ki_class::ACT_DAMAGE_MOVE_e;
-        i_this->mBehaviorType = 0;
-
-        fopAcM_monsSeStart(a_this, JA_SE_CV_KI_DAMAGE, 0);
-    }
+    if (t60c::end() && i_this->mDamageSphere.ChkTgHit() && i_this->mNoHitTimer == 0 &&
+        ki_take_hit(i_this, t60Entry))
+        return TRUE;
 
     s16 tmp;
     if (i_this->mHeadTargetAngleY != 0) {

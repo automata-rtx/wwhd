@@ -27,6 +27,7 @@ struct Sweep {
     History* prior = nullptr;
     Id target{};
     bool middle = false, fast = false, stopped = false, invalid = false, arrow = false;
+    bool clipSegment = false;
     explicit Sweep(cCcD_Obj* at) {
         if (!blade::active()) return;
         const Id source = blade::owner(at);
@@ -73,17 +74,31 @@ struct Sweep {
         if (!base) return !invalid;
         target = blade::owner(tg);
         if (target.actor && gabi::load<unsigned>(target.actor + 4) != target.process) return false;
-        fast = target.actor && (blade::receiver(gabi::load<short>(target.actor + 0xe)) ||
-               pickup::boomTarget(base, target)) &&
+        const short profile = target.actor ? gabi::load<short>(target.actor + 0xe) : 0;
+        fast = target.actor && (blade::receiver(profile) ||
+               blade::splitTarget(target, profile, tg, false) || pickup::boomTarget(base, target)) &&
                !t60_held(target.process);
+        clipSegment = fast && (profile == 0xbe || profile == 0x5b);
+        // Only use the cylinder address as a history key, never as a pickup actor.
+        if (fast && !middle && !prior && pickup::boomTarget(base, target)) return false;
+        if (profile == 0x5b) target.actor = gabi::ea(tg);
         if (middle) return fast;
-        // A stale owner has no trustworthy second segment. Do not
-        // claim a newly eligible drop on a path that predates it.
-        if (fast && !prior && pickup::boomTarget(base, target)) return false;
         return !(stopped && fast) && !(prior && prior->delivered(target));
     }
     bool secondArc() const { return !middle && prior && fast; }
     bool reached(const cXyz& point) const {
+        // cross() put the full shaft back. A rounded cap behind the
+        // second segment must not hit a bone or rope that just moved there.
+        if (arrow && clipSegment && secondArc()) {
+            const float x = __builtin_bit_cast(float, prior->start[0]);
+            const float y = __builtin_bit_cast(float, prior->start[1]);
+            const float z = __builtin_bit_cast(float, prior->start[2]);
+            const auto& end = *gabi::at<cXyz>(base + 0x124);
+            const float dx = end.x-x, dy = end.y-y, dz = end.z-z;
+            if (!dx && !dy && !dz) return point.x == x && point.y == y && point.z == z;
+            return (point.x-x)*dx + (point.y-y)*dy + (point.z-z)*dz >= 0.f &&
+                   (point.x-end.x)*dx + (point.y-end.y)*dy + (point.z-end.z)*dz <= 0.f;
+        }
         // cross() restored the complete shaft for the callback and the
         // actor's next read. Both sides must accept the same contact.
         return !arrow || hybridArrow::onSegment(*gabi::at<cXyz>(base + 0x118),

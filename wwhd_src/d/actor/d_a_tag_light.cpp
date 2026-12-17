@@ -1,4 +1,5 @@
 #include "d/actor/d_a_tag_light.h"
+#include "d/actor/fork_light.h"
 #include "d/actor/d_a_tag_light_t60.h" /* true60 (t60conv): step helpers */
 using namespace daTagLight;
 
@@ -130,16 +131,30 @@ u8 Act_c::_delete() {
 }
 /* 024AE080 */
 u32 Act_c::chk_light() {
-    if (t60c::hit(mSph.ChkTgHit(), 1, &mSph)) {
+    if (hybridPuzzle::pair() ? mSph.ChkTgHit() : t60c::hit(mSph.ChkTgHit(), 1, &mSph)) {
         mSph.ClrTgHit();
-        return 1;
+        if (!hybridPuzzle::pair()) return 1;
     }
+    if (hybridPuzzle::pair() && fork60::beam::lit(gabi::ea(this),mBsPcId)) return 1;
     void *detect = TagLight_detect();
     return TagLight_detectLight(detect, &current.pos);
 }
 /* 024AE0E8 */
 u8 Act_c::_execute() {
+    if (!fork60::step()) return 1;
     if (mType == Type_Detector) {
+        if (hybridPuzzle::pair() && t60::dt() == .5f) {
+            if (auto* clock = hybridPuzzle::history<hybridPuzzle::Detector>(this)) {
+                if (clock->advance(mLitCount,chk_light())) {
+                    const auto index = TagLight_parameter(this, PRM_SWSAVE_W, PRM_SWSAVE_S);
+                    auto* save = dComIfGs_info();
+                    if (!TagLight_isSwitch(save,index,home.roomNo))
+                        TagLight_onSwitch(save,index,home.roomNo);
+                }
+                dComIfG_Ccsp_Set(&mSph);
+                return 1;
+            }
+        }
         /* true60 (the shared-world-state rule / one-sweep-per-frame attack): the detector's whole frame (the light read, the count, the switch it sets
          * at 11 and its collider registration) on the tick30 step at the line place; the earlier steps leave it */
         if (!t60c::end()) return 1;
@@ -160,6 +175,11 @@ u8 Act_c::_execute() {
     } else {
         u8 enabled = (TagLight_checkSwitch(this) != 0) && (TagLight_checkSchedule(this) != 0);
         mLightOn = enabled;
+        // Detection reads mLightOn on both halves. The visual controllers
+        // each consume one complete interval and scale by the caller's dt.
+        const bool paired = hybridPuzzle::pair();
+        if (paired && !t60::tick30()) return 1;
+        const float saved = paired ? t60_set_dt(1.f) : 1.f;
         f32 target = enabled ? 1.0f : 0.0f;
         s32 fade = TagLight_parameter(this, PRM_FADETYPE_W, PRM_FADETYPE_S);
         f32 speed = f32(M_alpha_spd[u32(fade)]);
@@ -167,6 +187,7 @@ u8 Act_c::_execute() {
         mDoExt_btkAnm *btk = mpBtk;
         if (btk)
             TagLight_playAnimation(btk);
+        if (paired) t60_set_dt(saved);
     }
     return 1;
 }
@@ -406,6 +427,7 @@ s32 Act_c::_create() {
     s32 currentType = mType;
     mLightOn = active;
     mLitCount = 0;
+    hybridPuzzle::reset<hybridPuzzle::Detector>(this);
     mAlpha = active ? 1.0f : 0.0f;
     if (currentType == Type_Detector) {
         mStts.Init(255, 255, this);

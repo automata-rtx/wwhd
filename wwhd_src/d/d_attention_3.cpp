@@ -9,6 +9,7 @@
  * end frame of yj_in / the start frame of yj_out for the matrix calculation, and runDrawProc
  * does not restart yj_out while yj_delete is playing. */
 #include "d/d_attention.h"
+#include "d/fork_hybrid.h"
 #include "port_hooks.h"
 #include "d/d_attention_t60.h" /* true60 (the Z-target arrow) */
 
@@ -263,9 +264,9 @@ static inline bool se_allowed() {
     return (AttentionMemory3::ld(play() + 0x5CDC) & 0x11) != 0;
 }
 
-// HD: yj_out is not restarted while yj_delete is the current animation
-/* 024ED2A0 */
-static void dAttention_c_runDrawProc(u32 i_this) {
+// FORK: transition effects can also start on a late lock edge. Cursor playback
+// and the idle hints still advance only on the regular scene turn.
+static inline void forkLockCursor(u32 i_this) {
     auto* self = AttentionHD::view<AttentionHD::Attention>(i_this);
     u32 f = (u32)self->mFlags;
     if (f & 8) {
@@ -281,7 +282,17 @@ static void dAttention_c_runDrawProc(u32 i_this) {
         }
         if (se_allowed())
             att3_mDoAud_seStart(0x805);
-    } else if (f & 1) {
+    }
+}
+
+// HD: yj_out is not restarted while yj_delete is the current animation
+/* 024ED2A0 */
+static void dAttention_c_runDrawProc(u32 i_this) {
+    auto* self = AttentionHD::view<AttentionHD::Attention>(i_this);
+    u32 f = (u32)self->mFlags;
+    if (f & 0x18)
+        forkLockCursor(i_this);
+    else if (f & 1) {
         att3_setAnm(i_this + A_DRAW, 0x18, 0x45, 0);
         self->mFlags = (u32)self->mFlags | 0x40000000;
     } else if (f & 2) {
@@ -457,11 +468,92 @@ static void dAttention_c_dt(u32 i_this, s32 flags) {
         att3_operator_delete(i_this);
 }
 
+// FORK: the second pass can only consume the immediately preceding live
+// scene's decision. Never retain a target pointer across actor updates.
+struct ForkLockTurn {
+    u32 owner, player, id, mask, stamp;
+    bool hold;
+};
+static inline ForkLockTurn& forkLockTurn() {
+    static ForkLockTurn turn{};
+    return turn;
+}
+
+static inline void forkLockDecision(u32 i_this, u32 interactMask, bool hold) {
+    auto* self = AttentionHD::view<AttentionHD::Attention>(i_this);
+    bool lockStateCopied = false;
+    att3_judgementButton(i_this);
+    if (hold)
+        att3_judgementStatusHd(i_this, interactMask);
+    else
+        att3_judgementStatusSw(i_this, interactMask);
+    if ((u32)self->mFlags & 0x10000000) {
+        if (!att3_mDoCPd_L_LOCK_BUTTON((u32)self->mPadNo)) {
+            u32 f2 = (u32)self->mFlags;
+            if (f2 & 0x20000000) {
+                att3_mDoAud_seStart(0x81D);
+                f2 = (u32)self->mFlags & ~0x20000000u;
+            }
+            u8 s = (u8)self->mLockOnState;
+            self->mFlags = f2 & ~0x10000000u;
+            self->mLockOnStateCopy = s;
+            lockStateCopied = true;
+        }
+    } else if (att3_mDoCPd_L_LOCK_BUTTON((u32)self->mPadNo)) {
+        if (att3_LockonTarget(i_this, 0) == 0) {
+            self->mFlags = (u32)self->mFlags | 0x20000020;
+            att3_mDoAud_seStart(0x81C);
+        }
+        self->mFlags = (u32)self->mFlags | 0x10000000;
+    }
+    if (!lockStateCopied)
+        self->mLockOnStateCopy = (u8)self->mLockOnState;
+}
+
+static inline void forkPublishLock(u32 i_this) {
+    auto* self = AttentionHD::view<AttentionHD::Attention>(i_this);
+    u32 pad = (u32)self->mPadNo;
+    u8 s = (u8)self->mLockOnState;
+    u32 w = play() + pad * 0x34 + 0x5B00; /* camera attention status */
+    if (s == 1)
+        AttentionMemory3::st(w, AttentionMemory3::ld(w) | 1);
+    else
+        AttentionMemory3::st(w, AttentionMemory3::ld(w) & ~1u);
+}
+
+#if defined(GABI_GAME_BUILD) && GABI_T60
+extern "C" __attribute__((visibility("default"))) void wwhd_fork_lock_step() {
+    const auto turn = forkLockTurn();
+    forkLockTurn().owner = 0;
+    if (!turn.owner || t60_step_counter() - turn.stamp != 1u ||
+        AttentionMemory3::ld8(play() + 0x5292) ||
+        AttentionMemory3::ld(play() + 0x5B2C) != turn.player ||
+        AttentionMemory3::ld(turn.player + 4) != turn.id)
+        return;
+    auto* self = AttentionHD::view<AttentionHD::Attention>(turn.owner);
+    const u32 flags = self->mFlags;
+    if (self->mpPlayer != turn.player || (flags & 0x80))
+        return;
+    const bool edge = !!att3_mDoCPd_L_LOCK_BUTTON((u32)self->mPadNo) != !!(flags & 0x10000000);
+    // An active target may go out of range or disappear. Leave the idle
+    // A-button list and the release animation alone on a steady button.
+    if (!edge && (u8)self->mLockOnState != 1)
+        return;
+    self->mFlags = flags & ~0x7Fu;
+    forkLockDecision(turn.owner, turn.mask, turn.hold);
+    if ((u32)self->mFlags & 0x18)
+        forkLockCursor(turn.owner);
+    else if (!edge)
+        self->mFlags = (u32)self->mFlags | (flags & 0x7F);
+    forkPublishLock(turn.owner);
+}
+#endif
+
 // HD: the flags kept at the start are 0xF0000000 (GameCube also kept 0x08000000)
 /* 024EDB80 */
 static bool dAttention_c_Run(u32 i_this, u32 interactMask) {
     auto* self = AttentionHD::view<AttentionHD::Attention>(i_this);
-    bool lockStateCopied = false;
+    forkLockTurn().owner = 0;
     u32 opt = att3_dComIfGs_getOptAttentionType(AttentionMemory3::ld(0x101F84DC) + 0x12C0);
     u32 f = (u32)self->mFlags;
     bool hold = AttentionMemory3::ld8(opt) == 0;
@@ -480,45 +572,21 @@ static bool dAttention_c_Run(u32 i_this, u32 interactMask) {
         self->field_0x01b = 0;
         self->mFlags = f2 & 0xC0000000;
         att3_freeAttention(i_this);
-    } else {
-        att3_judgementButton(i_this);
-        if (hold)
-            att3_judgementStatusHd(i_this, interactMask);
-        else
-            att3_judgementStatusSw(i_this, interactMask);
-        if ((u32)self->mFlags & 0x10000000) {
-            if (!att3_mDoCPd_L_LOCK_BUTTON((u32)self->mPadNo)) {
-                u32 f2 = (u32)self->mFlags;
-                if (f2 & 0x20000000) {
-                    att3_mDoAud_seStart(0x81D);
-                    f2 = (u32)self->mFlags & ~0x20000000u;
-                }
-                u8 s = (u8)self->mLockOnState;
-                self->mFlags = f2 & ~0x10000000u;
-                self->mLockOnStateCopy = s;
-                lockStateCopied = true;
-            }
-        } else if (att3_mDoCPd_L_LOCK_BUTTON((u32)self->mPadNo)) {
-            if (att3_LockonTarget(i_this, 0) == 0) {
-                self->mFlags = (u32)self->mFlags | 0x20000020;
-                att3_mDoAud_seStart(0x81C);
-            }
-            self->mFlags = (u32)self->mFlags | 0x10000000;
-        }
-    }
-    if (!lockStateCopied)
         self->mLockOnStateCopy = (u8)self->mLockOnState;
+    } else {
+        forkLockDecision(i_this, interactMask, hold);
+#if defined(GABI_GAME_BUILD) && GABI_T60
+        if (fork60::mode() == 1 && t60::steps() == 2 && t60::first_step()) {
+            const u32 player = self->mpPlayer;
+            if (player && player == AttentionMemory3::ld(play() + 0x5B2C))
+                forkLockTurn() = {i_this, player, AttentionMemory3::ld(player + 4),
+                                  interactMask, t60_step_counter(), hold};
+        }
+#endif
+    }
     att3_runSoundProc(i_this);
     att3_runDrawProc(i_this); /* runDrawProc */
-    {
-        u32 pad = (u32)self->mPadNo;
-        u8 s = (u8)self->mLockOnState;
-        u32 w = play() + pad * 0x34 + 0x5B00; /* camera attention status */
-        if (s == 1)
-            AttentionMemory3::st(w, AttentionMemory3::ld(w) | 1);
-        else
-            AttentionMemory3::st(w, AttentionMemory3::ld(w) & ~1u);
-    }
+    forkPublishLock(i_this);
     att3_dAttHint_c_proc(i_this + A_HINT);
     att3_dAttCatch_c_proc(i_this + A_CATCH);
     att3_dAttLook_c_proc(i_this + A_LOOK0);

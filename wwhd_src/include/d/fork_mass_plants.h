@@ -1,5 +1,5 @@
 // FORK: tree and bush attacks use the physical list. Only the closing
-// query may ask Chk to displace bodies. No guest layout changes.
+// query writes native body pushes. Paired bodies receive separate installments.
 #pragma once
 #include "d/fork_hybrid.h"
 namespace fork60::plants {
@@ -17,6 +17,22 @@ struct Half {
     void begin(unsigned slot) { address = slot; step = t60_step_counter(); }
     void clear() { address = 0; }
 };
+
+// WorkCo can call Link's setCollisionMode. A sustained overlap gets one
+// callback per original interval. A different rider still gets its own.
+inline bool react(unsigned slot, unsigned root, unsigned actor, unsigned process) {
+    struct Contact { Half half; unsigned actor, process; };
+    static Contact contacts[64]{};
+    if (slot >= 64) return true;
+    auto& c = contacts[slot];
+    if (midpoint()) {
+        c.half.begin(root);
+        c.actor = actor;
+        c.process = process;
+        return true;
+    }
+    return !c.half.follows(root) || c.actor != actor || c.process != process;
+}
 
 // Timer checks before contact (bush) and after it (flower) use different
 // first decrements. Both must allow the next effect only after 2*N steps.

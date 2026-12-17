@@ -1244,9 +1244,14 @@ BOOL daBk_Execute(bk_class* i_this) {
         dComIfG_Ccsp_Set(&i_this->mCoCyl);
         dCcMassS_Set(&i_this->mCoCyl, 3);
     } else if (fork60::contact::midpoint()) {
-        fork60::contact::body(fork60::contact::Bokoblin, &i_this->mCoCyl, &i_this->dr.mStts, sp4C.get(),
-            !i_this->mNoHitTimer && !i_this->mJumpStep &&
-            i_this->dr.mAction >= 0 && i_this->dr.mAction <= 4); // patrol through fight_run
+        const bool walking = !i_this->mNoHitTimer && !i_this->mJumpStep &&
+            i_this->dr.mAction >= 0 && i_this->dr.mAction <= 4; // patrol through fight_run
+        fork60::contact::body(fork60::contact::Bokoblin, &i_this->mCoCyl, &i_this->dr.mStts, sp4C.get(), walking);
+        // FORK: mass uses its own list. Keep the unread native Co result.
+        if (walking) {
+            i_this->mCoCyl.SetC(sp4C);
+            dCcMassS_Set(&i_this->mCoCyl, 3);
+        }
     }
 
     gabi::Local<cXyz> sp40;

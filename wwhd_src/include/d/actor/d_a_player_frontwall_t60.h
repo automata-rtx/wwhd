@@ -36,3 +36,30 @@ static inline bool lkT60_frontWallHeld(unsigned midair) {
         return false;
     return true;
 }
+
+// FORK: the first push reads as count 1. Each further count needs two
+// physical steps from that sample, even when contact began on step two.
+// Keep the integer guest timer (commonProcInit clears it). A missed
+// closing probe can still be followed by the ordinary next first probe.
+namespace hybridWall {
+struct Push {
+    const void* player;
+    unsigned process, stamp;
+    int action, count;
+    bool half;
+
+    template<class L> int sample(L* p, int previous) {
+        const unsigned now = t60_step_counter();
+        const unsigned age = now - stamp;
+        const bool same = player == p && process == p->mBsPcId && action == p->mCurProc &&
+                          previous > 0 && count == previous;
+        if (same && !age) return 0; // duplicate dispatch
+        const bool resume = same && (age == 1 || (age == 2 && t60::first_step()));
+        const unsigned elapsed = resume ? half + age : 0;
+        *this = {p, p->mBsPcId, now, p->mCurProc,
+                 resume ? previous + int(elapsed / 2) : 1, bool(elapsed & 1)};
+        return count;
+    }
+};
+inline Push push{};
+}

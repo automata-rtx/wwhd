@@ -1,5 +1,6 @@
 /** Wind Temple Iron Boots switch. Verified against the HD image; private decompilation. */
 #include "d/actor/d_a_obj_swheavy.h"
+#include "d/actor/d_a_obj_swheavy_hybrid.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
 using daObjSwheavy::Act_c;
 const gc_tu_data gc_tu = {.safeString = 0x1002FB34, .headerStatics = {0x1046C008, 0x101CCF28, 0x1046C014}};
@@ -17,6 +18,10 @@ static const char* arc() {
 }
 static const daObjSwheavy::Attr_c* attr(u32 type) {
     return &M_attr.mAttr[type];
+}
+static inline hybridPuzzle::Plate* plateClock(Act_c* a) {
+    if (!hybridPuzzle::pair() || a->mType >= 4) return nullptr;
+    return hybridPuzzle::plateClock(a, attr(a->mType));
 }
 // HD: assertions do not abort; reload mType after an out-of-range assertion.
 static u32 checkedType(Act_c* a, u32 type, const char* file, const char* msg) {
@@ -150,6 +155,7 @@ s32 daObjSwheavy::Act_c::_create() {
     mTopAimReqHFrac = 0.0f;
     mMiniPushFlg = 0;
     mRiding = 0;
+    hybridPuzzle::reset<hybridPuzzle::Plate>(this);
     type = checkedType(this, type, "d_a_obj_swheavy.cpp", "(M_type >=0) && (M_type <Type_Max)");
     if ((static_cast<u32>(attr(type)->mFlags) & Act_c::FLAG_IS_TOGGLE) || !isSwitch(this)) {
         mTopPos = 0.0f;
@@ -222,13 +228,18 @@ void daObjSwheavy::Act_c::init_mtx() { // Matcher incorrectly names this PrmAbst
 
 /* 02393EC8 */
 static void rideCB(void* bg, Act_c* a, fopAc_ac_c* rider) {
-    if (t60objw::cbSkip()) /* true60: a rider (riding / heavy riding flags) counts once a frame, on the tick30 step */
+    if (!fork60::step()) return;
+    auto* clock = plateClock(a);
+    if (!clock && t60objw::cbSkip()) /* true60: a rider (riding / heavy riding flags) counts once a frame, on the tick30 step */
         return;
     if (rider->actor_status & fopAcStts_FREEZE_e) {
+        if (clock && rider->mProfName == SWHEAVY_PLAYER_PROC && clock->duplicate(rider->mBsPcId))
+            return;
+        bool boots = rider->mProfName == SWHEAVY_PLAYER_PROC &&
+                     (reinterpret_cast<SwheavyPlayer*>(rider)->mEquipFlags & 0x02000000);
+        if (clock && clock->ride(rider,1,boots)) return;
         a->mRiding = 1;
-        if (rider && rider->mProfName == SWHEAVY_PLAYER_PROC &&
-            (reinterpret_cast<SwheavyPlayer*>(rider)->mEquipFlags & 0x02000000))
-            a->mHeavyRiding = 1;
+        if (boots) a->mHeavyRiding = 1;
     }
 }
 
@@ -245,10 +256,14 @@ void daObjSwheavy::Act_c::calc_top_pos() {
         params = attr(type);
     }
     f32 speed = mVSpeed, spring = static_cast<f32>(params->mVSpring);
-    speed = gabi::fnmsubs(difference, spring, speed);
-    current = mCurHFrac;
-    speed = gabi::fnmsubs(speed, decay, speed);
-    current = current + speed;
+    auto* clock = plateClock(this);
+    bool midpoint = clock && clock->half;
+    if (!midpoint) {
+        speed = gabi::fnmsubs(difference, spring, speed);
+        current = mCurHFrac;
+        speed = gabi::fnmsubs(speed, decay, speed);
+        current = current + speed;
+    }
     mCurHFrac = current;
     f32 height = (1.0f - current) * -35.5f;
     s16 timer = mTopAimTimer;
@@ -260,7 +275,7 @@ void daObjSwheavy::Act_c::calc_top_pos() {
         height = delta >= 0.0f ? 1.0f : height;
     }
     mBottomPos = height;
-    if (timer > 0) {
+    if (!midpoint && timer > 0) {
         timer = (s16)(timer - 1);
         mTopAimTimer = timer;
         if (timer == 0)
@@ -442,6 +457,24 @@ void daObjSwheavy::Act_c::mode_l_u() {
 
 /* 023948D4 */
 BOOL daObjSwheavy::Act_c::_execute() {
+    if (!fork60::step()) return TRUE;
+    if (auto* clock = plateClock(this)) {
+        // A previous whole-frame guard would otherwise hold Link on this
+        // mesh even after switching to Hybrid. Neither BG has a carry func.
+        wwhd_t60_latch_set(t60wc::keyWhole(gabi::ea(this)), ~u32(mBsPcId));
+        clock->advance(this, attr(mType));
+        mPrevRiding = mRiding;
+        mPrevHeavyRiding = mHeavyRiding;
+        mHeavyRiding = 0;
+        mRiding = 0;
+        set_mtx();
+        mpBgW1->Move();
+        mpBgW2->Move();
+        eyePos.x = current.pos.x;
+        eyePos.y = (f32(current.pos.y) + f32(mBottomPos)) - -35.5f;
+        eyePos.z = current.pos.z;
+        return TRUE;
+    }
     t60w::Guard<daObjSwheavy::Act_c> t60g(this, t60objw::Logic<daObjSwheavy::Act_c>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
     if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
         return TRUE;

@@ -9,6 +9,7 @@
  * HD: L_attr is in .data (0x101CAFFC) and its triangle vertices are written by __sinit.
  */
 #include "d/actor/d_a_obj_mmrr.h"
+#include "d/actor/fork_light.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
 
 namespace daObjMmrr {
@@ -239,6 +240,7 @@ cPhs_State Act_c::_create() {
             init_cc();
             mPosChanged = false;
             mLightRate = 0.0f;
+            hybridPuzzle::reset<hybridPuzzle::Mirror>(this);
             mReflecting = false;
             set_cull();
         } else {
@@ -282,7 +284,7 @@ void Act_c::init_mtx() {
 
 /* 02375504 */
 bool Act_c::chk_light() {
-    bool ret = false;
+    bool ret = hybridPuzzle::pair() && fork60::beam::lit(gabi::ea(this),mBsPcId);
     if (Mmrr_detectLight(Mmrr_getDetect(), &eyePos)) {
         ret = true;
     } else {
@@ -290,7 +292,8 @@ bool Act_c::chk_light() {
             dCcD_Tri* local_tri = &mTri[i];
             if (local_tri->ChkTgHit()) {
                 /* GetNP()->inprod(*GetTgRVecP()) */
-                if (PSVECDotProduct(&triangleShape(local_tri).mTri.mNormal, &local_tri->mGObjTg.mRVec) < 0.0f) {
+                if (!hybridPuzzle::pair() &&
+                    PSVECDotProduct(&triangleShape(local_tri).mTri.mNormal, &local_tri->mGObjTg.mRVec) < 0.0f) {
                     ret = true;
                 }
                 /* ClrTgHit: virtual (hit-info vtable +0x3C) */
@@ -319,8 +322,11 @@ void Act_c::eff_remove() {
 
 /* 02375644 */
 bool Act_c::_execute() {
+    if (!fork60::step()) return true;
+    auto* clock = hybridPuzzle::pair() && t60::dt() == .5f ?
+        hybridPuzzle::history<hybridPuzzle::Mirror>(this) : nullptr;
     t60w::Guard<daObjMmrr::Act_c> t60g(this, t60objw::Logic<daObjMmrr::Act_c>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
-    if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
+    if (t60g.skip && !clock)
         return true;
     /* attention_info.position = (pos.x, pos.y + 260, pos.z); eyePos = attention_info.position */
     auto& posWords = positionWords(current.pos);
@@ -335,15 +341,19 @@ bool Act_c::_execute() {
     eyeWords.x = x;
     eyePos.y = y;
     eyeWords.z = z;
-    if (chk_light()) {
+    if (clock) {
+        mLightRate = clock->advance(mLightRate, chk_light());
+    } else if (chk_light()) {
         cLib_chaseF(&mLightRate, 1.0f, 0.2f);
     } else {
         cLib_chaseF(&mLightRate, 0.0f, 0.2f);
     }
     u8 old_bf9 = mReflecting;
     mReflecting = mLightRate > 0.999f;
-    mMirrorBtkAnm.play();
-    mBeamBtkAnm.play();
+    if (!t60g.skip) {
+        mMirrorBtkAnm.play();
+        mBeamBtkAnm.play();
+    }
     if (mPosChanged) {
         set_cc_rec_pos();
     }
@@ -358,7 +368,8 @@ bool Act_c::_execute() {
             mDoAud_seStart(JA_SE_OBJ_MIRROR_REFLECT, &eyePos, 0, dComIfGp_getReverb(fopAcM_GetRoomNo(this)));
             eff_start();
         }
-        mDoAud_seStart(JA_SE_OBJ_MIRROR_LIGHT, &eyePos, 0, dComIfGp_getReverb(fopAcM_GetRoomNo(this)));
+        if (!t60g.skip)
+            mDoAud_seStart(JA_SE_OBJ_MIRROR_LIGHT, &eyePos, 0, dComIfGp_getReverb(fopAcM_GetRoomNo(this)));
     } else {
         if (old_bf9) {
             eff_stop();
@@ -368,10 +379,22 @@ bool Act_c::_execute() {
         dComIfG_Ccsp_Set(&mTri[i]);
     }
     if (mReflecting) {
-        dComIfG_Ccsp_Set(&mBeamCps);
+        if (t60g.skip) fork60::beam::mark(gabi::ea(&mBeamCps)+1,mBsPcId);
+        else dComIfG_Ccsp_Set(&mBeamCps);
     }
     mPosChanged = false;
     return true;
+}
+
+// A rotating carrier can change shape_angle without setting mPosChanged.
+// Rebuild the face and wall-limited segment together before CalcArea.
+extern "C" __attribute__((visibility("default"))) void wwhd_fork_room_light(unsigned actor) {
+    auto* a = gabi::at<Act_c>(actor);
+    a->set_cc_rec_pos();
+    if (a->mReflecting) {
+        a->set_cc_trans_pos();
+        a->mpBeamModel->mBaseScale.z = a->scale.z * a->mBeamLenRate;
+    }
 }
 
 /* 02375860 */

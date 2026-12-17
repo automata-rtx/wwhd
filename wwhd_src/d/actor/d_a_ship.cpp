@@ -9,6 +9,11 @@
 #include "d/t60_draw.h"
 #include "port_hooks.h"
 #include "d/actor/d_a_ship_t60.h"
+#include "d/actor/fork_sailing.h"
+#if defined(GABI_GAME_BUILD) && GABI_T60
+extern "C" __attribute__((visibility("default"))) float wwhd_fork_sail_wind(unsigned axis, float sample);
+#endif
+#include "d/fork_hybrid.h"
 
 const gc_tu_data gc_tu = {.safeString = 0x1003A1EC};
 static u32 ship_drawBuffer;
@@ -798,11 +803,18 @@ static void ship60_setYPosStep(daShip_c* self, f32 fVar2, f32 cy, f32 rate) {
     /* the float spring step-consistent (d_a_ship_t60.h ship60_float*) */
     const Ship60FloatPath path = ship60_floatEnter(s_ship60Float, self, ship_counter, cy, self->mFloatSpeedY,
                                                    g_ship60YExactStep == t60_step_counter()); /* true60 (frame form) */
+    // FORK: a midpoint landing starts the float spring on the closing
+    // half. Keep the three random draws, but spend only half their phase
+    // increments and evolve the spring from the actual landing impulse.
+    const bool halfStart = path == Ship60FloatPath::Partial && last &&
+                           dt == .5f && t60::steps() == 2 && fork60::mode() == 1;
     {
         s32 start = ship60_start(s_ship60SwayStartY, self, ship_counter, (s16)self->mSwayPhaseY);
         if (last) {
             f32 r = cM_rndF(1000.0f);
             self->mSwayPhaseY = (s16)gabi::ftoi((f32)(s16)start + gabi::fmadds(rate, 500.0f, r + 1000.0f));
+            if (halfStart)
+                self->mSwayPhaseY = ship60_waveLerp(start, self->mSwayPhaseY, .5);
         } else {
             self->mSwayPhaseY = (s16)((s16)self->mSwayPhaseY + ship60_share(s_ship60SwayY, self, gabi::ftoi(gabi::fmadds(rate, 500.0f, 1500.0f))));
         }
@@ -825,10 +837,13 @@ static void ship60_setYPosStep(daShip_c* self, f32 fVar2, f32 cy, f32 rate) {
         const f32 prevDt = t60_set_dt(1.0f);
         cLib_addCalc(&self->mFloatSpeedY, 0.0f, 0.05f, 1.0f, 0.05f);
         t60_set_dt(prevDt);
-    } else if (path == Ship60FloatPath::Share) {
+    } else if (path == Ship60FloatPath::Share || halfStart) {
         /* an in-between step: the 30 Hz recurrence's discrete solution at the step's share of the frame */
         f32 y, v;
-        ship60_floatShare(s_ship60Float.base, s_ship60Float.v0, self->mWaterY, rate, bob, ship60_floatShareOf(s_ship60Float), &y, &v);
+        if (halfStart)
+            ship60_floatShare(cy, self->mFloatSpeedY, self->mWaterY, rate, bob, .5, &y, &v);
+        else
+            ship60_floatShare(s_ship60Float.base, s_ship60Float.v0, self->mWaterY, rate, bob, ship60_floatShareOf(s_ship60Float), &y, &v);
         self->current.pos.y = y;
         self->mFloatSpeedY = v;
     } else {
@@ -867,6 +882,10 @@ static void ship60_setYPosStep(daShip_c* self, f32 fVar2, f32 cy, f32 rate) {
             self->mSwayPhaseX = (s16)gabi::ftoi(gabi::fmadds(r2 + 800.0f, k, (f32)(s16)startX));
             f32 r3 = cM_rndF(600.0f);
             self->mSwayPhaseZ = (s16)gabi::ftoi(gabi::fmadds(r3 + 600.0f, k, (f32)(s16)startZ));
+            if (halfStart) {
+                self->mSwayPhaseX = ship60_waveLerp(startX, self->mSwayPhaseX, .5);
+                self->mSwayPhaseZ = ship60_waveLerp(startZ, self->mSwayPhaseZ, .5);
+            }
         } else {
             self->mSwayPhaseX = (s16)((s16)self->mSwayPhaseX + ship60_share(s_ship60SwayX, self, gabi::ftoi(1200.0f * k)));
             self->mSwayPhaseZ = (s16)((s16)self->mSwayPhaseZ + ship60_share(s_ship60SwayZ, self, gabi::ftoi(900.0f * k)));
@@ -893,10 +912,15 @@ static void ship60_setYPosStep(daShip_c* self, f32 fVar2, f32 cy, f32 rate) {
 
 /* 024754D8 */
 void daShip_c::setYPos() {
+    if (!fork60::step()) return;
+    // FORK: CrrPos and the sea grid have a new sample at the moved hull.
+    // Feed it to both contact and the existing discrete spring. The spring
+    // still takes one set of sway draws per interval.
+    const bool physical = fork60::mode() == 1 && t60::steps() == 2 && t60::dt() == .5f;
     /* true60 (frame form): the water height once a frame, on the tick30 step at the frame-end place (A samples
      * it after the frame's move); the earlier steps keep the previous frame's (and its mWaterFlatY). The first call of the
      * ship (no water yet) samples. dt 1 / NEGCTRL: every call */
-    if (!ship60_frameForm() || t60::tick30() || !checkStateFlg(daSFLG_UNK10_e)) {
+    if (physical || !ship60_frameForm() || t60::tick30() || !checkStateFlg(daSFLG_UNK10_e)) {
         mWaterY = getWaterY();
     }
     if (!checkStateFlg(daSFLG_UNK10_e)) {
@@ -1095,7 +1119,8 @@ BOOL daShip_c::checkOutRange() {
 
 /* 02474F4C */
 void daShip_c::firstDecrementShipSpeed(f32 decrementSpeed) {
-    if (cLib_addCalc(&speedF, decrementSpeed, 0.1f, 5.0f, 1.0f) < 3.0f) {
+    if (sailing::accelerate(this, decrementSpeed, 5.0f, 1.0f) < 3.0f &&
+        !(sailing::sample(this) && t60::first_step())) {
         mTargetSpeed = 10000.0f;
     }
 }
@@ -2152,7 +2177,7 @@ void daShip_c::setShadowBtkRate() {
 /* 0247D65C */
 f32 daShip_c::decrementShipSpeed(f32 decrementSpeed) {
     /* HD: scale 0.1 (GameCube 0.05); the step is 0.1 while slowing down and 0.4 while speeding up */
-    return cLib_addCalc(&speedF, decrementSpeed, 0.1f, speedF - decrementSpeed >= 0.0f ? 0.1f : 0.4f, 0.015f);
+    return sailing::accelerate(this, decrementSpeed, speedF - decrementSpeed >= 0.0f ? 0.1f : 0.4f, 0.015f);
 }
 
 
@@ -2386,8 +2411,10 @@ void daShip_c::setMoveAngle(s16 moveAngle) {
         /* HD: the turn rate falls off up to speed 100 (GameCube 55) */
         /* true60 (frame form): the frame-start speedF (A turns before the frame's speed chase, which the form
          * runs whole on the first step), so every step's share is of one per-frame turn. dt 1 / NEGCTRL: speedF */
-        const f32 turnSpeedF =
+        auto* helm = sailing::sample(this);
+        const f32 turnSpeedF = helm ? helm->turnSpeed :
             ship60_frameForm() ? ship60_startF(s_ship60TurnSpeedF, this, ship_counter, speedF) : (f32)speedF;
+        if (helm) moveAngle = helm->tillerEnd;
         f32 turnRate = 4.0f - (std::fabs(PORT_SHIP(0x0247D4E8, this, turnSpeedF)) / 100.0f) * 3.0f;
         s16 initialAngle = shape_angle.y;
         if (turnRate > 3.6f) {
@@ -2403,7 +2430,14 @@ void daShip_c::setMoveAngle(s16 moveAngle) {
         s16 temp = (s16)gabi::ftoi(-(turnRate * (f32)(moveAngle >> 6)));
         shape_angle.y += (s16)ship60_share(s_ship60Turn, this, temp); /* true60 (the per-step movement rule): the turn per frame, dt of it a step */
         s_ship60TurnAmount = temp;
-        setControllAngle(getAimControllAngle(initialAngle));
+        if (helm) {
+            helm->yaw = shape_angle.y;
+            helm->yawEnd = initialAngle + temp;
+            const int lean = temp * 7;
+            setControllAngle(lean < -0x600 ? -0x600 : lean > 0x600 ? 0x600 : lean);
+        } else {
+            setControllAngle(getAimControllAngle(initialAngle));
+        }
         current.angle.y = shape_angle.y;
     }
 }
@@ -2822,7 +2856,9 @@ void daShip_c::setSelfMove(int param_1) {
     } else {
         tillerAngle = 0;
     }
-    ship60_tillerChase(s_ship60SelfTiller, this, [&] { /* true60 (frame form): once a frame */
+    auto* helm = sailing::begin(this);
+    if (helm) sailing::tiller(this, *helm, tillerAngle);
+    else ship60_tillerChase(s_ship60SelfTiller, this, [&] { /* true60 (frame form): once a frame */
         cLib_addCalcAngleS(&mTillerAngle, tillerAngle, 4, 700 /* l_HIO.tiller_speed */, 0x100);
     });
     setMoveAngle(mTillerAngle);
@@ -2830,7 +2866,7 @@ void daShip_c::setSelfMove(int param_1) {
         return;
     }
     /* true60 (frame form): the deceleration once a frame, whole on the first step at dt 1, held after */
-    const Ship60SpeedPath t60sp = ship60_speedPath(s_ship60SelfSpeed, this, ship_counter);
+    const Ship60SpeedPath t60sp = helm ? Ship60SpeedPath::Step : ship60_speedPath(s_ship60SelfSpeed, this, ship_counter);
     if (t60sp == Ship60SpeedPath::Hold) {
         return;
     }
@@ -2851,13 +2887,13 @@ void daShip_c::setSelfMove(int param_1) {
         maxSpeed = 30.0f;
     }
     if (speedF > maxSpeed) {
-        cLib_addCalc(&speedF, maxSpeed, 0.1f, 2.0f, 0.1f);
+        sailing::accelerate(this, maxSpeed, 2.0f, 0.1f);
         return;
     }
     if (CPad_CHECK_HOLD_A(0)) {
         /* HD: holding A without the stop action keeps the speed */
         if (dComIfGp_getAStatus() == shipFirst::ACT_STATUS_STOP /* HD: A status, rather than the GameCube Do status. */) {
-            cLib_addCalc(&speedF, 0.0f, 0.1f, 1.0f, 0.1f);
+            sailing::accelerate(this, 0.0f, 1.0f, 0.1f);
         }
         return;
     }
@@ -3037,7 +3073,8 @@ BOOL daShip_c::procPaddleMove() {
     }
     if ((ship_playerStatus0() & 0x685000 /* bow, hookshot, boomerang aim, telescope, boomerang wait */) ||
         (shipTail::playerStatus1(dComIfGp_ea()) & shipTail::daPyStts1_PICTO_BOX_AIM_e)) {
-        cLib_addCalcAngleS(&mTillerAngle, 0, 4, 700, 0x100);
+        if (auto* helm = sailing::begin(this)) sailing::tiller(this, *helm, 0);
+        else cLib_addCalcAngleS(&mTillerAngle, 0, 4, 700, 0x100);
         if (shipTail::eventRun(dComIfGp_ea()) == 0) {
             setMoveAngle(mTillerAngle);
         }
@@ -3066,7 +3103,11 @@ BOOL daShip_c::procSteerMove() {
     if (checkNextMode(MODE_STEER_MOVE_e)) {
         return TRUE;
     }
-    ship60_tillerChase(s_ship60SteerTiller, this, [&] { /* true60 (frame form): once a frame */
+    auto* helm = sailing::begin(this);
+    if (helm) {
+        sailing::tiller(this, *helm, (s16)gabi::ftoi(-((8192.0f * mStickMVal) * cM_ssin(mStickMAng))));
+        if (checkStateFlg(daSFLG_FLY_e)) sailing::finishLaunch(this, *helm);
+    } else ship60_tillerChase(s_ship60SteerTiller, this, [&] { /* true60 (frame form): once a frame */
         cLib_addCalcAngleS(&mTillerAngle, (s16)gabi::ftoi(-((8192.0f * mStickMVal) * cM_ssin(mStickMAng))), 4, 700, 0x100);
     });
     if (!checkStateFlg(daSFLG_FLY_e)) {
@@ -3081,10 +3122,11 @@ BOOL daShip_c::procSteerMove() {
         BOOL justRaised = FALSE;
         f32 maxSpeed = 100.0f;
         cXyz* windVec;
-        f32 windPower;
+        f32 windStrength;
         /* HD: the Swift Sail (play+0x5D2C): the wind always follows the boat, top speed 100 */
         /* true60 (d_a_ship_t60.h): the flag as the frame's first step saw it */
-        if (ship60_swiftFlag(shipTail::swiftSailEnabled(dComIfGp_ea())) != 0) {
+        const u8 swift = shipTail::swiftSailEnabled(dComIfGp_ea());
+        if ((helm ? swift : ship60_swiftFlag(swift)) != 0) {
             dKyw_tact_wind_set(0, (s16)((0x5000 - shape_angle.y) & ~0x1FFF));
             if (mSwiftSailActive == 0) {
                 mSwiftSailActive = 1;
@@ -3097,8 +3139,7 @@ BOOL daShip_c::procSteerMove() {
                 justRaised = TRUE;
             }
             windVec = dKyw_get_wind_vec();
-            f32 windStrength = *dKyw_get_wind_power();
-            windPower = windStrength + windStrength;
+            windStrength = *dKyw_get_wind_power();
         } else {
             (void)PORT_SHIP(0x0247E988, this, 0.0f);
             maxSpeed = 55.0f;
@@ -3111,12 +3152,20 @@ BOOL daShip_c::procSteerMove() {
                 onStateFlg(daSFLG_UNK80000000_e);
             }
             windVec = dKyw_get_wind_vec();
-            f32 windStrength = *dKyw_get_wind_power();
-            windPower = windStrength + windStrength;
+            windStrength = *dKyw_get_wind_power();
         }
         /* true60 (frame form): the frame-end heading (A's speed block follows the frame's whole turn): on the
          * frame's first step the turn's rest of the frame is added (ship60_shareRestPeek, 0 at dt 1 / NEGCTRL / no turn) */
-        s16 windAngle = cM_atan2s(windVec->x, windVec->z) - shape_angle.y;
+        f32 wx = windVec->x, wz = windVec->z;
+#if defined(GABI_GAME_BUILD) && GABI_T60
+        if (helm) {
+            wx = wwhd_fork_sail_wind(0, wx);
+            wz = wwhd_fork_sail_wind(2, wz);
+            windStrength = wwhd_fork_sail_wind(3, windStrength);
+        }
+#endif
+        f32 windPower = windStrength + windStrength;
+        s16 windAngle = cM_atan2s(wx, wz) - shape_angle.y;
         if (ship60_frameForm() && t60::first_step()) {
             windAngle = (s16)(windAngle - (s16)ship60_shareRestPeek(s_ship60Turn, this, s_ship60TurnAmount, t60::steps() - 1));
         }
@@ -3139,7 +3188,7 @@ BOOL daShip_c::procSteerMove() {
         f32 stickRate = 20.0f;
         /* true60 (frame form): the speed block (the set below and the chase) once a frame, whole on the
          * first step at dt 1, held on the later steps (d_a_ship_t60.h ship60_speedPath) */
-        const Ship60SpeedPath t60sp = ship60_speedPath(s_ship60SteerSpeed, this, ship_counter);
+        const Ship60SpeedPath t60sp = helm ? Ship60SpeedPath::Step : ship60_speedPath(s_ship60SteerSpeed, this, ship_counter);
         if (checkFrontObstacle()) {
             /* HD: an obstacle ahead caps the wind speed */
             windPower = 30.0f;
@@ -3166,17 +3215,17 @@ BOOL daShip_c::procSteerMove() {
             decrementShipSpeed((stickRate * mStickMVal) * cM_scos(mStickMAng));
         } else {
             /* HD: always towards the wind speed, step 2 */
-            cLib_addCalc(&speedF, windPower, 0.1f, 2.0f, 0.1f);
+            sailing::accelerate(this, windPower, 2.0f, 0.1f);
         }
         } /* true60 */
         if (shipTail::eventRun(dComIfGp_ea()) == 0 &&
             (windPower = PORT_SHIP(0x0247ED24, this, windPower), ship_isLinkPlayer0()) &&
             mBodyAnmFileIdx == dRes_INDEX_SHIP_BCK_FN_MAST_ON2_e && !(ship60_frameEndFrame(mpBodyAnm.get(), this, ship_counter) < 9.0f) /* true60 (animation-driven decision) */ &&
-            !checkStateFlg(daSFLG_FLY_e) && ship60_fwdVelStart(this) > 30.000002f /* true60 (process-order read) */) {
+            !checkStateFlg(daSFLG_FLY_e) && (helm ? (f32)mFwdVel : ship60_fwdVelStart(this)) > 30.000002f) {
             /* HD: jumps need wind speed 20 and forward speed 30 (GameCube 11 / 16.5) */
             if (!mTornadoActor && !mWhirlActor && !(windPower < stickRate)) {
                 onStateFlg(daSFLG_JUMP_OK_e);
-                if (ship60_first() && CPad_R_LOCK_TRIGGER(0)) { /* true60 (the first-step input rule): the frame's press on its first step */
+                if ((helm || ship60_first()) && CPad_R_LOCK_TRIGGER(0)) {
                     f32 vy = windPower;
                     onStateFlg(daSFLG_FLY_e | daSFLG_JUMP_e);
                     if (vy < 15.0f) {
@@ -3184,10 +3233,13 @@ BOOL daShip_c::procSteerMove() {
                     } else if (vy > 40.0f) {
                         vy = 40.0f;
                     }
-                    /* true60: the press is taken on the frame's first step; at 30 Hz the
+                    // Hybrid leaves an opening turn to finishLaunch. A closing
+                    // press has already spent all the turn it is due.
+                    /* legacy true60: the press is taken on the frame's first step; at 30 Hz the
                      * frame turned by its whole amount before the jump froze the heading: the frame's other steps'
                      * turn first (0 at dt 1, and when setMoveAngle did not run on this step) */
-                    shape_angle.y += (s16)ship60_shareRest(s_ship60Turn, this, s_ship60TurnAmount, t60::steps() - 1);
+                    if (helm) helm->launched = true;
+                    else shape_angle.y += (s16)ship60_shareRest(s_ship60Turn, this, s_ship60TurnAmount, t60::steps() - 1);
                     current.angle.y = shape_angle.y;
                     speed.y = vy;
                     mPitchOffsetSpeed = 0;

@@ -16,6 +16,7 @@
 #include "true60.h"
 #include "m_Do/m_Do_ext_animation_t60.h"
 #include "d/actor/d_a_player_t60.h"
+#include "d/actor/d_a_player_cut_hybrid.h"
 #include "d/actor/d_a_player_waitturn_t60.h" /* true60: the middle-step entry hold */
 #include "d/actor/d_a_player_slant_t60.h" /* true60: the running lean once a frame */
 #include "d/actor/d_a_player_grabpic_t60.h" /* true60: the carried item's bounce picture */
@@ -27,6 +28,8 @@
 #include "d/actor/d_a_player_neckdmg_t60.h" /* true60: the damage neck eases at the full step */
 #include "d/actor/d_a_player_at_t60.h"
 #include "d/fork_blade.h" // FORK
+#include "d/fork_beam.h" // FORK
+#include "d/actor/fork_lift_wind.h"
 #include "d/actor/d_a_player_maba_t60.h"
 #include "d/actor/d_a_player_hatwind_t60.h"
 #include "d/actor/d_a_player_necktgt_t60.h" /* true60 */
@@ -186,7 +189,7 @@ static inline bool lk_hybridPhysicalCarrier(fopAc_ac_c* carrier) {
     const u32 actor = gabi::ea(carrier);
     const s16 profile = gabi::load<s16>(actor + 0x0E);
     return fork60::lift::stepping(actor) ||
-           ((profile == 0x39 || profile == 0x44 || profile == 0x6F || profile == 0x78 || profile == 0x7B) &&
+           (fork60::lift::physicalProfile(profile) &&
             !t60wc::isWhole(actor) &&
             !t60_held(gabi::load<u32>(actor + 4)));
 }
@@ -879,7 +882,10 @@ void daPy_lk_c::checkLightHit() {
         u32 shield = (u32)LinkItem(this).mpEquippedShieldModel.v; /* mpEquippedShieldModel->getBaseTRMtx() */
         PSMTXMultVecSR(gabi::at<Mtx34>(shield ? shield + 0xC8 : 0),
                        gabi::at<cXyz>(gabi::ea(&l_ms_light_local_vec)) /* l_ms_light_local_vec */, lightVec);
-        if (t60::dt() == 1.0f) {
+        if (fork60::beam::split()) {
+            if (lightHit || fork60::beam::reflecting(mLightCyl,mBsPcId))
+                setResetFlg0(resetFlg0() | 0x200000);
+        } else if (t60::dt() == 1.0f) {
             if (lightHit) {
                 setResetFlg0(resetFlg0() | 0x200000); /* daPyRFlg0_LIGHT_REFLECT */
             } else if (mLightCyl.ChkTgHit() && PSVECDotProduct(&mLightCyl.mGObjTg.mRVec, lightVec) < 0.0f) {
@@ -897,11 +903,18 @@ void daPy_lk_c::checkLightHit() {
             }
         }
         bool atHit = mFanLightCps.ChkAtHit();
+        if (atHit && fork60::beam::split()) {
+            const bool held = t60_held(mBsPcId);
+            atHit = (held || t60::first_step()) &&
+                    fork60::beam::feedback(gabi::ea(&mFanLightCps),mBsPcId,held);
+        }
         bool atHeldOnly = false;
         if (t60::dt() != 1.0f) {
             if (t60::first_step()) {
                 s_lk04FanLightAtHeld = atHit;
-            } else if (!atHit && s_lk04FanLightAtHeld) {
+            } else if (!atHit && s_lk04FanLightAtHeld &&
+                       (!fork60::beam::split() || (s_lk04ReflectAtSet.valid &&
+                        s_lk04ReflectAtSet.stamp+1 == t60_step_counter()))) {
                 atHeldOnly = true; /* the frame's hit: keep the emitter where the first step put it */
             }
         }
@@ -3892,6 +3905,50 @@ static inline void LinkCollision_setStartEnd(dCcD_Cps* collider, const cXyz* sta
     LinkItem_setStartEnd(collider, start, end);
 }
 
+// A carrier can hold Link at dt=1. Only probe the fixed shield pose,
+// using the current light volume, incoming ray and wall, once per Move.
+// Register the light receiver, never another attack or mass submission.
+extern "C" __attribute__((visibility("default"))) void wwhd_fork_held_light() {
+    using namespace fork60::beam;
+    auto* a = static_cast<daPy_lk_c*>(((dComIfG_inf_c*)dComIfGp_get())->play.mpPlayerPtr[0].get());
+    if (!a || a->mProfName != 0xa8 || !t60_held(a->mBsPcId)) return;
+    unsigned key = gabi::ea(&a->mLightCyl)+5;
+    if (stamped(key,a->mBsPcId)) return;
+    mark(key,a->mBsPcId);
+    J3DModel* shield = LinkItem(a).mpEquippedShieldModel;
+    if (!shield || dComIfGs_getSelectEquip(1) != 0x3c || !(a->mLightCyl.mCyl.mRadius > 0.f)) return;
+    probe(a->mLightCyl,a->mBsPcId,[](auto* c) { LinkCollision_setCollider(c); });
+}
+
+// Rebuild from the unoccluded shield pose, so both opening and closing
+// a moving wall before Move affect this step, in either actor order.
+extern "C" __attribute__((visibility("default"))) void wwhd_fork_link_light(unsigned actor, float* normal) {
+    using namespace fork60::beam;
+    auto* a = gabi::at<daPy_lk_c>(actor);
+    J3DModel* shield = LinkItem(a).mpEquippedShieldModel;
+    if (!shield || dComIfGs_getSelectEquip(1) != 0x3c) return;
+    gabi::Local<cXyz> start, end, vec;
+    PSMTXMultVecSR(shield->getBaseTRMtx(), &l_ms_light_local_vec, vec.get());
+    normal[0] = vec->x;
+    normal[1] = vec->y;
+    normal[2] = vec->z;
+    if (!t60::tick30() && t60_held(a->mBsPcId)) {
+        if (!LinkItemApi::checkLight(dComIfGp_ea()+0x5a20, &a->current.pos) &&
+            !reflecting(a->mLightCyl,a->mBsPcId)) return;
+        publish(actor,a->mBsPcId);
+    } else if (!stamped(actor+capsule+(t60::tick30()?5:1),a->mBsPcId)) return;
+    PSMTXMultVec(shield->getBaseTRMtx(), &l_ms_light_local_start, start.get());
+    cXyz_pl(start.get(),end.get(),vec.get());
+    auto& line = LinkCollision(a).mMirLightLinChk;
+    line.Set(start.get(),end.get(),a);
+    if (dComIfG_Bgsp()->LineCross(&line)) {
+        end->copy(line.mLin.mEnd);
+        cXyz_mi(end.get(),vec.get(),start.get());
+    }
+    LinkCollision_setStartEnd(&a->mFanLightCps,start.get(),end.get());
+    a->mFanLightCps.mGObjAt.mVec.copy(*vec.get());
+}
+
 /* 024076CC */
 // HD: grab-wear uses the height field; cut widths are constants and colors are gamma corrected.
 // HD: the damage test includes extra procedures, and the roll trail turns by a constant angle.
@@ -4302,6 +4359,23 @@ void daPy_lk_c::setCollision() {
     bool gustHold = false;
     if (mFanWindTimer != 0 && !lkT60_atStep()) {
         gustHold = true;
+        if (fork60::mode() == 1 && t60::steps() == 2) {
+            // First half of the original capsule. Use a private copy of the
+            // arrow query so the ordinary sweep still owns crash and slope.
+            p94->copy(LinkCollisionCapsule(mFanWindCps).mEnd);
+            const float t = (float)mFanWindTimer / 10.f;
+            const float len = gabi::fmadds(t, 100.f, 100.f) * .5f;
+            const auto& yaw = l_collisionSinCos.m[u16(mFanWindAngleY) >> 3];
+            const auto& pitch = l_collisionSinCos.m[u16(mFanWindAngleX) >> 3];
+            p88->set(p94->x + len * yaw.sin * pitch.cos, p94->y - len * pitch.sin,
+                     p94->z + len * yaw.cos * pitch.cos);
+            gabi::Local<dBgS_LinChk> check;
+            memcpy(static_cast<void*>(check.get()), &LinkCollision(this).mArrowLinChk, sizeof(dBgS_LinChk));
+            check->Set(p94, p88, this);
+            if (dComIfG_Bgsp()->LineCross(check.get())) p88->copy(check->mLin.mEnd);
+            fork60::liftwind::send(this, mFanWindCps, 0, *p94, *p88,
+                                   gabi::fmadds(1.f - t, 230.f, 70.f));
+        }
     } else if (mFanWindTimer != 0) { /* mFanWindTimer */
         p94->copy(LinkCollisionCapsule(mFanWindCps).mEnd);
         f32 t = (f32)mFanWindTimer / 10.0f;
@@ -4401,6 +4475,12 @@ void daPy_lk_c::setCollision() {
         LinkCollision_anmSetFrame(LinkCollision(this).mpYuchw00Brk, f);
     } else if (!lkT60_atStep() && LinkCollision(this).mpYbafo00Btk.mFrameCtrl.mFrame < 5.0f) {
         gustHold = true; /* true60: the crash's short gust, on the frame's tick30 step (above) */
+        if (fork60::mode() == 1 && t60::steps() == 2 && LinkCollision(this).mpYbafo00Model) {
+            auto* m = LinkCollision(this).mpYbafo00Model->getBaseTRMtx();
+            p94->set(m->m[0][3], m->m[1][3], m->m[2][3]);
+            p88->set(p94->x, p94->y + 10.f, p94->z);
+            fork60::liftwind::send(this, mFanWindCps, 0, *p94, *p88, 120.f);
+        }
     } else if (LinkCollision(this).mpYbafo00Btk.mFrameCtrl.mFrame < 5.0f) {
         J3DModel* m = LinkCollision(this).mpYbafo00Model;
         Mtx34* mtx = m != nullptr ? m->getBaseTRMtx() : nullptr;
@@ -4430,6 +4510,7 @@ void daPy_lk_c::setCollision() {
          * capsule (frame-constant: the gust's timer counts on the frame's step) is registered for the frame's tick30
          * collision Move only (registered on every step a converted target was pushed N times a frame) */
         if (lkT60_atStep()) {
+            fork60::liftwind::send(this, mFanWindCps, 0, *p94, *p88, radius);
             LinkCollision_setCollider(&mFanWindCps);
             LinkCollision_setMass(&mFanWindCps);
         }
@@ -4455,6 +4536,7 @@ void daPy_lk_c::setCollision() {
             sph->mSph.SetC(&current.pos);
         }
         /* true60 (the one-sweep-per-frame attack rule scope): the gust sphere, once per 30 Hz frame at the frame-end position */
+        fork60::liftwind::send(this, *sph, 1, sph->mSph.mCenter, sph->mSph.mCenter, sph->mSph.mRadius);
         if (lkT60_atStep()) {
             LinkCollision_setCollider(sph);
             LinkCollision_setMass(sph);
@@ -4492,6 +4574,9 @@ void daPy_lk_c::setCollision() {
         u32 v2 = LinkCollisionWord(lv->z);
         lcps->mObjAt.mSPrm = f0 | 1; /* OnAtSetBit */
         LinkCollisionWord(lcps->mGObjAt.mVec.z, v2);
+        // FORK: expose the clipped capsule to light switches without
+        // registering a second attack against enemies or clearing feedback.
+        if (hybridLink::split()) fork60::beam::publish(gabi::ea(this), mBsPcId);
         /* true60 (the one-sweep-per-frame attack rule scope: every Link volume that hits something): the Mirror Shield's reflected beam,
          * once per 30 Hz frame at the frame-end beam (its LIGHT_REFLECT flag is held over the frame, the mixed-pair hit-flag rule) */
         if (lkT60_atStep()) {
@@ -4819,7 +4904,8 @@ BOOL daPy_lk_c::execute() {
     /* true60 (the first-step AI-timer rule for Link): the combo window counts on the frame's first step, before the procedure, as in
      * the 30 Hz update (a window set by a procedure later in the frame is first counted on the next frame's first step;
      * on the tick30 step it lost a frame whenever the set came before the frame's last step) */
-    if (lk_t60FirstExec()) { /* FORK: held Link executes only on the final step at dt 1. */
+    static hybridLink::cut::Combo combo{};
+    if (combo.count(this, lk_t60FirstExec())) {
         s16 t = mCutComboTimer; /* mCutComboTimer */
         if (t > 0) {
             mCutComboTimer = (s16)(t - 1);
@@ -4836,7 +4922,8 @@ BOOL daPy_lk_c::execute() {
     lkT60Maba::body_start(); /* true60 (d_a_player_maba_t60.h kKeyB): the body's calls match the tick30 body's */
     const bool freshLanding = liveTerrain && lkT60Bg::midpoint.landing && mAcch.ChkGroundHit() &&
                               mCurProc == lkT60Bg::midpoint.proc && hybridLink::ordinary(this);
-    if (lk_t60FirstExec() || freshLanding || !((s_lkT60ProcHold.valid && s_lkT60ProcHold.tag == lkT60_frameTag() &&
+    const bool cutting = hybridLink::cut::active(this);
+    if (lk_t60FirstExec() || freshLanding || cutting || !((s_lkT60ProcHold.valid && s_lkT60ProcHold.tag == lkT60_frameTag() &&
                                 s_lkT60ProcHold.proc == (s32)mCurProc) ||
                                lkT60_midHeld((s32)mCurProc, lkT60_frameTag()))) { /* held: entered on the first step
                                                                                    * (or a middle step) */
@@ -4859,7 +4946,16 @@ BOOL daPy_lk_c::execute() {
         lkT60RootMode_held(mRootMoveMode); /* true60: the held body's root mode */
         lkT60ShipRide_held(this); /* true60: a held ship body still rides the ship */
         mResetFlg0 = mResetFlg0 | lkT60AtHold::held(lkT60_frameTag(), mCurProc); /* true60 */
+        // FORK: a fresh sword command still gets the normal button checks
+        // on entry to locomotion. Don't repeat its movement or turn.
+        if (hybridLink::split() && hybridLink::walking(mCurProc) && hybridLink::ordinary(this) &&
+            (mEquipItem == 0x100 || mEquipItem == LinkItemConstants::daPyItem_SWORD_e) &&
+            (mItemTrigger & 2) && !dComIfGp_event_runCheck()) {
+            checkNextActionFromButton();
+        }
     }
+    if (!cutting && !t60::first_step() && hybridLink::cut::active(this))
+        hybridLink::remainder.begin(this);
     forkTactNote(mResetFlg0, mCurProc); /* FORK */
     /* true60 (positional flush, d_a_player_maba_t60.h): the first step marks the body's end; the tick30 step makes the
      * body's unmatched noted draws here (inits: where the procedure called them) */
@@ -5410,6 +5506,7 @@ ext 023FB8A0 void daPy_lk_c::setShieldGuard()
 ext 023FF47C void daPy_lk_c::setStepsOffset()
 ext 023FBC7C BOOL daPy_lk_c::checkAtHitEnemy(dCcD_GObjInf*)
 ext 023FB230 void daPy_lk_c::checkItemAction()
+ext 023EFF20 BOOL daPy_lk_c::checkNextActionFromButton()
 ext 023DCC90 void daPy_lk_c::setActorPointer()
 ext 023FA578 BOOL daPy_lk_c::changeDamageProc()
 ext 023FBCEC void daPy_lk_c::playTextureAnime()

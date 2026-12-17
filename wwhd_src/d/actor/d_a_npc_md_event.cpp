@@ -7,6 +7,7 @@
  * cking.rpx. "HD:" marks where WWHD's code differs from the GameCube source.
  */
 #include "d/actor/d_a_npc_md_event.h"
+#include "d/actor/fork_companion_input.h"
 using namespace MdEvent;
 static TurnTargetWords turnTarget;
 static Mtx34 mtxStack;
@@ -169,6 +170,7 @@ s16 daNpc_Md_c::getStickAngY(int param_1) {
     if (param_1) {
         return (s16)(CPad_GET_STICK_ANGLE(0) + 0x8000);
     }
+    if (const auto* cmd = hybridCompanion::input(this)) return cmd->angle;
     u32 cam = (u32)play()->mpCamera; /* dComIfGp_getCamera(0) */
     s32 stick = CPad_GET_STICK_ANGLE(0) + 0x8000;
     return (s16)(stick + dCam_getControledAngleY(cam));
@@ -205,7 +207,7 @@ int daNpc_Md_c::calcStickPos(s16 param_1, cXyz* param_2) {
 
 /* 0228E804 */
 BOOL daNpc_Md_c::flyCheck() {
-    if (!CPad_CHECK_TRIG_A(0)) {
+    if (!hybridCompanion::pressed(this, CPad_CHECK_TRIG_A(0))) {
         return FALSE;
     }
     gabi::Local<ProcFunc_l> fn;
@@ -220,7 +222,7 @@ BOOL daNpc_Md_c::flyCheck() {
 
 /* 0228E8AC */
 BOOL daNpc_Md_c::mirrorCancelCheck() {
-    return CPad_CHECK_TRIG_B(0) ? TRUE : FALSE;
+    return hybridCompanion::pressed(this, CPad_CHECK_TRIG_B(0), true) ? TRUE : FALSE;
 }
 
 /* 0228C1B4 */

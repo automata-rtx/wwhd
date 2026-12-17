@@ -12,6 +12,13 @@
  * tick30 step only; daSt_Draw writes no logic state. daSt_Create's execute run is the original at dt 1 (createBegin / createEnd).
  * Never held. dt 1: the original. Negative control: T60C_NEGCTRL runs the execute on every step at dt. */
 #pragma once
+// Hybrid exception: d_a_st_hybrid.h splits intact-body travel and terrain
+// and submits eligible blade targets. Keep this whole guard for the model,
+// timers, RNG and one damage reader. Test both phases with hybrid_stalfos.ps1.
+// Splitting cc_set wholesale would repeat the alternating weapon shapes.
+// Check sustained spins against a shield before splitting weapon delivery.
+// Detached parts have their own velocities and reassembly ownership. Check
+// head impact, pickup and one death switch before advancing those twice.
 #include "d/t60_objw.h"
 
 struct st_class;

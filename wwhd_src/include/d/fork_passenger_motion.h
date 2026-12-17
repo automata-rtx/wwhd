@@ -43,8 +43,9 @@ struct Motion {
         if (!actor || !bg || !bg->pm_base || (bg->m_flags & 0x81) != 1)
             return false;
         const s16 profile = gabi::load<s16>(actor + 0x0E);
-        if (profile != 0x39 && profile != 0x44 && profile != 0x6F &&
-            profile != 0x78 && profile != 0x7B && !lift::supported(actor))
+        // Mflft / Klft use Trans. Ilift uses TypicalRotY. All three
+        // publish a physical mesh before the original decision boundary.
+        if (!lift::physicalProfile(profile) && !lift::supported(actor))
             return false;
         // Only the three rigid correction routines in d_bg_s. In particular,
         // a deforming background cannot be recovered from a matrix.

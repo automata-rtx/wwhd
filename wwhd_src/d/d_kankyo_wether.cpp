@@ -2,6 +2,7 @@
 // Verified wind/weather controls, packet geometry, rendering and GHS lifetimes.
 // HD: explicit render resources and double-buffered geometry extend the GC packets.
 #include "d/d_kankyo_wether.h"
+#include "d/fork_hybrid.h"
 #include "sead/ElementAt.h"
 #include "port_native_draw.h"
 #include "port_hooks.h"
@@ -2673,6 +2674,57 @@ void dKankyo_snow_Packet::renderParticles(u32 count, u32 blendStart) {
     }
     weatherApplyRenderState(gabi::ea(&weatherDefaultRenderState));
 }
+// FORK: Two exponential chases can cross a min/max clamp between samples.
+// Keep the engine's half step live for the ship and the unmodified full
+// step for an uninterrupted interval. A new command or writer wins.
+struct ForkWindSegment {
+    u32 addr, stamp;
+    float target, damping, limit, minimum, start, middle, end;
+};
+static inline ForkWindSegment& forkWindAxis(unsigned axis) {
+    static ForkWindSegment segments[4]{};
+    return segments[axis];
+}
+
+// A smooth wind ramp is one continuous command. Derive sail acceleration
+// from the same boundary as the original order. If wind runs first, the
+// ship chases this interval's end. If it runs last, use the starting wind.
+// External writes and new commands remain visible at the next sample.
+extern "C" __attribute__((visibility("default"))) float wwhd_fork_sail_wind(unsigned axis, float sample) {
+    const auto& s = forkWindAxis(axis);
+    const bool first = t60::first_step();
+    if (!s.addr || sample != s.middle || t60_step_counter() - s.stamp != (first ? 0u : 1u))
+        return sample;
+    return first ? s.end : s.start;
+}
+
+static inline void forkWindChase(unsigned axis, u32 addr, float target, float damping, float limit, float minimum) {
+    auto& s = forkWindAxis(axis);
+    if (fork60::mode() != 1 || t60::steps() != 2 || t60::dt() != 0.5f) {
+        s.addr = 0;
+        weatherAddCalc(addr, target, damping, limit, minimum);
+        return;
+    }
+    auto& value = *gabi::at<be<f32>>(addr);
+    const float start = value;
+    if (t60::first_step()) {
+        const float dt = t60_set_dt(1.0f);
+        weatherAddCalc(addr, target, damping, limit, minimum);
+        t60_set_dt(dt);
+        const float end = value;
+        value = start;
+        weatherAddCalc(addr, target, damping, limit, minimum);
+        s = {addr, t60_step_counter(), target, damping, limit, minimum, start, value, end};
+        return;
+    }
+    if (s.addr == addr && t60_step_counter() - s.stamp == 1u && start == s.middle &&
+        s.target == target && s.damping == damping && s.limit == limit && s.minimum == minimum)
+        value = s.end;
+    else
+        weatherAddCalc(addr, target, damping, limit, minimum);
+    s.addr = 0;
+}
+
 /* 0257D398 */
 static void dKyw_wind_set() {
 
@@ -2758,13 +2810,13 @@ static void dKyw_wind_set() {
         float damping = static_cast<float>(weatherWindDamping.value),
               minimum = static_cast<float>(weatherWindMinimumStep.value),
               step = static_cast<float>(weatherWindDirectionStep.value);
-        weatherAddCalc(environment() + 0x9FC, x, damping, step, minimum);
-        weatherAddCalc(environment() + 0xA00, y, damping, step, minimum);
-        weatherAddCalc(environment() + 0xA04, z, damping, step, minimum);
+        forkWindChase(0, environment() + 0x9FC, x, damping, step, minimum);
+        forkWindChase(1, environment() + 0xA00, y, damping, step, minimum);
+        forkWindChase(2, environment() + 0xA04, z, damping, step, minimum);
         env = dKy_getWeatherEnvlight();
         float maxStep = static_cast<float>(weatherOne.value),
               cutoff = static_cast<float>(weatherWindPowerMinimumStep.value);
-        weatherAddCalc(gabi::ea(env) + 0xA18, power, damping, maxStep, cutoff);
+        forkWindChase(3, gabi::ea(env) + 0xA18, power, damping, maxStep, cutoff);
     }
 }
 /* 0257C5B0 */

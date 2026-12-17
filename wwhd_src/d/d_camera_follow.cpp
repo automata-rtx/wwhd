@@ -12,6 +12,7 @@
 #include "d/d_camera_run_t60.h"
 #include "d/d_camera_follow_t60.h"
 #include "d/d_camera_engine_t60.h"
+#include "d/d_camera_hybrid.h"
 namespace camera_follow {
 static MatrixPointer followMatrix;
 static GuestByte cb1FlyingFlag;
@@ -77,11 +78,12 @@ static void camLinChk_dt_follow(dBgS_LinChk* o) {
 /* line check from start to mViewCache.mCenter; on a hit the centre is put on the wall, pushed out
  * along the wall normal (HD: only when the plane exists) */
 /* inlined into dCamera_c::followCamera */
-static void followWallCheck(dCamera_c* c, cXyz* start) {
+static bool followWallCheck(dCamera_c* c, cXyz* start) {
     dBgS_LinChk lc;
     dBgS_LinChk* o = &lc;
     camLinChk_ct_follow(o);
-    if (c->lineBGCheck(start, &c->mViewCache.mCenter, (u8*)&lc, 0x7F)) {
+    const bool hit = c->lineBGCheck(start, &c->mViewCache.mCenter, (u8*)&lc, 0x7F);
+    if (hit) {
         dBgS* bgs = dComIfG_Bgsp();
         cM3dGPla* plane =
             cameraFollowGetTriPla(bgs, (u32)o->mBgIndex, (u32)o->mPolyIndex); /* GetTriPla */
@@ -91,7 +93,26 @@ static void followWallCheck(dCamera_c* c, cXyz* start) {
                      &c->mViewCache.mCenter); /* += mNormal */
     }
     camLinChk_dt_follow(o);
+    return hit;
 }
+
+// The centre chase is affine. A wall displacement at half time survives
+// the remaining half by sqrt(1-r). Apply only that displacement before
+// the fresh line check. The free chase retains its single rounded add.
+struct FollowContact {
+    hybridCamera::Sample hit;
+    f32 x, y, z;
+    void resume(dCamera_c* c, const cXyz& ratio) {
+        if (!hybridCamera::pair() || !t60::tick30() || !hit.matches(c, nullptr)) return;
+        hit.valid = false;
+        cXyz& centre = c->mViewCache.mCenter;
+        centre.x += x * (1 - t60_ratio(ratio.x, .5f));
+        centre.y += y * (1 - t60_ratio(ratio.y, .5f));
+        centre.z += z * (1 - t60_ratio(ratio.z, .5f));
+    }
+};
+static camera_key_t60::PerCam<FollowContact> s_followContact;
+static camera_key_t60::PerCam<hybridCamera::Centre> s_followGoal;
 
 /* turn ratio from the stick angle (no turn-behind sequence running) */
 static inline f32 followStickTurn(dCamera_c* c, cSAngle_l* rel) {
@@ -677,7 +698,12 @@ bool dCamera_c::followCamera(s32 style) {
         }
     }
     cXyz_mi(&tgt, &d, &mViewCache.mCenter);
-    if (t60::dt() != 1.0f) { /* true60: the centre's per-axis ratios per step */
+    if (hybridCamera::pair()) {
+        s_followGoal().track(this, nullptr, tgt, d, mul.x, mul.y);
+        mul.x = fr(mul.x);
+        mul.y = fr(mul.y);
+        mul.z = fr(mul.z);
+    } else if (t60::dt() != 1.0f) { /* true60: the centre's per-axis ratios per step */
         /* true60, the speed-ramp position-gap rule (2) (camChaseLead, 2026-11-19 11:00; irol pair, first split A frame 3558):
          * with the free-turn factor 0 the yaw is the eye's own angle about the moved centre (g484.mU), an integer
          * direction; the centre's lag behind a moving Link decides when it crosses a read-back quantum (A's eye lags the
@@ -706,7 +732,19 @@ bool dCamera_c::followCamera(s32 style) {
         } else {
             a.y = a.y - 15.0f;
         }
-        followWallCheck(this, &a);
+        if (hybridCamera::pair() && mCurModeTimer && mCurStyleTimer) {
+            FollowContact& contact = s_followContact();
+            contact.resume(this, mul);
+            const f32 x = mViewCache.mCenter.x, y = mViewCache.mCenter.y, z = mViewCache.mCenter.z;
+            if (followWallCheck(this, &a) && t60::first_step()) {
+                contact.hit.record(this, nullptr);
+                contact.x = mViewCache.mCenter.x - x;
+                contact.y = mViewCache.mCenter.y - y;
+                contact.z = mViewCache.mCenter.z - z;
+            }
+        } else {
+            followWallCheck(this, &a);
+        }
     }
     cSGlobe_l g484;
     {

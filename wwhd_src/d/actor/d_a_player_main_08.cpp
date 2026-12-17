@@ -6,9 +6,10 @@
 #include "d/actor/d_a_player_main_08.h"
 #include "d/actor/d_a_player_anm_t60.h"
 #include "d/actor/d_a_player_cutend_t60.h" /* true60 */
+#include "d/actor/d_a_player_cut_hybrid.h"
 #include "d/actor/d_a_player_t60.h"
 #include "d/actor/d_a_player_weaponthrow_t60.h"
-#include "d/actor/d_a_player_hybrid.h" /* FORK */
+#include "d/actor/d_a_player_terrain_hybrid.h" /* FORK */
 #include "true60.h"
 
 /* true60 (the 30 Hz timer rule, the first-step AI-timer rule order: count and decide on the frame's FIRST
@@ -407,7 +408,11 @@ static inline void lk_cutKick(daPy_lk_c* self, J3DFrameCtrl* frameCtrl, f32 pass
 }
 /* the attack window: the swing sound once, onResetFlg0(daPyRFlg0_UNK2) */
 static inline void lk_cutAt(daPy_lk_c* self, J3DFrameCtrl* frameCtrl, f32 start, f32 end) {
-    if (frameCtrl->getFrame() >= start && frameCtrl->getFrame() < end) {
+    static hybridLink::cut::Window window{};
+    const bool beforeEnd = hybridLink::cut::active(self)
+        ? window.open(self, frameCtrl->getFrame(), frameCtrl->getRate(), end)
+        : frameCtrl->getFrame() < end;
+    if (frameCtrl->getFrame() >= start && beforeEnd) {
         if (!(self->mNoResetFlg0 & 0x40) /* !checkNoResetFlg0(daPyFlg0_CUT_AT_FLG) */) {
             self->setResetFlg0(self->resetFlg0() | 1);
             self->seStartSwordCut(Link08::JA_SE_LK_SW_KAZEKIRI_S);
@@ -416,24 +421,50 @@ static inline void lk_cutAt(daPy_lk_c* self, J3DFrameCtrl* frameCtrl, f32 start,
     }
 }
 
+// FORK: a successful exit can restart the same cut. Preserve the movement
+// already spent even when the procedure number doesn't change.
+static inline BOOL lk_cutExit(daPy_lk_c* self, int noStick, bool live) {
+    const BOOL changed = Link08_checkNextMode(self, noStick);
+    if (live && changed && !t60::first_step()) hybridLink::remainder.begin(self);
+    return changed;
+}
+
+static inline void lk_cutImpulse(daPy_lk_c* self, J3DFrameCtrl* fc, f32 calcMax,
+                                 f32 passFrame = 0, f32 kickAdd = 0) {
+    static hybridLink::cut::Impulse impulse{};
+    if (!impulse.due(self)) return;
+    // checkPass looks one native play ahead of the completed play. Only
+    // the movement impulse uses that lookahead, never attack or recovery.
+    const f32 rate = fc->getRate();
+    const f32 frame = fc->getFrame() + rate * 0.5f;
+    const f32 speed = self->mNormalSpeed;
+    if (kickAdd && frame <= passFrame && passFrame < frame + rate)
+        self->mNormalSpeed = gabi::fmadds(std::fabs((f32)self->speedF), 0.2f, kickAdd);
+    const f32 dt = t60_set_dt(1.0f);
+    cLib_addCalc(&self->mNormalSpeed, 0.0f, 0.7f, calcMax, 0.5f);
+    t60_set_dt(dt);
+    if (!t60::first_step() && self->mNormalSpeed != speed) hybridLink::remainder.begin(self);
+}
+
 /* the common body of procCutA/F/R/L (GameCube: four copies with their own HIO block; HD: HIO
  * folded) */
 static inline BOOL lk_procCutCommon(daPy_lk_c* self, J3DFrameCtrl* frameCtrl, u8 direction,
                                     u8 nextCut, f32 endFrame, f32 passFrame, f32 kickAdd,
                                     f32 atStart, f32 atEnd, f32 calcMax, u16 reverseAnm) {
     self->mCutComboTimer = 2;
-    if (lkT60_endRate(frameCtrl) < 0.01f) {
+    const bool live = hybridLink::cut::active(self);
+    if ((live ? frameCtrl->getRate() : lkT60_endRate(frameCtrl)) < 0.01f) {
         self->mNormalSpeed = 0.0f;
         self->mDirection = direction;
-        Link08_checkNextMode(self, 0);
+        lk_cutExit(self, 0, live);
         return TRUE;
     }
-    if (lkT60_cutEndFrame(frameCtrl) > endFrame) { /* true60: the frame-end frame */
+    if ((live ? frameCtrl->getFrame() : lkT60_cutEndFrame(frameCtrl)) > endFrame) {
         f32 speed = self->mNormalSpeed;
         u8 dir = self->mDirection;
         self->mNormalSpeed = 0.0f;
         self->mDirection = direction;
-        if (Link08_checkNextMode(self, 1)) {
+        if (lk_cutExit(self, 1, live)) {
             return TRUE;
         }
         self->mDirection = dir;
@@ -457,9 +488,10 @@ static inline BOOL lk_procCutCommon(daPy_lk_c* self, J3DFrameCtrl* frameCtrl, u8
         cLib_addCalcAngleS(&self->shape_angle.y, self->mProcVar2, 30, 0x3CDF, 0x1F40);
     }
     self->current.angle.y = self->shape_angle.y;
-    lk_cutKick(self, frameCtrl, passFrame, kickAdd);
+    if (live) lk_cutImpulse(self, frameCtrl, calcMax, passFrame, kickAdd);
+    else lk_cutKick(self, frameCtrl, passFrame, kickAdd);
     lk_cutAt(self, frameCtrl, atStart, atEnd);
-    LKT60_CHASE_S(0, &self->mNormalSpeed, &self->mCurProc, cLib_addCalc(&self->mNormalSpeed, 0.0f, 0.7f, calcMax, 0.5f)); /* true60: frame-exact */
+    if (!live) LKT60_CHASE_S(0, &self->mNormalSpeed, &self->mCurProc, cLib_addCalc(&self->mNormalSpeed, 0.0f, 0.7f, calcMax, 0.5f)); /* true60: frame-exact */
     return TRUE;
 }
 /* swordButton() && m34C5 == 0: on/offNoResetFlg0(daPyFlg0_UNK4) */
@@ -563,15 +595,16 @@ BOOL daPy_lk_c::procCutEB() {
 static inline BOOL lk_procCutExA(daPy_lk_c* self, J3DFrameCtrl* frameCtrl, s16 mCutComboTimer, f32 endFrame,
                                  f32 passFrame, u8 nextCut, f32 atStart, f32 atEnd) {
     self->mCutComboTimer = mCutComboTimer;
-    if (lkT60_endRate(frameCtrl) < 0.01f) {
+    const bool live = hybridLink::cut::active(self);
+    if ((live ? frameCtrl->getRate() : lkT60_endRate(frameCtrl)) < 0.01f) {
         self->mNormalSpeed = 0.0f;
-        Link08_checkNextMode(self, 0);
+        lk_cutExit(self, 0, live);
         return TRUE;
     }
-    if (lkT60_cutEndFrame(frameCtrl) > endFrame) { /* true60: the frame-end frame */
+    if ((live ? frameCtrl->getFrame() : lkT60_cutEndFrame(frameCtrl)) > endFrame) {
         f32 speed = self->mNormalSpeed;
         self->mNormalSpeed = 0.0f;
-        if (Link08_checkNextMode(self, 1)) {
+        if (lk_cutExit(self, 1, live)) {
             return TRUE;
         }
         self->mNormalSpeed = speed;
@@ -594,7 +627,8 @@ static inline BOOL lk_procCutExA(daPy_lk_c* self, J3DFrameCtrl* frameCtrl, s16 m
     }
     lk_cutAt(self, frameCtrl, atStart, atEnd);
     self->mRootMoveMode = 1;
-    LKT60_CHASE_S(2, &self->mNormalSpeed, &self->mCurProc, cLib_addCalc(&self->mNormalSpeed, 0.0f, 0.7f, 4.0f, 0.5f)); /* true60: frame-exact */
+    if (live) lk_cutImpulse(self, frameCtrl, 4.0f);
+    else LKT60_CHASE_S(2, &self->mNormalSpeed, &self->mCurProc, cLib_addCalc(&self->mNormalSpeed, 0.0f, 0.7f, 4.0f, 0.5f)); /* true60: frame-exact */
     return TRUE;
 }
 
@@ -688,12 +722,19 @@ BOOL daPy_lk_c::procCutExMJ() {
     }
     Link08_setSpecialBattle(this, 1);
     if (lk_checkParry(this)) {
+        if (hybridLink::split() && !t60::first_step()) {
+            const s32 before = mCurProc;
+            const BOOL changed = Link08_changeSpecialBattle(this);
+            // Only an actual procedure change replaces this half's XZ move.
+            if (changed && mCurProc != before) hybridLink::remainder.begin(this);
+            return changed;
+        }
         return Link08_changeSpecialBattle(this);
     }
     if (mCutComboCount != 0 && ((mItemTrigger & 2) && m34C5 != 5)) {
         m34C5 = 30;
     }
-    if (hybridLink::battleThreshold(speed.y < -gravity)) {
+    if (hybridLink::battleThreshold(this, speed.y < -gravity)) {
         gravity = -1.7f;
     }
     Link08_setFallVoice(this);
