@@ -19,6 +19,7 @@
 #include "d/actor/d_a_player_movecos_t60.h"
 #include "d/actor/d_a_player_heading_t60.h"
 #include "d/actor/d_a_player_frontwall_t60.h"
+#include "d/actor/d_a_player_contact_hybrid.h"
 #include "d/d_com_lib_game.h"
 #include "d/t60_draw_words.h"
 
@@ -2031,7 +2032,14 @@ BOOL daPy_lk_c::changeFrontWallTypeProc() {
     f32 st = mStickDistance;
     u32 modeFlg = mModeFlg;
     s16 previousWallDelay = mFrontWallTimer;
-    if (lkT60_frontWallHeld(modeFlg & player04b::ModeFlg_MIDAIR)) /* true60: ground decisions once a frame */
+    // Types 3..5 are immediate climb/ladder contacts. A checked wall
+    // can disappear before the next timer tick. Leave delayed catches
+    // and jumps on their existing clock, including the release reset.
+    if (lkT60_frontWallHeld(modeFlg & player04b::ModeFlg_MIDAIR) &&
+        !(hybridLink::split() && !mDemo.mDemoType && mAcch.ChkWallHit() &&
+          st > 0.05f && mFrontWallType >= 3 && mFrontWallType <= 5 &&
+          wwhd_t60_latch_pending(hybridLink::wallStepKey, t60_step_counter()) &&
+          !(noResetFlg1() & daPyFlg1_VINE_CATCH)))
         return FALSE;
     mFrontWallTimer = 0;
     u32 midair = modeFlg & player04b::ModeFlg_MIDAIR;

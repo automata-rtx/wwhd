@@ -4,6 +4,8 @@
  */
 #include "d/d_grass.h"
 #include "d/d_grass_t60.h"
+#include "d/fork_grass.h"
+#include "d/d_cc_mass_s.h"
 #include "port_native_draw.h"
 #include "port_hooks.h"
 using namespace GrassHD;
@@ -400,6 +402,7 @@ void GrassHD::dGrass_data_c::WorkAt(u32 actor, u32 mode, s32 room, u32 hit) {
     }
 }
 
+static void grass60_recover_between(u32 packet, u32 data);
 /* 0254AA3C */
 void GrassHD::dGrass_data_c::hitCheck(s32 room) {
     u32 self = gabi::ea(this);
@@ -409,14 +412,42 @@ void GrassHD::dGrass_data_c::hitCheck(s32 room) {
     GrassHD::SDK::HitInfo_construct(hit.get());
     u32 play = GrassHD::SDK::dComIfGp_get();
     u32 result = GrassHD::SDK::dCcMassS_Mng__Chk(play + 0x4EF8, self + 4, actor.get(), hit.get());
+    // Chk returns the last actor for both flags. A later body must
+    // neither authorize a filtered attack nor supply its direction.
+    u32 attacker = *actor.get(), pusher = attacker;
+    if (fork60::grass::active() && (result & 3)) {
+        auto* info = at<dCcMassS_HitInf>(hit.a);
+        if (result & 1) attacker = gabi::ea(info->mpAtObj->mStts->mp_actor.get());
+        if (result & 2) pusher = gabi::ea(info->mpCoObj->mStts->mp_actor.get());
+    }
     bool attack = false;
     if (result & 1) {
-        u32 other = (u32)(*actor.get());
+        u32 other = attacker;
         if (other && (s16)(at<Actor>(other)->mProcName) != 0x1C5 &&
             (s16)(at<Actor>(other)->mProcName) != 0x1C6)
             attack = true;
     }
     u32 contact = result & 2;
+    if (fork60::grass::active()) {
+        const u32 packet = at<Play>(play)->mpGrassPacket;
+        const u32 object = hit->mpAtHitObj;
+        const bool noCut = attack && object && (at<CollisionObject>(object)->mAtType & 0x3cc000);
+        bool push = contact != 0;
+        auto& touch = fork60::grass::touch(packet, self);
+        const bool recover = touch.sample(packet, push, attack, noCut, mAnimIdx >= 8);
+        contact = push ? 2 : 0;
+        if (!contact && !attack && !recover) {
+            if (!t60::tick30() && !touch.midRecovery && !(result & 2))
+                grass60_recover_between(packet, self);
+            return;
+        }
+    }
+    // Full recovery and contact effects use design-frame constants.
+    struct Pin {
+        bool mid = fork60::grass::active() && !t60::tick30();
+        f32 dt = mid ? t60_set_dt(1.f) : 1.f;
+        ~Pin() { if (mid) t60_set_dt(dt); }
+    } pin;
     if (!contact && !attack) {
         s32 index = (s8)(mAnimIdx);
         if (index < 8)
@@ -449,9 +480,9 @@ void GrassHD::dGrass_data_c::hitCheck(s32 room) {
         if (!(u32)(*actor.get()))
             GrassHD::SDK::JUTAssertion__getSDevice(Data::hitAssertFile, 0x80F, Data::hitAssertCondition);
         if (contact)
-            GrassHD::SDK::dGrass_data_c__WorkCo(self, (u32)(*actor.get()), result, room);
+            GrassHD::SDK::dGrass_data_c__WorkCo(self, pusher, result, room);
         if (attack)
-            GrassHD::SDK::dGrass_data_c__WorkAt(self, (u32)(*actor.get()), result, room, hit.get());
+            GrassHD::SDK::dGrass_data_c__WorkAt(self, attacker, result, room, hit.get());
     }
 }
 
@@ -1026,13 +1057,14 @@ void GrassHD::dGrass_packet_c::calc() {
             t60_set_dt(t60PreviousDt);
         return;
     }
-    if (grass60_between()) {
+    if (grass60_between() && !fork60::grass::active()) {
         for (; data; data = (u32)(at<dGrass_data_c>(data)->mpNextData))
             if (!((u8)(at<dGrass_data_c>(data)->mInitFlags) & 2) && (s8)(at<dGrass_data_c>(data)->mAnimIdx) >= 0)
                 grass60_recover_between(gabi::ea(this), data);
         return;
     }
-    *at<be<u8>>(Data::cutSoundFlag) = 0;
+    if (fork60::grass::resetSound(gabi::ea(this)))
+        *at<be<u8>>(Data::cutSoundFlag) = 0;
     u32 play = GrassHD::SDK::dComIfGp_get(), attribute = play + 0x26A4, mass = play + 0x4EF8;
     GrassHD::SDK::cM3dGCyl__SetR(play + 0x5008, (f32)(*at<be<f32>>(Data::bendRadius)));
     GrassHD::SDK::cM3dGCyl__SetH(mass + 0x110, (f32)(*at<be<f32>>(Data::massHeight)));
@@ -1153,6 +1185,7 @@ void GrassHD::dGrass_packet_c::update() {
 
 /* 0254D19C */
 void GrassHD::dGrass_packet_c::setData(u32 data, u32 index, u32 pos, u32 room, u32 item) {
+    if (fork60::grass::active()) fork60::grass::touch(gabi::ea(this), data) = {};
 
     bool immediate = GrassHD::SDK::fopOvlpM_IsPeek() != 0;
     f32 height;

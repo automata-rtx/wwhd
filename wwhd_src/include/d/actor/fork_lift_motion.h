@@ -34,7 +34,8 @@ inline float chase(float x, float target, float amount) {
     const float next = x > target ? x - amount : x + amount;
     return (x > target ? next > target : next < target) ? next : target;
 }
-inline float liftEnd(float y, float home, float distance, float speed, bool up) {
+inline float liftEnd(float y, float home, float distance, float speed, bool up, float t = 1.f) {
+    const float initial = speed;
     const float height = y - home;
     if (height < 50.f)
         speed = up ? chase(speed, 10.f, .3f) : chase(speed, 2.f, 1.2f);
@@ -42,7 +43,13 @@ inline float liftEnd(float y, float home, float distance, float speed, bool up) 
         speed = 10.f;
     else
         speed = up ? chase(speed, 2.f, 1.2f) : chase(speed, 10.f, .3f);
-    return chase(y, up ? home + distance : home, speed);
+    // The ramps chase speed before position. The middle section sets a
+    // constant speed immediately. Clip the travelled distance at the stop
+    // *after* sampling, so arriving early leaves the platform at rest.
+    const bool ramp = height < 50.f || height >= distance - 50.f;
+    const float travel = t == 1.f ? speed : !ramp ? speed * t :
+        initial * t + (speed - initial) * (t * (t + 1.f) * .5f);
+    return chase(y, up ? home + distance : home, travel);
 }
 
 inline bool normalPath(int type, int smooth, int sw, int path) {

@@ -7,7 +7,7 @@
  * cking.rpx. "HD:" marks where WWHD's code differs from the GameCube source.
  */
 #include "d/actor/d_a_npc_mk.h"
-#include "d/actor/fork_npc.h"
+#include "d/actor/fork_npc_steering.h"
 #include "d/t60_npc.h" /* true60: the NPC form, the whole frame on the tick30 step (the whole-frame form rule) */
 
 const gc_tu_data gc_tu = {
@@ -1525,7 +1525,26 @@ BOOL daNpc_Mk_c::_execute() {
         if (hybridNpc::midpoint() && !gabi::load<u8>(dComIfGp_ea() + 0x5292) &&
             mActionStatus == ACTION_ONGOING && (mState == STATE_VISIT || mState == STATE_RUNAWAY) &&
             !(mFlags & 0x51) && (mAnmIdx == 4 || mAnmIdx == 5))
-            hybridNpc::advance(this);
+            hybridNpc::previewSteering(this, [](daNpc_Mk_c* a) {
+                if (a->mState == STATE_RUNAWAY) {
+                    // A reversal, stop or catch runs runawayInit (including
+                    // RNG, sound or a jump). Only split continuing runs.
+                    auto& mk = a->mMkStatic;
+                    if (a->mAnmIdx != 5 || (mk.m0 != 1 && mk.m0 != 2 && mk.m0 != 5) ||
+                        mk.runAwayProc(a, &a->mPathRun, &a->mCyl, &a->mTargetAngleY) != mk.m0)
+                        return false;
+                    cLib_chaseF(&a->speedF, mk.getSpeedF(15.0f, 18.0f), 2.8f);
+                    return true;
+                }
+                // visitInit can reset speed, animation and the path cursor.
+                const u8 mode = a->mVisitMode;
+                if (!((mode >= VISIT_WALK_PATH && mode <= VISIT_REACHED_LINK) ||
+                      mode == VISIT_WALK_PATH_FAST || mode == VISIT_WALK_PATH_IGNORE_LINK) ||
+                    a->nextVisitMode() != mode) return false;
+                a->visitProc();
+                return hybridNpc::visitSpeed(a, a->mAnmIdx == 4 ? 2.5f :
+                                               mode == VISIT_REACHED_LINK ? 9.0f : 12.0f);
+            });
         return TRUE;
     }
     const auto* walk = hybridNpc::decide(this);

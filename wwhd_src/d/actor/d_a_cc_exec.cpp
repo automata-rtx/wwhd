@@ -1,6 +1,7 @@
 /** ChuChu execution and inlined actions, following tww with verified HD behaviour. */
 #include "d/actor/d_a_cc_exec.h"
 #include "d/actor/d_a_cc_t60.h"
+#include "d/actor/fork_enemy_attack.h"
 #include "d/fork_contact.h"
 #include "d/actor/d_a_cc_easefe_t60.h" /* true60 */
 #include "f_pc/f_pc_t60_frame_start.h" /* true60: t60_fs_read (the process-order read rule) */
@@ -24,6 +25,7 @@ namespace {
  * player this holds A's push only because the body Co is registered for the tick30 Move alone
  * (cc_t60_at_mask). */
 struct CcT60Push {
+    u32 process; // FORK: an actor slot can change owners between steps
     u32 frame;
     f32 held[3];
 };
@@ -61,11 +63,14 @@ static void cc_t60_push_step(cc_class* i_this, cXyz* out) {
     u32 a = gabi::ea(i_this), frame = bk_t60_frame_tag();
     auto it = s_ccT60Pushes.find(a);
     bool known = it != s_ccT60Pushes.end() && it->second.frame == frame;
+    const u32 process = fork60::contact::active() ? u32(i_this->mStts.m_apid) : 0;
+    if (fork60::contact::active() && known && it->second.process != process) known = false;
     CcT60Push* e = it != s_ccT60Pushes.end() ? &it->second : &s_ccT60Pushes[a];
     f32 x = cc->x, y = cc->y, z = cc->z;
     bool fresh = x != 0.0f || y != 0.0f || z != 0.0f;
     bool held = known && (e->held[0] != 0.0f || e->held[1] != 0.0f || e->held[2] != 0.0f);
     if (!known || t60::first_step() || (fresh && !held)) {
+        e->process = process;
         e->frame = frame;
         e->held[0] = x, e->held[1] = y, e->held[2] = z;
     }
@@ -126,14 +131,45 @@ static inline bool cc_t60_co_negctrl() {
     return false;
 #endif
 }
+// FORK: airborne attacks and active electric contact. The cylinder is positioned
+// before movement. Save the actual half-pose for the next interval, swap
+// it in for the extra Move and restore the closing pose before dispatch.
+static std::unordered_map<cc_class*, fork60::enemy::Pose> jumpPoses;
+static bool cc_jump_attack(cc_class* i) {
+    if (!fork60::enemy::pair()) return false;
+    const bool jumping = i->mCurrAction == CC_ACTION_ATTACK && i->mMode == 0x21;
+    const bool charged = i->mElectricState != 0;
+    const bool aura = charged && (i->mCurrAction == CC_ACTION_NORMAL || i->mCurrAction == CC_ACTION_ATTACK);
+    if ((!jumping && !aura) || i->mStoneState ||
+        (i->mCyl.mObjAt.mSPrm & 5) != 5) {
+        jumpPoses.erase(i);
+        return false;
+    }
+    auto& p = jumpPoses[i];
+    const unsigned id = i->actor.mBsPcId;
+    // denki_start/end own the attack type and sword response. Never
+    // backdate a new charge to an earlier, uncharged pose (or vice versa).
+    const int kind = charged ? 2 : 0;
+    if (t60::tick30()) {
+        p = {id, t60_step_counter(), kind, i->actor.current.pos.get()};
+    } else {
+        if (!p.fresh(id, kind)) return false;
+        const auto end = i->mCyl.mCyl.mCenter.get();
+        i->mCyl.mCyl.mCenter = p.pos;
+        p = {id, t60_step_counter(), 1, end};
+    }
+    fork60::enemy::mark(i->mCyl);
+    return true;
+}
 static inline void cc_t60_at_mask(cc_class* i) {
+    const bool jump = cc_jump_attack(i);
     if (t60::dt() == 1.0f || t60::tick30())
         return;
     const bool at = (i->mCyl.mObjAt.mSPrm & 1) != 0;
     if (!at && cc_t60_co_negctrl())
         return;
     u32 m = 0;
-    if (at) {
+    if (at && !jump) {
         i->mCyl.OffAtSPrmBit(1);
         m |= 1;
     }
@@ -149,6 +185,9 @@ static inline bool cc_t60_co_masked(cc_class* i) {
     return it != s_ccT60AtMasked.end() && (it->second & 2) != 0;
 }
 static inline void cc_t60_at_restore(cc_class* i) {
+    auto pose = jumpPoses.find(i);
+    if (pose != jumpPoses.end() && pose->second.fresh(i->actor.mBsPcId, 1))
+        i->mCyl.mCyl.mCenter = pose->second.pos;
     auto it = s_ccT60AtMasked.find(gabi::ea(i));
     if (it == s_ccT60AtMasked.end())
         return;
@@ -1575,14 +1614,14 @@ static BOOL daCC_Execute(cc_class* i_this) {
 #endif
     BG_check(i_this);
 #if defined(GABI_GAME_BUILD) && GABI_T60
-    if (fork60::contact::active() && t60::tick30())
+    if (fork60::contact::active() && t60::dt() == .5f)
         fork60::contact::wwhd_fork_contact_clip(gabi::ea(&i_this->mStts),
             a_this->current.pos.x - priorX, a_this->current.pos.z - priorZ);
 #endif
-    if (fork60::contact::midpoint() && i_this->mCurrAction == CC_ACTION_NORMAL &&
-        !i_this->mElectricState && !i_this->mStoneState && cc_t60_co_masked(i_this) &&
-        !(s_ccT60AtMasked[gabi::ea(i_this)] & 1))
-        fork60::contact::body(fork60::contact::Chu, &i_this->mCyl, &i_this->mStts, &a_this->current.pos);
+    if (fork60::contact::midpoint())
+        fork60::contact::body(fork60::contact::Chu, &i_this->mCyl, &i_this->mStts, &a_this->current.pos,
+            i_this->mCurrAction == CC_ACTION_NORMAL && !i_this->mElectricState && !i_this->mStoneState &&
+            cc_t60_co_masked(i_this) && !(s_ccT60AtMasked[gabi::ea(i_this)] & 1));
     draw_SUB(i_this);
     /* true60: a state entered on an in-between step (the dispatch, BG_check's water / abyss checks)
      * holds the dispatch for the rest of the frame */

@@ -70,7 +70,7 @@ bool daNpcMn_c::_execute() {
     if (t60g.skip) {
         if (hybridNpc::midpoint() && !dComIfGp_event_runCheck() &&
             mMoveState == MOVE_PROC_WALK && !mTalkOrder && mTalk3State == TALK3_INIT && gravity == -9.0f)
-            hybridNpc::advance(this);
+            hybridNpc::accelerate(this, mTargetSpeedF, mBckIdx == BCK_WALK ? 0.3f : 0.1f);
         return false;
     }
     const auto* walk = hybridNpc::decide(this);

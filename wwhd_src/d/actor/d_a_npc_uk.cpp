@@ -10,7 +10,7 @@
  * difference from the GameCube build.
  */
 #include "d/actor/d_a_npc_uk.h"
-#include "d/actor/fork_npc.h"
+#include "d/actor/fork_npc_steering.h"
 #include "d/t60_npc.h" /* true60: the NPC form, the whole frame on the tick30 step (the whole-frame form rule) */
 
 const gc_tu_data gc_tu = {
@@ -1822,7 +1822,26 @@ BOOL daNpc_Uk_c::_execute() {
             mActionStatus == ACTION_ONGOING && (mState == STATE_VISIT || mState == STATE_RUNAWAY) &&
             !chkFlag(FLAG_AIRBORNE | FLAG_HIDDEN | FLAG_TALKING | FLAG_PUSHED) &&
             (mCurrAnmIdx == 3 || mCurrAnmIdx == 4))
-            hybridNpc::advance(this);
+            hybridNpc::previewSteering(this, [](daNpc_Uk_c* a) {
+                if (a->mState == STATE_RUNAWAY) {
+                    auto& mk = a->mMk;
+                    if (a->mCurrAnmIdx != 4 || (mk.m0 != 1 && mk.m0 != 2 && mk.m0 != 5) ||
+                        Mk_runAwayProc(&mk, a, &a->mPath, &a->mCyl, &a->mDemoTargetAngle) != mk.m0)
+                        return false;
+                    cLib_chaseF(&a->speedF, mk.getSpeedF(15.0f, 18.0f), 2.8f);
+                    return true;
+                }
+                // Avoid partner acquisition, visitInit and surrender's
+                // lateral push (which bypasses the forward mover).
+                const u8 mode = a->mVisitMode;
+                if (mode < 2 || mode == 4 || mode > 7 || !fopAcM_SearchByID(a->mPartnerId) ||
+                    a->nextVisitMode() != mode) return false;
+                a->visitProc();
+                if (a->mCurrAnmIdx == 3)
+                    return hybridNpc::visitSpeed(a, mode == 6 ? 2.5f : (f32)a->mWalkSpeed);
+                return hybridNpc::visitSpeed(a, mode == 7 ? gabi::fsubs_ppc(a->mRunSpeed, 2.5f)
+                                                           : (f32)a->mRunSpeed);
+            });
         return TRUE;
     }
     const auto* walk = hybridNpc::decide(this);

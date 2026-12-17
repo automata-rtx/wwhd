@@ -225,7 +225,7 @@ bool daNpcPeople_c::_execute() {
         if (hybridNpc::midpoint() && !dComIfGp_event_runCheck() &&
             mCanMove && !(mParameters & 0x80000000u) && !mTalk &&
             (mExecuteMode == 2 || mExecuteMode == 10) && mAnmIdx == 2)
-            hybridNpc::advance(this);
+            hybridNpc::accelerate(this, mTargetSpeed, 0.1f);
         return false;
     }
     const auto* walk = hybridNpc::decide(this);

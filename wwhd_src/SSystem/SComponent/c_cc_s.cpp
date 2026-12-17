@@ -1,6 +1,10 @@
 /* Collision-object registration, dispatch and correction. Verified HD behavior. */
 #include "SSystem/SComponent/c_cc_s.h"
 #include "SSystem/SComponent/c_cc_s_t60.h"
+#include "d/fork_blade_server.h" // FORK
+#include "d/fork_enemy_server.h"
+#include "d/fork_pickup_server.h"
+#include "d/fork_projectile_server.h"
 using gabi::call_ptr;
 static const f32 zero = 0.0f;
 static const f32 rangeMin = -100000000000000000000000000000000.0f;
@@ -133,6 +137,7 @@ void cCcSState::SetAtTgCommonHitInf(cCcD_Obj *obj1, cCcD_Obj *obj2, cXyz *xyz) {
     if (!(atFlags & cCcD_AtSPrm_NoTgHitInfSet_e)) {
         obj2->mObjTg.mHitObj = obj1;
         obj2->mObjTg.mRPrm = 1;
+        fork60::pickup::accepted(obj1, obj2); // FORK: before callbacks can replace the hit
         call_ptr<void>(__vtbl->CalcTgPlusDmg, this, obj1, obj2, obj1Stts, obj2Stts);
         atFlags = obj1->mObjAt.mSPrm;
     }
@@ -169,11 +174,17 @@ void cCcSState::ChkAtTg() {
         cCcD_ShapeAttr *atShapeAttr = getShapeAttr(at);
         if (!atShapeAttr)
             continue;
+        auto blade = fork60::blade::Sweep(at); // FORK
+        auto attack = fork60::combat::Attack(at);
+        auto projectile = fork60::projectile::Sweep(at);
         for (gptr<cCcD_Obj> *pObjTg = mpObjTg; pObjTg < objTgEnd; ++pObjTg) {
             cCcD_Obj *tg = pObjTg->get();
             if (!tg || !((u32)tg->mObjTg.mSPrm & cCcD_TgSPrm_Set_e))
                 continue;
-            if (!cCcD_DivideInfo_Chk(&pObjAt->get()->mDivideInfo, &tg->mDivideInfo))
+            if (!blade.allow(tg) || !attack.allow(tg) || !projectile.allow(tg) ||
+                !fork60::pickup::allowTg(at, tg, blade.middle, projectile.base != 0)) continue; // FORK
+            if (!blade.secondArc() && !projectile.secondArc() &&
+                !cCcD_DivideInfo_Chk(&pObjAt->get()->mDivideInfo, &tg->mDivideInfo))
                 continue;
             tg = pObjTg->get();
             at = pObjAt->get();
@@ -185,8 +196,11 @@ void cCcSState::ChkAtTg() {
                 continue;
             if (!crossState.initialized)
                 crossState.initialized = 1;
-            u32 didCross = call_ptr<u32>(atShapeAttr->__vtbl->CrossAtTg, atShapeAttr, tgShapeAttr,
-                                         &crossState.cross);
+            u32 didCross = projectile.cross([&] { // FORK
+                return blade.cross([&] {
+                    return call_ptr<u32>(atShapeAttr->__vtbl->CrossAtTg, atShapeAttr, tgShapeAttr, &crossState.cross);
+                });
+            });
             at = pObjAt->get();
             bool anyBsRevHit = ((u32)at->mFlags & cCcD_BsRevHit_e) != 0;
             if (!anyBsRevHit) {
@@ -209,13 +223,21 @@ void cCcSState::ChkAtTg() {
                 tg = pObjTg->get();
                 at = pObjAt->get();
             }
-            SetAtTgCommonHitInf(at, tg, &crossState.cross);
+            if (!projectile.reached(crossState.cross)) continue; // FORK: clipped by terrain
+            blade.deliver([&] { SetAtTgCommonHitInf(at, tg, &crossState.cross); }); // FORK
+            // FORK: a blocked geometry test cannot spend a later hit.
+            attack.accepted(tg);
+            if (((u32)tg->mObjTg.mRPrm & 1) && tg->mObjTg.mHitObj.get() == at) {
+                blade.accepted();
+                projectile.accepted();
+            }
         }
         end = mpObjAt + (u32)mObjAtCount;
     }
 }
 /* 0200D490 */
 u32 cCcSState::ChkNoHitCo(cCcD_Obj *obj1, cCcD_Obj *obj2) {
+    if (!fork60::pickup::allowCo(obj1, obj2)) return 1; // FORK
     cCcD_Stts *stts1 = obj1->mStts.get();
     cCcD_Stts *stts2 = obj2->mStts.get();
     void *ac1 = stts1 ? stts1->mp_actor.get() : NULL;

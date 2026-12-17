@@ -8,6 +8,7 @@
  */
 #include "d/actor/d_a_mo2_main.h"
 #include "d/actor/d_a_mo2_t60.h"
+#include "d/fork_hybrid.h" // FORK
 #include <cmath>
 #include <unordered_map>
 
@@ -1231,6 +1232,11 @@ static void AtHitCallback(fopAc_ac_c* a_this, dCcD_GObjInf*, fopAc_ac_c* actor, 
     if (!daPy_checkGrabWear(dComIfGp_getPlayer(0))) {
         return;
     }
+    // FORK: an outstanding capture (including a sighting) owns its demo.
+    // Another spear contact must not reset its delay or prison timer.
+    // Collision runs after the actor executor restores the scene dt.
+    if (fork60::mode() == 1 && t60::steps() == 2 &&
+        (i_this->mCatchTimer || i_this->mCatchDemoDelay || i_this->mCatchEventPending)) return;
     i_this->mCatchEventPending = 1;
     i_this->mCatchTimer = 200;
     i_this->mCatchDemoDelay = 1;

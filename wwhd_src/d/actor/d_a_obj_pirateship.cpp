@@ -5,6 +5,8 @@
 #include "d/actor/d_a_obj_pirateship.h"
 #include "bindings.h"
 #include "gc_api/d/d_com_inf_game.h"
+#include "d/d_path.h"
+#include "d/actor/fork_deck.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
 using Ship = daObjPirateship::Act_c;
 static daObjPirateShipHIO_c l_HIO;
@@ -165,8 +167,7 @@ void ride_call_back(void* bg, void* ship, fopAc_ac_c* rider) {
     rider->actor_status = rider->actor_status & ~fopAcStts_NOCULLEXEC_e;
 }
 
-/* 02384078 */
-BOOL path_move_call_back(cXyz* position, cXyz* from, cXyz* to, Ship* ship) {
+static BOOL pirateChase(cXyz* position, cXyz* from, cXyz* to, Ship* ship, bool midpoint) {
     gabi::Local<cXyz> start, end, direction;
     f32 sx = from->x, tx = to->x, y = ship->current.pos.y, tz = to->z, sz = from->z;
     start->set(sx, y, sz);
@@ -175,15 +176,29 @@ BOOL path_move_call_back(cXyz* position, cXyz* from, cXyz* to, Ship* ship) {
     if (!cXyz_normalizeRS(direction.get()))
         return 1;
     s16 heading = cM_atan2s((f32)direction->x, (f32)direction->z);
+    const s16 startYaw = ship->current.angle.y;
     s16 turn = cLib_addCalcAngleS(&ship->current.angle.y, heading, 0x40, 0x40, 8);
+    if (midpoint)
+        ship->current.angle.y = fork60::deck::turn(startYaw, ship->current.angle.y);
     ship->shape_angle.y = ship->current.angle.y;
     f32 cosine = cM_scos(turn);
     f32 speed = ((f32)l_HIO.mPathSpeed + 5.0f) * std::fabs(cosine);
-    return cLib_chasePos(position, end.get(), speed) ? 1 : 0;
+    return cLib_chasePos(position, end.get(), midpoint ? speed * .5f : speed) ? 1 : 0;
 }
+
+/* 02384078 */
+BOOL path_move_call_back(cXyz* position, cXyz* from, cXyz* to, Ship* ship) {
+    return pirateChase(position, from, to, ship, false);
+}
+
+#include "d/actor/fork_deck_pirate.h"
 
 /* 02384690 */
 void daObjPirateship::Act_c::set_mtx() {
+    setDeckMtx(false);
+}
+
+void daObjPirateship::Act_c::setDeckMtx(bool midpoint) {
     f32 x = scale.x, z = scale.z, y = scale.y;
     J3DModel* model = mModel;
     model->mBaseScale.x = x;
@@ -194,7 +209,7 @@ void daObjPirateship::Act_c::set_mtx() {
                    (s16)shape_angle.z);
     mModel->setBaseTRMtx(mDoMtx_stack_c::get());
     fopAc_ac_c* door = mpDoor;
-    if (door) {
+    if (door && (!midpoint || fork60::deck::attached(door, mDoorId))) {
         if (!(u32)l_doorOffset.initialized) {
             l_doorOffset.pos.set(0.f, 400.f, 475.f);
             l_doorOffset.initialized = 1;
@@ -204,7 +219,9 @@ void daObjPirateship::Act_c::set_mtx() {
         gabi::Local<cXyz> pos;
         PSMTXMultVec(mDoMtx_stack_c::get(), &l_doorOffset.pos, pos.get());
         pirateshipDoorSetPos(door, pos.get(), (s16)((s16)shape_angle.y + 0x8000));
-    } else {
+        if (midpoint)
+            fork60::deck::moveDoor(door);
+    } else if (!midpoint) {
         u32 id = mDoorId;
         fopAc_ac_c* found = nullptr;
         gabi::Local<be<u32>> searchID;
@@ -217,7 +234,8 @@ void daObjPirateship::Act_c::set_mtx() {
                (f32)current.pos.z);
     mDoMtx_YrotM(mDoMtx_stack_c::get(), (s16)shape_angle.y);
     mSeaModel->setBaseTRMtx(mDoMtx_stack_c::get());
-    mSeaBtk.play();
+    if (!midpoint)
+        mSeaBtk.play();
 }
 
 /* 023844DC */
@@ -533,6 +551,12 @@ BOOL daObjPirateship::Act_c::demo_move() {
 
 /* 02385B70 */
 BOOL daObjPirateship::Act_c::_execute() {
+    auto deck = fork60::deck::Step<Ship>(this, fork60::deck::active() && mAppeared && !demoActorID);
+    if (deck.advance(this, [&] {
+        if (mpPath && !l_HIO.mNoPathMove)
+            fork60::deck::pirateMidpoint(this, l_HIO);
+    }))
+        return TRUE;
     t60w::Guard<Ship> t60g(this, t60objw::Logic<Ship>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
     if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation); the background stays */
         return TRUE;

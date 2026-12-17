@@ -7,6 +7,7 @@
  */
 #include "d/actor/d_a_boomerang.h"
 #include "d/actor/d_a_boomerang_t60.h"
+#include "d/actor/d_a_boomerang_hybrid.h"
 #include "sead/ElementAt.h"
 using namespace gabi;
 
@@ -1142,6 +1143,7 @@ void daBoomerang_c::checkBgHit(cXyz *from, cXyz *to) {
 
 /* 020CF4CC */
 BOOL daBoomerang_c::procWait() {
+    if (hybridProjectile::split()) hybridBoom::flight = {};
     u32 a = ea(this), play = ea(dComIfGp_get());
     f32 zero = static_cast<f32>(l_zero);
     u32 player = static_cast<u32>(at<boomerangGameInfo_c>(play)->play.mpPlayerPtr[0].v);
@@ -1307,11 +1309,16 @@ BOOL daBoomerang_c::procMove() {
     /* true60 (hand, rule 14 order): the in-between steps are visual only; the tick30 step
      * restores the frame start latched on the first step and runs the original frame (decisions + exact move) */
     const bool full = t60c::end();
-    if (!full && t60c::first()) {
+    const bool physical = hybridProjectile::split();
+    auto& flight = hybridBoom::flight;
+    const bool paired = physical && flight.paired(this);
+    const bool resume = paired && flight.continuous(this);
+    if (physical) flight.actor = 0;
+    if (!physical && !full && t60c::first()) {
         bm60::latchStart(this, this->current.pos.x, this->current.pos.y, this->current.pos.z);
         bm60::latchOld(this, this->old.pos.x, this->old.pos.y, this->old.pos.z);
     }
-    if (full && t60c::on()) {
+    if (!physical && full && t60c::on()) {
         f32 sx, sy, sz;
         if (bm60::start(this, &sx, &sy, &sz)) {
             this->current.pos.x = sx;
@@ -1350,7 +1357,21 @@ BOOL daBoomerang_c::procMove() {
             boomerang_startSound_s32_cXyzPtr_s32_s32(0x2814, at<cXyz>(ea(&this->eyePos)), 0,
                                                      reverb);
         }
-        if (!full) {
+        auto catchBoomerang = [&]() {
+            if (boomerang_returnBoomerang(at<void>(player))) {
+                this->mParameters = 0;
+                this->mThirdPerson = 0;
+                this->mProcTarget = boomerangTU.procWait;
+                this->mProcAdjust = 0;
+                this->mCps.mGObjAt.mHitCallback = 0;
+                this->mProcSelector = -1;
+            } else
+                this->mCatchAndDelete = 1;
+        };
+        if (resume) {
+            if (flight.catchDue) catchBoomerang();
+            flight.second(this);
+        } else if ((!physical && !full) || paired) {
             /* true60 (hand, rule (a)): the in-between step glides along the frame-start heading (visual) */
             u16 pitchBits = static_cast<u16>(this->current.angle.x),
                 yawBits = static_cast<u16>(this->current.angle.y);
@@ -1364,7 +1385,12 @@ BOOL daBoomerang_c::procMove() {
             this->current.pos.x = static_cast<f32>(this->current.pos.x) + step * cosPitch * sinYaw;
             this->current.pos.y = static_cast<f32>(this->current.pos.y) - step * sinPitch;
             this->current.pos.z = static_cast<f32>(this->current.pos.z) + step * cosPitch * cosYaw;
+            // FORK: after external displacement use the live heading and
+            // only the remaining half. The old attack chord is invalid.
+            if (paired && !this->mIsReturning)
+                this->checkBgHit(&this->old.pos, &this->current.pos);
         } else {
+            bool pendingCatch = false;
             this->setAimPos();
             Local<cXyz> difference, normalized;
             boomerang_subtractVector(at<cXyz>(lock + 0x3C), difference.get(),
@@ -1391,17 +1417,8 @@ BOOL daBoomerang_c::procMove() {
             f32 speed = static_cast<f32>(this->speedF);
             if (static_cast<u8>(this->mIsReturning)) {
                 if (distance < speed + speed) {
-                    if (boomerang_returnBoomerang(at<void>(player))) {
-                        this->mParameters = 0;
-                        u8 returning = static_cast<u8>(this->mIsReturning);
-                        this->mThirdPerson = 0;
-                        this->mProcTarget = boomerangTU.procWait;
-                        this->mProcAdjust = 0;
-                        this->mCps.mGObjAt.mHitCallback = 0;
-                        this->mProcSelector = -1;
-                        (void)returning;
-                    } else
-                        this->mCatchAndDelete = 1;
+                    if (full) catchBoomerang();
+                    else pendingCatch = true;
                 }
             } else {
                 bool advance = distance < speed;
@@ -1480,18 +1497,20 @@ BOOL daBoomerang_c::procMove() {
             f32 horizontalSpeed = speed * cosPitch, sinYaw = static_cast<f32>(at<be<f32>>(yawTable)[0]);
             f32 nextX = fmadds(horizontalSpeed, sinYaw, x);
             f32 y = static_cast<f32>(this->current.pos.y);
-            this->current.pos.x = nextX;
+            if (full) this->current.pos.x = nextX;
             f32 sinPitch = static_cast<f32>(at<be<f32>>(pitchTable)[0]),
                 nextY = -fmadds(speed, sinPitch, -y);
             f32 z = static_cast<f32>(this->current.pos.z);
-            this->current.pos.y = nextY;
+            if (full) this->current.pos.y = nextY;
             cosPitch = static_cast<f32>(at<be<f32>>(pitchTable)[1]);
             f32 cosYaw = static_cast<f32>(at<be<f32>>(yawTable)[1]);
             f32 nextZ = fmadds(speed * cosPitch, cosYaw, z);
             this->shape_angle.y = static_cast<s16>(yawBits);
             this->shape_angle.x = pitch;
-            this->current.pos.z = nextZ;
-            if (!static_cast<u8>(this->mIsReturning))
+            if (full) this->current.pos.z = nextZ;
+            if (physical && !full)
+                flight.first(this, nextX, nextY, nextZ, horizontalSpeed, sinYaw, sinPitch, cosYaw, pendingCatch);
+            else if (!static_cast<u8>(this->mIsReturning))
                 this->checkBgHit(at<cXyz>(ea(&this->old.pos)), at<cXyz>(ea(&this->current.pos)));
             s16 rollChange = static_cast<s16>(-2 * static_cast<s32>(delta));
             s16 roll;
@@ -1504,7 +1523,7 @@ BOOL daBoomerang_c::procMove() {
             this->mModelRotZ = roll;
             /* true60 (N-step spec with the c_lib eases converted): the roll ease belongs to the tick30 step's
              * original frame, so it runs at dt 1 there (at the step's dt the converted ease took half the frame's roll) */
-            const bool rollAtOne = full && t60c::on();
+            const bool rollAtOne = (physical || full) && t60c::on();
             const float rollDt = rollAtOne ? t60_set_dt(1.0f) : 0.0f;
             boomerang_addCalcAngleS(at<be<s16>>(a + 0x32C), roll, 0x10, 0x1000, 0x10);
             if (rollAtOne)
@@ -1526,8 +1545,14 @@ BOOL daBoomerang_c::procMove() {
     for (u32 i = 0; i < 12; ++i)
         at<J3DModel>(model)->mBaseTransformMtx.m[i / 4][i % 4] = matrix[i];
     f32 radius = static_cast<f32>(l_sightAlphaRange);
-    boomerang_setCapsuleGeometry(at<cXyz>(lock + 0x19C), at<cXyz>(ea(&this->old.pos)),
-                                 at<cXyz>(ea(&this->current.pos)), radius);
+    if (resume) {
+        Local<cXyz> start;
+        start->set(flight.start.x, flight.start.y, flight.start.z);
+        boomerang_setCapsuleGeometry(at<cXyz>(lock + 0x19C), start.get(), &this->current.pos, radius);
+    } else {
+        boomerang_setCapsuleGeometry(at<cXyz>(lock + 0x19C), at<cXyz>(ea(&this->old.pos)),
+                                     at<cXyz>(ea(&this->current.pos)), radius);
+    }
     boomerang_subtractVectorInto(at<cXyz>(lock + 0x1A8), at<cXyz>(lock + 0x19C),
                                  at<cXyz>(lock + 0x100));
     play = ea(dComIfGp_get());
@@ -1538,10 +1563,14 @@ BOOL daBoomerang_c::procMove() {
         if (t60c::end() || bm60::trailPicture(this))
             at<daBoomerang_blur_c>(ea(at<void>(ea(&this->mBlur))))
                 ->copyBlur(at<void>(ea(&l_matrixStack)), spin);
-        /* true60 (hand, the one-sweep-per-frame attack rule; rule (a)): the boomerang's AT for the tick30 collision Move only */
-        if (full) {
+        if (physical || full) {
+            if (physical && (!full || resume))
+                fork60::projectile::mark(lock + 0x84, !full ? fork60::projectile::First :
+                    flight.blocked ? fork60::projectile::Stopped : fork60::projectile::Continue);
             play = ea(dComIfGp_get());
             boomerang_setCollision(at<void>(play + 0x26A4), at<void>(lock + 0x84));
+        }
+        if (full) {
             play = ea(dComIfGp_get());
             boomerang_setMassCollision(at<void>(play + 0x4EF8), at<void>(lock + 0x84), 1);
         }
@@ -1551,7 +1580,7 @@ BOOL daBoomerang_c::procMove() {
                 ->copyBlur(at<void>(ea(&l_matrixStack)), 0);
         boomerang_resetAttackHit(at<void>(lock + 0x84));
     }
-    if (!full) /* true60 (rule (a)): the water test / splash on the tick30 step */
+    if (!physical && !full) /* true60 (rule (a)): the water test / splash on the tick30 step */
         return 1;
     u8 water = static_cast<u8>(this->mInWater);
     this->mInWater = boomerang_setItemWaterEffect(this, water, 1);

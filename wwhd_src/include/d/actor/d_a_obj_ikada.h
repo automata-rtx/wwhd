@@ -267,6 +267,7 @@ struct daObj_Ikada_c : fopAc_ac_c {
     s32 _execute();
     void setRopePos();
     void setMtx();
+    void setDeckMtx(bool midpoint);
     void drawSea();
     s32 _create();
     s32 _createHeap();

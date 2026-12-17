@@ -192,7 +192,8 @@ s32 dCcS::GetRank(u32 weight) {
 /* 02517828 */
 void dCcS::SetPosCorrect(cCcD_Obj* obj1, cXyz* ppos1, cCcD_Obj* obj2, cXyz* ppos2, f32 cross_len) {
 #if defined(GABI_GAME_BUILD) && GABI_T60
-    if (t60::tick30() && fork60::contact::active() && obj1->mStts && obj2->mStts)
+    if (t60::tick30() && fork60::contact::active() && obj1->mStts && obj2->mStts &&
+        !(obj1->mObjCo.mSPrm & obj2->mObjCo.mSPrm & cCcD_CoSPrm_Sph3DCrr_e))
         cross_len = fork60::contact::credit(obj1, ppos1, obj2, ppos2, cross_len);
 #endif
     if (obj1->mObjCo.mSPrm & cCcD_CoSPrm_NoCrr_e)
@@ -274,7 +275,6 @@ void dCcS::SetPosCorrect(cCcD_Obj* obj1, cXyz* ppos1, cCcD_Obj* obj2, cXyz* ppos
             v2->y = 0.0f;
             v1->y = y1;
         }
-        cCcD_Stts_PlusCcMoveHD(obj1->mStts, x1, y1, z1);
     } else {
         v2->z = 0.0f;
         v2->y = 0.0f;
@@ -290,11 +290,17 @@ void dCcS::SetPosCorrect(cCcD_Obj* obj1, cXyz* ppos1, cCcD_Obj* obj2, cXyz* ppos
             v2->x = obj1Weight;
             v1->x = x1;
         }
-        cCcD_Stts_PlusCcMoveHD(obj1->mStts, x1, 0.0f, 0.0f);
     }
     {
-        f32 x2 = v2->x, y2 = v2->y, z2 = v2->z;
-        cCcD_Stts_PlusCcMoveHD(obj2->mStts, x2, y2, z2);
+        // FORK: capture each ranked contribution before accumulation. The
+        // full vectors still advance the centers for the next pair below.
+        fork60::contact::XZ a{v1->x, v1->z}, b{v2->x, v2->z};
+#if defined(GABI_GAME_BUILD) && GABI_T60
+        if (fork60::contact::active())
+            fork60::contact::capture(obj1, obj2, a, b, correctY);
+#endif
+        cCcD_Stts_PlusCcMoveHD(obj1->mStts, a.x, v1->y, a.z);
+        cCcD_Stts_PlusCcMoveHD(obj2->mStts, b.x, v2->y, b.z);
     }
     PSVECAdd(ppos1, v1, ppos1);
     PSVECAdd(ppos2, v2, ppos2);
@@ -513,8 +519,10 @@ bool dCcS::ChkCamera(cXyz* start, cXyz* end, f32 radius, fopAc_ac_c* ac1, fopAc_
 /* 02518B24 */
 void dCcS::MoveAfterCheck() {
 #if defined(GABI_GAME_BUILD) && GABI_T60
-    if (!t60::tick30() && fork60::contact::active())
-        fork60::contact::solve(this, rank_tbl);
+    if (fork60::contact::active()) {
+        if (t60::tick30()) fork60::contact::close();
+        else fork60::contact::solve(this, rank_tbl);
+    }
 #endif
 }
 

@@ -105,6 +105,8 @@ models seen so far; what reaches the screen is what `027F5018` copies from the w
 WWHD restructured J3DModel (Hexa Drive's HD renderer): the GameCube virtual calls are direct
 calls here, so names must be confirmed by call structure rather than vtables.
 
+> The timing notes below describe upstream and historical modes. [Hybrid 60](hybrid-ground-truth.md) must preserve uninterrupted 30 Hz motion, speed, timing and rules at common times, with real updates on the same path between ticks. Only a proven, more precise interaction can justify a changed outcome.
+
 ## Interpolation (runtime/src/interp.cpp)
 
 Logic stays at 30 Hz; the per-frame function runs at 60. Hold passes draw everything at step N+1

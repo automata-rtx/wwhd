@@ -123,6 +123,8 @@ static fopAc_ac_c *itemSearchByName(s16 name) {
     *key = name;
     return fopAcIt_Judge(0x025E121C, key.get());
 }
+#include "d/actor/d_a_item_hybrid.h"
+
 static void invalidateItemEmitter(JPABaseEmitter *emitter) {
     ItemEmitter *e = reinterpret_cast<ItemEmitter *>(emitter);
     u32 flags = e->mFlags;
@@ -330,6 +332,7 @@ static void itemGetCallBack(fopAc_ac_c *item_actor, dCcD_GObjInf *item_info,
 
     daItem_c *item = (daItem_c *)item_actor;
     fopAc_ac_c *link = daPy_getPlayerLinkActorClass();
+    if (item && fork60::pickup::active() && !hybridItem::body(item)) return;
     if (item && item->checkPlayerGet() && collided_actor) {
         if (collided_actor == link) {
             item->itemGetExecute();
@@ -504,6 +507,26 @@ cPhs_State daItem_c::_daItem_create() {
 
 /* 0217F5B0 */
 BOOL daItem_c::_daItem_execute() {
+    if (fork60::pickup::active()) {
+        auto* boom = hybridItem::readClaims(this);
+        if (boom && !t60::tick30()) {
+            current.pos.copy(boom->current.pos);
+            hybridItem::publish(this);
+            set_mtx();
+            return TRUE;
+        }
+    }
+    const bool pickup = hybridDrop::enabled() && hybridItem::field(this) && !hybridItem::carrier(this);
+    auto physical = hybridItem::Step(this, hybridItem::start(this));
+    if (hybridItem::Step::mid(this)) {
+        hybridItem::midpoint(this);
+        if (pickup && !hybridItem::Step::get(this)->lava) hybridItem::publish(this);
+        return TRUE;
+    }
+    if (pickup && !t60::tick30() && !mCyl.ChkTgHit() &&
+        (mType == 1 || mAcch.ChkGroundHit() || mMode == MODE_WATER))
+        hybridItem::publish(this);
+    if (auto* pair = hybridItem::Step::get(this); pair && pair->lava) return TRUE;
     t60w::Guard<daItem_c> t60g(this, item_t60::kOps); /* true60: t60w::end on every return */
     if (t60g.skip) /* true60: a step before the tick30 step: the picture only */
         return item_t60::held_picture(this); /* (held: the hookshot's placement of this step) */
@@ -747,10 +770,13 @@ void daItem_c::execBringNezumi() {
 void daItem_c::execWaitMain() {
 
     checkGetItem();
-    if (mType != 1) {
-        fopAcM_posMoveF(this, &mStts.m_cc_move);
+    if (auto* pair = hybridItem::Step::get(this)) {
+        if (!hybridItem::finish(this, pair)) return;
+    } else {
+        if (mType != 1)
+            fopAcM_posMoveF(this, &mStts.m_cc_move);
+        mode_proc_call();
     }
-    mode_proc_call();
 
     if (!checkFlag(FLAG_UNK02)) {
         f32 scaleStepX = mScaleTarget.x / daItem_getData()->mScaleAnimSpeed;
@@ -764,6 +790,7 @@ void daItem_c::execWaitMain() {
     if (checkItemDisappear() && mWaitTimer == 0) {
         if (mDisappearTimer == 0) {
             fopAcM_delete(this);
+            if (fork60::pickup::active() && hybridItem::field(this)) return;
         }
 
         if (m_timer % daItem_getData()->mFlashCycleTime == 0) {
@@ -771,7 +798,9 @@ void daItem_c::execWaitMain() {
         }
     }
 
-    if (!(dItemDataView::getFlag(m_itemNo) & 2)) {
+    if (fork60::pickup::active() && hybridItem::field(this)) {
+        hybridItem::publish(this);
+    } else if (!(dItemDataView::getFlag(m_itemNo) & 2)) {
         if (mCollideSwitchNo == 0xFF || fopAcM_isSwitch(this, mCollideSwitchNo)) {
             mCyl.SetC(&current.pos);
             dComIfG_Ccsp_Set(&mCyl);
@@ -1129,10 +1158,11 @@ BOOL daItem_c::itemActionForRupee() {
         mOnGroundTimer = 1;
     }
 
-    if (speed.y != 0.0f) {
+    if (speed.y != 0.0f && hybridItem::remember(this)) {
         mLastSpeedY = speed.y;
     }
 
+    if (!hybridItem::rotate(this)) return TRUE;
     s16 rotateSpeed = daItem_getData()->mRotateXSpeed;
     mRotateSpeed = rotateSpeed;
 
@@ -1159,7 +1189,8 @@ BOOL daItem_c::itemActionForRupee() {
 BOOL daItem_c::itemActionForHeart() {
 
     f32 origSpeedY = speed.y;
-    if (origSpeedY < 0.0f) {
+    // Falling speed and the sinusoidal drift are next-frame inputs.
+    if (origSpeedY < 0.0f && !hybridItem::Step::mid(this)) {
         gravity = 0.0f;
         speed.z = 0.0f;
         speed.y = daItem_getData()->mHeartFallSpeed;
@@ -1176,7 +1207,7 @@ BOOL daItem_c::itemActionForHeart() {
         mExtraZRot = 0;
         speed.y = -1.0f;
         itemDefaultRotateY();
-    } else if (origSpeedY < 0.0f) {
+    } else if (origSpeedY < 0.0f && !hybridItem::Step::mid(this)) {
         f32 amplitude = daItem_getData()->mHeartAmplitude;
         speedF = cM_ssin(m_timer * daItem_getData()->mHeartFallCycleTime) * amplitude;
     }
@@ -1218,10 +1249,11 @@ BOOL daItem_c::itemActionForKey() {
         itemDefaultRotateY();
     }
 
-    if (speed.y != 0.0f) {
+    if (speed.y != 0.0f && hybridItem::remember(this)) {
         mLastSpeedY = speed.y;
     }
 
+    if (!hybridItem::rotate(this)) return TRUE;
     s16 rotateSpeed = daItem_getData()->mRotateXSpeed;
     mRotateSpeed = rotateSpeed;
 
@@ -1259,7 +1291,7 @@ BOOL daItem_c::itemActionForEmono() {
         speedF = 0.0f;
     }
 
-    if (speed.y != 0.0f) {
+    if (speed.y != 0.0f && hybridItem::remember(this)) {
         mLastSpeedY = speed.y;
     }
 
@@ -1409,7 +1441,7 @@ BOOL daItem_c::itemActionForArrow() {
         }
     }
 
-    if (m_itemNo == dItemNo_HEART_CONTAINER_e) {
+    if (m_itemNo == dItemNo_HEART_CONTAINER_e && !hybridItem::Step::mid(this)) {
         if (mOnGroundTimer != 0) {
             s16 rotationSpeed = 0xFFFF / daItem_getData()->mRotateYSpeed;
             cLib_addCalcAngleS(&mRotateSpeed, rotationSpeed, 10, 0x400, 0x100);
@@ -1418,7 +1450,7 @@ BOOL daItem_c::itemActionForArrow() {
         cLib_chaseAngleS(&shape_angle.y, shape_angle.y + mRotateSpeed, mRotateSpeed);
     }
 
-    if (speed.y != 0.0f) {
+    if (speed.y != 0.0f && hybridItem::remember(this)) {
         mLastSpeedY = speed.y;
     }
 
@@ -1517,6 +1549,9 @@ void daItem_c::set_bound_se() {
 /* 0217E898 */
 BOOL daItem_c::checkGetItem() {
 
+    // Hybrid field hits were resolved before timeCount, including when
+    // an existing carrier or a closed window rejected the claim.
+    if (fork60::pickup::active() && hybridItem::field(this)) return FALSE;
     dComIfGp_get();
     if (!checkPlayerGet()) {
         return FALSE;
@@ -1749,7 +1784,7 @@ void daItem_c::mode_water_init() {
 /* 02182C80 */
 void daItem_c::mode_wait() {
 
-    if (checkFlag(FLAG_UNK04) && itemCheckAppearEffect(m_itemNo) /* checkAppearEffect */) {
+    if (!hybridItem::Step::mid(this) && checkFlag(FLAG_UNK04) && itemCheckAppearEffect(m_itemNo) /* checkAppearEffect */) {
         u16 appearEffect = itemGetAppearEffect(m_itemNo); /* getAppearEffect */
         dComIfGp_particle_setSimple(appearEffect, &current.pos);
     }
@@ -1814,6 +1849,7 @@ void daItem_c::mode_wait() {
     c->m_pos.x = old.pos.x;
     f32 lavaY = cBgS_GroundCross(dComIfG_Bgsp(), lavaChk);
     if (lavaY != -1e9f && lavaY > current.pos.y) {
+        if (auto* pair = hybridItem::Step::get(this)) pair->lava = true;
         fopAcM_delete(this);
     }
     gndChk_dt(lavaChk);

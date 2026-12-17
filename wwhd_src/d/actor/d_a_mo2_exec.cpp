@@ -9,6 +9,7 @@
  */
 #include "d/actor/d_a_mo2_exec.h"
 #include "d/actor/d_a_mo2_t60.h"
+#include "d/actor/d_a_bk_hybrid.h"
 #include "d/fork_contact.h"
 #include "d/t60_basehold.h" /* true60 */
 #include "d/actor/d_a_mo2_tilt_t60.h" /* frame 72: the ground tilt once per frame */
@@ -786,7 +787,10 @@ static BOOL daMo2_Execute(mo2_class* i_this) {
         }
     }
     /* HD: no m2970 / fell-4000-below-home deletion here */
-    if (i_this->mCatchEventPending != 0 && bk_t60_end()) {
+    // FORK: do not order a cutscene in the half interval before its
+    // delay can count. Event acceptance could suspend gameplay there.
+    if (i_this->mCatchEventPending != 0 && bk_t60_end() &&
+        (!fork60::enemy::pair() || !i_this->mCatchDemoDelay || mo2_t60_count(i_this, 12))) {
         if (actor->eventInfo.checkCommandDemoAccrpt()) {
             i_this->mCatchEventPending = 0;
         } else {
@@ -823,14 +827,12 @@ static BOOL daMo2_Execute(mo2_class* i_this) {
          * (damage_check), and the phase counter and the AI timers, before the decisions they time, so a timer-driven
          * state change falls on the first step and the new state moves on every step of the frame, as the original
          * counts, decides, then moves its whole frame */
+        fork60::enemy::countHit(i_this->mBsPcId, i_this->mNoHitTimer, bk_t60_first());
+        fork60::enemy::countHit(i_this->mBsPcId, i_this->mNoGuardTimer, bk_t60_first());
+        fork60::enemy::countHit(i_this->mBsPcId, i_this->mDamageReaction.mHitStunTimer, bk_t60_first());
         if (bk_t60_first()) {
-            if (i_this->mNoHitTimer != 0) {
-                i_this->mNoHitTimer--;
-            }
-            if (i_this->mNoGuardTimer != 0) {
-                i_this->mNoGuardTimer--;
-            }
             i_this->mFrameCounter++;
+            fork60::enemy::beforeCount(i_this->mTimers[4], i_this->mSideStepTimer > 2);
             for (s32 i = 0; i < 5; i++) {
                 if (i_this->mTimers[i] != 0) {
                     i_this->mTimers[i]--;
@@ -852,9 +854,6 @@ static BOOL daMo2_Execute(mo2_class* i_this) {
                 i_this->mDashStopTimer--;
                 i_this->mSmokeTimer = l_mo2HIO().mSmokeTimerBase + 4;
                 i_this->mSmokeType = 4;
-            }
-            if (i_this->mDamageReaction.mHitStunTimer != 0) {
-                i_this->mDamageReaction.mHitStunTimer--;
             }
         }
         /* the catch timers' snapshot (mo2_t60_count, slots 11 and 12) ends with the frame's tick30 step */
@@ -903,7 +902,10 @@ static BOOL daMo2_Execute(mo2_class* i_this) {
             mo2_t60_jnt_restore(i_this);
         }
         mo2_t60_anm_apply(i_this);
+        auto hitWindow = fork60::enemy::HitWindow(i_this->mBsPcId, i_this->mNoHitTimer,
+            i_this->mNoGuardTimer, i_this->mDamageReaction.mHitStunTimer); // FORK
         r23 = damage_check(i_this);
+        hitWindow.finish();
         /* true60: a state change by damage_check on an in-between step makes this step's Mo2_move the
          * frame's last dispatch call (d_a_mo2_t60.h mo2_t60_note_before_move) */
         mo2_t60_note_before_move(i_this, t60AiState);
@@ -1024,12 +1026,12 @@ static BOOL daMo2_Execute(mo2_class* i_this) {
     gabi::Local<cXyz> cStack_c4;
     MtxPosition(local_b8, cStack_c4);
     i_this->mCoCyl.SetC(cStack_c4);
-    if (fork60::contact::midpoint() && !i_this->mNoHitTimer &&
-        (i_this->mDamageReaction.mAction == ACTION_JYUNKAI ||
-         i_this->mDamageReaction.mAction == ACTION_FIGHT_RUN ||
-         i_this->mDamageReaction.mAction == ACTION_P_LOST ||
-         i_this->mDamageReaction.mAction == ACTION_HUKKI))
-        fork60::contact::body(fork60::contact::Moblin, &i_this->mCoCyl, &i_this->mDamageReaction.mStts, cStack_c4.get());
+    if (fork60::contact::midpoint())
+        fork60::contact::body(fork60::contact::Moblin, &i_this->mCoCyl, &i_this->mDamageReaction.mStts, cStack_c4.get(),
+            !i_this->mNoHitTimer && (i_this->mDamageReaction.mAction == ACTION_JYUNKAI ||
+            i_this->mDamageReaction.mAction == ACTION_FIGHT_RUN ||
+            i_this->mDamageReaction.mAction == ACTION_P_LOST ||
+            i_this->mDamageReaction.mAction == ACTION_HUKKI));
     dComIfG_Ccsp_Set(&i_this->mCoCyl);
     Mo2Exec_massSet(&reinterpret_cast<Mo2ExecMassManager*>(dComIfG_Ccsp())->mMass, &i_this->mCoCyl,
                     3);

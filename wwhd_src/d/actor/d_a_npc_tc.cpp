@@ -8,6 +8,7 @@
  */
 #include "d/actor/d_a_npc_tc.h"
 #include "d/t60_npc.h" /* true60: the NPC form, the whole frame on the tick30 step (the whole-frame form rule) */
+#include "d/actor/fork_npc.h"
 
 enum : u32 { TcHelpAction = 0x022ED17C, TcWaitAction = 0x022ECF4C };
 const gc_tu_data gc_tu = {.safeString = 0x100226F4};
@@ -1364,8 +1365,34 @@ void daNpc_Tc_c::setTower() {
 /* 022EA140 */
 BOOL daNpc_Tc_c::_execute() {
     t60w::Guard<daNpc_Tc_c> t60g(this, t60npc::Logic<daNpc_Tc_c>::kOps); /* true60: whole frame on tick30, end at every return */
-    if (t60g.skip) /* true60: a step before the tick30 step: no logic (picture: frame interpolation) */
+    if (t60g.skip) {
+        // Established jail walk only. A prior wall can select the stool
+        // procedure, which owns XZ directly and suppresses posMoveF.
+        if (hybridNpc::midpoint() && !dComIfGp_event_runCheck() &&
+            mType == TYPE_NORMAL && mCurrActionFunc.f == TcHelpAction &&
+            mActionStatus == ACTION_ONGOING && mStatus == STATUS_WALK_TO_JAIL &&
+            !mObjAcch.ChkWallHit() && !mTalkingNearJail && !mEventCut.mbAttention &&
+            mAnmPrmIdx == ANM_PRM_IDX_WALK01 && speedF > 0.0f) {
+            hybridNpc::steer(this, [this] {
+                cLib_chaseF(&speedF, l_HIO.mWalkSpeed, 0.1f);
+                // lookBack steers the body as well as the head. Only publish yaw.
+                gabi::Local<decltype(m_jnt)> joints;
+                *joints.get() = m_jnt;
+                const s16 velocity = mMaxHeadTurnVelocity;
+                const u8 attention = mHasAttention;
+                lookBack();
+                mHasAttention = attention;
+                mMaxHeadTurnVelocity = velocity;
+                m_jnt = *joints.get();
+            });
+        }
         return TRUE;
+    }
+    const auto* walk = hybridNpc::decide(this);
+    // statusWalkToJail reads the previous sweep. Deliver a new wall hit
+    // from either half once, at the next decision, even after release.
+    const u32 wall = walk ? mObjAcch.ChkWallHit() : 0;
+    if (wall) mObjAcch.m_flags &= ~wall;
     if (mType == TYPE_WHITE || mType == TYPE_RED || mType == TYPE_NORMAL2) {
         setTower();
     }
@@ -1417,15 +1444,22 @@ BOOL daNpc_Tc_c::_execute() {
     setAnm();
     setTexAnm();
     if (mStatus != STATUS_WALK_TO_STOOL) {
-        fopAcM_posMoveF(this, &mStts.m_cc_move); /* mStts.GetCCMoveP() */
+        hybridNpc::prepare(this, walk);
     }
     cXyz tempPos;
     tempPos.x = current.pos.x;
     tempPos.y = current.pos.y;
     tempPos.z = current.pos.z;
-    mObjAcch.CrrPos(dComIfG_Bgsp());
+    const bool split = walk && walk->phase == hybridNpc::Phase::Correction;
+    hybridNpc::correct(this);
     cXyz delta;
     cXyz_mi(&current.pos, &delta, &tempPos);
+    if (split) {
+        mObjAcch.m_flags |= wall;
+        delta.x += walk->middle.x - walk->intended.x;
+        delta.y += walk->middle.y - walk->intended.y;
+        delta.z += walk->middle.z - walk->intended.z;
+    }
     mDeltaPos.copy(delta);
     tevStr.mRoomNo =
         Tc_roomId(dComIfG_Bgsp(),

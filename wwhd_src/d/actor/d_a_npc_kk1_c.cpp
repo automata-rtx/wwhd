@@ -9,6 +9,7 @@
 #define SAFESTRING_VTBL 0x1001C250 /* this TU's sead::SafeString vtable */
 #include <math.h>
 #include "d/actor/d_a_npc_kk1_c.h"
+#include "d/actor/fork_npc.h"
 
 // HD: these are aliases into TU-owned data; this part defines no TU static object.
 static Kk1ActionParameters& l_action_parameters = gabi::object_at<Kk1ActionParameters>(0x10467698);
@@ -488,6 +489,14 @@ BOOL daNpc_Kk1_c::walk_1() {
         }
     }
     cLib_chaseF(&speedF, speed, l_action_parameters.mWalkAcceleration);
+    if (hybridNpc::routePreview(mBsPcId)) {
+        // Braking restores the heading. Entering either wait sets speed to zero.
+        if (!gabi::ftoi(speed)) {
+            current.angle.y = oldAngle;
+            if (!gabi::ftoi(speedF)) speedF = 0.0f;
+        }
+        return TRUE;
+    }
     f32 rate = speedF * l_action_parameters.mAnimationSpeedScale;
     mpMorf->setPlaySpeed((rate - 0.5f >= 0.0f) ? rate : 0.5f);
     if (gabi::ftoi(speed) == 0) {

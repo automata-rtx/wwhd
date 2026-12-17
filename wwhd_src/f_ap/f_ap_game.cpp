@@ -2,6 +2,8 @@
 #include "f_ap/f_ap_game.h"
 #include "true60.h"
 #include "d/fork_hybrid.h"
+#include "d/fork_hit_clock.h" // FORK
+#include "d/d_s_play_t60.h"
 #include "JSystem/JStudio/JST_timeline_t60.h"
 
 static fapGm_HIO_c g_HIO;
@@ -84,6 +86,11 @@ void fapGm_Execute() {
         jst_t60::step_begin(t60StepIndex);
     }
     fpcM_Management(0, fapGm_After);
+    // FORK: use the actor's current hit stop. A pending sword impact
+    // starts next frame, so the contact step itself still counts.
+    if (fork60::mode() == 1)
+        fork60::hit_clock::finishStep((t60_scene_first() || t60::tick30()
+            ? gabi::load<s8>(kT60PauseTimer) : t60_pause_timer_this_frame()) != 0);
     // true60 (the 60 Hz counter rule): the step counter for converted code, once per logic step (true60.h)
     if (fork60::step()) t60_step_counter_advance();
     // true60 (the 60 Hz counter rule): g_Counter counts 30 Hz frames (its phase masks are 30 Hz decisions everywhere)

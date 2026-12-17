@@ -2,6 +2,8 @@
  * WWHD behavior verified against cking.rpx; names/layout follow zeldaret/tww. */
 #include "d/actor/d_a_mo2_move.h"
 #include "d/actor/d_a_mo2_t60.h"
+#include "d/actor/d_a_bk_hybrid.h"
+#include "d/actor/fork_enemy_attack.h"
 #include "d/actor/d_a_mo2_arrive_t60.h" /* the patrol arrival tests on the frame-start answer */
 #include <cmath>
 #include <unordered_map>
@@ -278,11 +280,14 @@ static inline void jyunkai(mo2_class *i_this) {
   s32 iVar6 = fopAcM_otoCheck(&i_this->actor, 1000.0f);
   iVar6 += moveSearchSpecial;
   /* true60 (first-step input addendum): the notice decision reads Link (and the sound contact): tick30 step */
-  if (has_weapon(i_this) && bk_t60_end()) {
-    if (iVar6 != 0 || (i_this->mTargetDist < moveHIO.mSearchDist &&
-                       daMo2_player_view_check(
-                           i_this, &i_this->mDamageReaction.mpLookTarget->current.pos,
-                           i_this->mTargetAngleY, moveHIO.mViewAngle))) {
+  if (has_weapon(i_this)) {
+    if ((bk_t60_end() && iVar6 != 0) ||
+        fork60::enemy::notice(&i_this->actor, i_this->mDamageReaction, fork60::enemy::Check::Patrol,
+                              bk_t60_end(), [&] {
+          return (bk_t60_end() || !i_this->mSoundTargetTimer) && i_this->mTargetDist < moveHIO.mSearchDist &&
+                 daMo2_player_view_check(i_this, &i_this->mDamageReaction.mpLookTarget->current.pos,
+                                        i_this->mTargetAngleY, moveHIO.mViewAngle);
+        })) {
       if (i_this->mMode == 1) {
         i_this->mDamageReaction.mAction = ACTION_NAGE;
         if (moveJailMode != 0) {
@@ -586,13 +591,17 @@ static inline bool fight_run(mo2_class *i_this) {
     if (t60Decide && i_this->mTargetDist > moveHIO.mFightDist + 75.0f) {
       to_jyunkai(i_this, 0);
     }
-    if (t60Decide && i_this->mTargetDist < moveHIO.mAttackDist + 62.5f &&
-        i_this->mTargetDist > moveHIO.mAttackDist - 62.5f && i_this->mTimers[4] == 0) {
+    const bool inRange = fork60::enemy::inBand(i_this->mTargetDist, moveHIO.mAttackDist);
+    const bool prior = fork60::enemy::earlier(&i_this->actor, i_this->mDamageReaction,
+        static_cast<fopAc_ac_c*>(i_this->mDamageReaction.mpLookTarget), fork60::enemy::Check::Attack,
+        fork60::enemy::midpoint() && !i_this->mSoundTargetTimer && inRange &&
+        fork60::enemy::ready(i_this->mTimers[4]) && i_this->mTargetDistY < REG_F(10, 3) + 250.0f);
+    if (t60Decide && (inRange || prior) && i_this->mTimers[4] == 0) {
       i_this->mTimers[4] = moveHIO.mAttackCheckWait;
       if (cM_rndF(100.0f) < moveHIO.mAttackChance &&
-          i_this->mTargetDistY <
+          (prior || i_this->mTargetDistY <
               REG_F(10, 3) +
-                  250.0f) { // HD: also limit the target height difference.
+                  250.0f)) { // HD: also limit the target height difference.
         i_this->mDamageReaction.mAction = ACTION_FIGHT;
         i_this->mDamageReaction.mMode = 0;
       }
@@ -815,10 +824,25 @@ static inline fopAc_ac_c *yari_hit_check(mo2_class *i_this, f32 prev, f32 frameE
   if (grid && !t60::first_step() && !t60::tick30()) {
     return nullptr;
   }
-  const bool readStep = !grid || t60::first_step();
-  const f32 frame = grid && t60::first_step() ? frameEnd : (f32)i_this->mAttackFrame;
+  // FORK: jail guards use the same joints. AtHitCallback owns the
+  // capture request and the event consumer owns the demo clock.
+  const bool split = fork60::enemy::pair() && mo2_t60_at_calc_before_move(i_this);
+  fopAc_ac_c* contact = nullptr;
+  if (split && i_this->mAtStarted) {
+    auto* at = fork60::enemy::result(i_this->mWeaponSph, i_this->mWeapon2Sph,
+                                    i_this->actor.mBsPcId, i_this->mAttackKind);
+    if (at) {
+      contact = hit_obj_actor(GetAtHitObj(at));
+      // A deflection ends the forward swing before another publication.
+      if (contact && fpcM_GetName(contact) == fpcNm_PLAYER_e &&
+          i_this->mAttackKind != 3 && fork60::enemy::blocked(*at))
+        return contact;
+    }
+  }
+  const bool readStep = split ? prev < i_this->mAtStartFrame : !grid || t60::first_step();
+  const f32 frame = !split && grid && t60::first_step() ? frameEnd : (f32)i_this->mAttackFrame;
   if (frame < i_this->mAtStartFrame || frame > i_this->mAtEndFrame) {
-    return nullptr;
+    return contact;
   }
   i_this->m2940 = (u8)(i_this->m2940 << 1);
   i_this->mWeaponSph.SetAtSpl((u8)moveAttackKind.values[i_this->mAttackKind]);
@@ -833,13 +857,35 @@ static inline fopAc_ac_c *yari_hit_check(mo2_class *i_this, f32 prev, f32 frameE
     i_this->mWeapon2Sph.SetAtType(AT_TYPE_UNK800);
   }
   /* true60: the swing sound once, on the step whose attack frame entered the start frame (the animation crossing-check rule) */
-  if (readStep && (u32)gabi::ftoi(frame) == (u32)gabi::ftoi(i_this->mAtStartFrame) &&
+  if (readStep && (split || (u32)gabi::ftoi(frame) == (u32)gabi::ftoi(i_this->mAtStartFrame)) &&
       (grid || t60::dt() == 1.0f || gabi::ftoi(prev) != gabi::ftoi(i_this->mAtStartFrame) ||
        (prev == frame && t60::tick30()))) {
     s32 se = moveAttackSound.values[i_this->mAttackKind];
     if (i_this != nullptr) {
       fopAcM_monsSeStart(&i_this->actor, se, 0);
     }
+  }
+  if (split) {
+    // StartCAt seeds the first active interval and never deals damage.
+    // A midpoint inside that startup interval cannot publish early.
+    if (!i_this->mAtStarted) {
+      if (t60::tick30()) {
+        i_this->mAtStarted = 1;
+        dCcD_Sph_StartCAt(&i_this->mWeaponSph, &i_this->mAtPos);
+        dCcD_Sph_StartCAt(&i_this->mWeapon2Sph, &i_this->mAt2Pos);
+      }
+    } else {
+      auto submit = [&](dCcD_Sph& at, cXyz& pos) {
+        fork60::enemy::publish(at, i_this->actor.mBsPcId, i_this->mAttackKind,
+                              [&] { dCcD_Sph_MoveCAt(&at, &pos); });
+        dComIfG_Ccsp_Set(&at);
+        if (t60::tick30() && (i_this->mAttackKind == 2 || i_this->mAttackKind == 1))
+          dComIfG_Ccsp_SetMass(&at, 3);
+      };
+      submit(i_this->mWeaponSph, i_this->mAtPos);
+      submit(i_this->mWeapon2Sph, i_this->mAt2Pos);
+    }
+    return contact;
   }
   if (grid) {
     if (t60::first_step()) {
@@ -1022,7 +1068,10 @@ static inline void fight(mo2_class *i_this) {
     fopAc_ac_c *hitActor = yari_hit_check(i_this, attackPrev, attackEnd);
     if (hitActor != nullptr) {
       if (fpcM_GetName(hitActor) == fpcNm_PLAYER_e) {
-        if (reinterpret_cast<mo2Move::Player *>(player)->checkPlayerGuard() &&
+        const bool guarded = fork60::enemy::pair() && mo2_t60_at_calc_before_move(i_this)
+            ? fork60::enemy::blocked(i_this->mWeaponSph.ChkAtHit() ? i_this->mWeaponSph : i_this->mWeapon2Sph)
+            : reinterpret_cast<mo2Move::Player *>(player)->checkPlayerGuard();
+        if (guarded &&
             i_this->mAttackKind != 3) {
           i_this->mpMorf->setPlaySpeed(-1.0f);
           if (i_this->mSmokeTimer != 0) {

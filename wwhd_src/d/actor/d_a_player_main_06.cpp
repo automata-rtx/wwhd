@@ -16,6 +16,7 @@
 #include "d/actor/d_a_player_t60.h"
 #include "d/actor/d_a_player_crawl_t60.h"
 #include "d/actor/d_a_player_climb_t60.h"
+#include "d/actor/d_a_player_climb_hybrid.h"
 #include "d/actor/d_a_player_ladder_t60.h" /* true60 */
 #include "d/actor/d_a_player_hang_t60.h"
 
@@ -1447,12 +1448,16 @@ BOOL daPy_lk_c::procHangClimb_init(f32 param_0) {
     /* FORK: the high-rate wall climb tests a new ledge mid-frame. ROOF_HIT
      * describes the old position. Check standing clearance at the candidate
      * instead, using the same height as checkNotCrawlStand. */
-    if (lkT60Climb_on() && (mCurProc == player_move::daPyProc_CLIMB_MOVE_UP_DOWN_e ||
-                            mCurProc == player_move::daPyProc_CLIMB_MOVE_SIDE_e)) {
-        if (checkNotCrawlStand(&current.pos))
+    // The post-root probe already checked clearance before committing.
+    if (!hybridClimb::probing) {
+        if (lkT60Climb_on() && (mCurProc == player_move::daPyProc_CLIMB_MOVE_UP_DOWN_e ||
+                                mCurProc == player_move::daPyProc_CLIMB_MOVE_SIDE_e)) {
+            if (checkNotCrawlStand(&current.pos))
+                return FALSE;
+        } else if (mAcch.m_flags & dBgS_Acch::ROOF_HIT) {
             return FALSE;
-    } else if (mAcch.m_flags & dBgS_Acch::ROOF_HIT) {
-        return FALSE;
+        }
+        hybridClimb::pull = {};
     }
     commonProcInit(player_move::daPyProc_HANG_CLIMB_e);
     setSingleMoveAnime(player_move::ANM_VJMPCL, 0.75f, param_0, 0x18, 5.0f); /* HD: HIO folded */
@@ -1710,7 +1715,16 @@ BOOL daPy_lk_c::procHangMove() {
 
 /* 02429100 */
 BOOL daPy_lk_c::procHangClimb() {
-    if (lkT60_endRate(&mFrameCtrlUnder[0]) < 0.01f) {
+    if (hybridClimb::ride.owns(this) && hybridClimb::ride.lost)
+        return procFall_init(1, 6.0f);
+    if (hybridClimb::continuing(this)) {
+        // The wall contact can be on either half. A projected frame end
+        // can open the run-out a half-step before the animation reaches it.
+        if (mFrameCtrlUnder[0].getRate() < 0.01f)
+            checkNextMode(0);
+        else if (mFrameCtrlUnder[0].getFrame() > 23.0f)
+            checkNextMode(1);
+    } else if (lkT60_endRate(&mFrameCtrlUnder[0]) < 0.01f) {
         checkNextMode(0);
     } else if (lkT60_hangClimbEndFrame(&mFrameCtrlUnder[0]) > 23.0f /* HD: HIO folded */) {
         checkNextMode(1);
@@ -1795,13 +1809,47 @@ void daPy_lk_c::changeClimbMoveProc(int param_0) {
         } else {
             procClimbMoveSide_init(param_0);
         }
+        hybridClimb::restart(this);
     }
     m34EC = keep;
 }
 
+// FORK: the line and ground checks are scratch space. Save a new contact
+// before the next query overwrites it. Its motion starts here, after the
+// previous wall's displacement. Preserve the old grab on a failed seed.
+static bool saveClimbContact(daPy_lk_c* p, cBgS_PolyInfo* hit, bool moving, bool lip) {
+    using namespace hybridClimb;
+    auto* saved = playerDemoPolyInfo(p);
+    if (!moving) {
+        if (ride.owns(p) || saved->mBgIndex != hit->mBgIndex || saved->mActorId != hit->mActorId) {
+            if (ride.owns(p)) release(p);
+            playerDemoCopyPoly(saved, hit);
+        }
+        return true;
+    }
+    if (ride.owns(p) && ride.mesh == hit->mpBgW && saved->mActorId == hit->mActorId &&
+        saved->mBgIndex == hit->mBgIndex) {
+        // A temporary carrier hold can still consume its existing matrix.
+        // afterMove checks scheduling again before releasing the next pair.
+        playerDemoCopyPoly(saved, hit);
+        ride.lip = lip;
+        return true;
+    }
+    if (!passenger(p, Query, gabi::ea(hit))) return false;
+    gabi::Local<cBgS_PolyInfo> prior;
+    playerDemoCopyPoly(prior, saved);
+    playerDemoCopyPoly(saved, hit);
+    if (seed(p, lip)) return true;
+    playerDemoCopyPoly(saved, prior);
+    return false;
+}
+
 /* 02429408 */
 BOOL daPy_lk_c::setMoveBGCorrectClimb() {
-    if (playerMoveChkPolySafe(playerDemoPolyInfo(this)) && playerMoveChkMoveBG(playerDemoPolyInfo(this))) {
+    const bool carried = hybridClimb::ride.owns(this);
+    if (carried && hybridClimb::ride.lost)
+        return procFall_init(1, 6.0f);
+    if (!carried && playerMoveChkPolySafe(playerDemoPolyInfo(this)) && playerMoveChkMoveBG(playerDemoPolyInfo(this))) {
         playerMoveMoveBgTransPos(playerDemoPolyInfo(this), true, &current.pos, &current.angle, &shape_angle);
     }
     if (noResetFlg1() & player_move::daPyFlg1_VINE_CATCH) {
@@ -1847,6 +1895,25 @@ BOOL daPy_lk_c::setMoveBGCorrectClimb() {
     current.angle.y = current.angle.y + (s16)(newShape - sVar1);
     current.pos.z = gabi::fmadds(20.5f, cM_scos(uVar6), playerMoveLineCross(this).z);
     m34EC = m34EC + (s16)(sVar1 - newShape);
+    // FORK: a change of wall takes effect at the checked waist contact.
+    // Keep the original hold for steep faces and unsupported passengers.
+    if (hybridClimb::enabled(this) && (mCurProc == player_move::daPyProc_CLIMB_MOVE_UP_DOWN_e ||
+                                      mCurProc == player_move::daPyProc_CLIMB_MOVE_SIDE_e)) {
+        if (carried && newShape != sVar1) hybridClimb::interruptRoot(this);
+        auto* saved = playerDemoPolyInfo(this);
+        auto* hit = playerDemoLinePoly(this);
+        const bool changed = saved->mBgIndex != hit->mBgIndex || saved->mActorId != hit->mActorId;
+        const bool valid = playerMoveChkPolySafe(saved) && playerMoveChkPolySafe(hit) &&
+                           (carried || changed || !playerMoveChkMoveBG(saved));
+        const bool bound = valid && saveClimbContact(this, hit, playerMoveChkMoveBG(hit), false);
+        if (valid && changed && !bound) {
+            // The old mesh no longer owns Link, even if the new face
+            // requires ordinary whole-frame correction.
+            hybridClimb::release(this);
+            playerDemoCopyPoly(saved, hit);
+        }
+        hybridClimb::qualify(this, bound && std::fabs(tri->mNormal.y) <= 0.05f);
+    }
     return FALSE;
 }
 
@@ -1970,7 +2037,7 @@ void daPy_lk_c::checkBgClimbMove() {
     }
 
     /* FORK: both the line and the ground search must respect the roof clamps above. */
-    if (lkT60Climb_on() && current.pos.y + 125.0f < local_68->y)
+    if ((lkT60Climb_on() || hybridClimb::probing) && current.pos.y + 125.0f < local_68->y)
         local_68->y = current.pos.y + 125.0f;
     local_5c->y = local_68->y;
     local_5c->x = gabi::fmadds(100.0f, dVar7, local_68->x);
@@ -1997,14 +2064,46 @@ void daPy_lk_c::checkBgClimbMove() {
         if (tri != 0 && !(tri->mNormal.y < 0.5f)) { /* cBgW_CheckBGround (HD: NULL check) */
             /* FORK: keep the wall position until the pull-up has been accepted.
              * local_5c is the probe, so reuse local_68 for the rollback. */
-            if (lkT60Climb_on())
+            if (lkT60Climb_on() || hybridClimb::probing)
                 local_68->copy(current.pos);
             current.pos.y = (f32)gc;
             current.pos.x = gabi::fnmsubs(3.0f, dVar7, local_5c->x);
             current.pos.z = gabi::fnmsubs(3.0f, dVar6, local_5c->z);
-            if (!procHangClimb_init(0.0f) && lkT60Climb_on()) {
-                current.pos.copy(*local_68.get());
-                setClimbShapeOffset();
+            if (hybridClimb::probing) {
+                auto* top = playerMoveGroundPoly(this);
+                const bool safe = playerMoveChkPolySafe(top);
+                const bool blocked = !safe || checkNotCrawlStand(&current.pos);
+                const bool bound = !blocked && saveClimbContact(this, top, playerMoveChkMoveBG(top), true);
+                if (!safe || (!blocked && !bound)) hybridClimb::qualify(this, false);
+                // Don't start a transition under a roof. Keep the checked
+                // lateral move but stop rising out of the valid grab band.
+                if (blocked || (!bound && hybridLink::split())) {
+                    current.pos.copy(*local_68.get());
+                    if (current.pos.y > hybridClimb::pending.startY)
+                        current.pos.y = hybridClimb::pending.startY;
+                    setClimbShapeOffset();
+                    return;
+                }
+            }
+            if (!procHangClimb_init(0.0f)) {
+                if (lkT60Climb_on() || hybridClimb::probing) {
+                    current.pos.copy(*local_68.get());
+                    setClimbShapeOffset();
+                }
+            } else if (hybridClimb::probing) {
+                // posMove already spent the climb root. Apply just its
+                // mode-11 old-pose correction for the new placement.
+                if (mRootMoveMode == 11) {
+                    auto* info = reinterpret_cast<PlayerDemoTransform*>(
+                        playerDemoOldFrame(m_old_fdata)->mpOldFrameTransInfo.get());
+                    const float dx = current.pos.x - old.pos.x;
+                    const float dz = current.pos.z - old.pos.z;
+                    auto& t = info->mTranslate;
+                    t.x = t.x - gabi::fmsubs(dVar6, dx, dVar7 * dz);
+                    t.y = t.y - (current.pos.y - old.pos.y);
+                    t.z = t.z - gabi::fmadds(dVar6, dz, dVar7 * dx);
+                }
+                if (hybridClimb::checked(this)) hybridClimb::accepted(this);
             }
             return;
         }
@@ -2067,14 +2166,16 @@ BOOL daPy_lk_c::procClimbDownStart() {
 /* 02429F84 */
 BOOL daPy_lk_c::procClimbMoveUpDown() {
     if (setMoveBGCorrectClimb()) {
+        hybridClimb::interruptRoot(this);
         return TRUE;
     }
     mRootMoveMode = 5;
     dComIfGp_setDoStatus(player_move::dActStts_LET_GO_e);
     if ((mItemTrigger & 1)) {
+        hybridClimb::interruptRoot(this);
         mRootMoveMode = 0;
         procFall_init(1, 6.0f);
-    } else {
+    } else if (!hybridClimb::waiting(this)) {
         f32 rate = mFrameCtrlUnder[0].getRate();
         /* true60 (the first-step AI-timer rule for Link, the lkT60_endRate form; pairs): the stop test sees the
          * frame-end rate (A's update plays the frame's animation before this body): an animation ending on a later step
@@ -2083,7 +2184,10 @@ BOOL daPy_lk_c::procClimbMoveUpDown() {
             if (mProcVar0 != 0 || lkT60_countHeld(mCurProc, 1, 0)) {
                 /* true60 (the 30 Hz timer rule / 11; the first-step AI-timer rule for Link): the hold's one-frame pause and its foot
                  * sound: on the frame's FIRST step, the pause branch held over the frame after it */
-                if (mProcVar0 != 0 && lkT60_countStep()) {
+                // A final root step still needs a probe. Project the pause
+                // branch, but play its cue only on the actual stop.
+                const bool live = mProcVar0 != 0 && hybridClimb::defer(this, current.pos.y);
+                if (mProcVar0 != 0 && (live ? std::fabs(rate) < 0.01f : lkT60_countStep())) {
                     mProcVar0 = 0;
                     lkT60_counted(mCurProc, 1, 0);
                     setLadderFootSe();
@@ -2097,7 +2201,8 @@ BOOL daPy_lk_c::procClimbMoveUpDown() {
                 spd = -spd;
             }
             mFrameCtrlUnder[0].setRate(spd);
-            checkBgClimbMove();
+            if (!hybridClimb::defer(this, current.pos.y))
+                checkBgClimbMove();
         }
     }
     return TRUE;
@@ -2106,14 +2211,16 @@ BOOL daPy_lk_c::procClimbMoveUpDown() {
 /* 0242A06C */
 BOOL daPy_lk_c::procClimbMoveSide() {
     if (setMoveBGCorrectClimb()) {
+        hybridClimb::interruptRoot(this);
         return TRUE;
     }
     mRootMoveMode = 5;
     dComIfGp_setDoStatus(player_move::dActStts_LET_GO_e);
     if ((mItemTrigger & 1)) {
+        hybridClimb::interruptRoot(this);
         mRootMoveMode = 0;
         procFall_init(1, 6.0f);
-    } else {
+    } else if (!hybridClimb::waiting(this)) {
         f32 rate = mFrameCtrlUnder[0].getRate();
         /* true60 (the first-step AI-timer rule for Link, the lkT60_endRate form; pairs): the stop test sees the
          * frame-end rate (A's update plays the frame's animation before this body): an animation ending on a later step
@@ -2122,7 +2229,8 @@ BOOL daPy_lk_c::procClimbMoveSide() {
             if (mProcVar0 != 0 || lkT60_countHeld(mCurProc, 2, 0)) {
                 /* true60 (the 30 Hz timer rule / 11; the first-step AI-timer rule for Link): the hold's one-frame pause and its foot
                  * sound: on the frame's FIRST step, the pause branch held over the frame after it */
-                if (mProcVar0 != 0 && lkT60_countStep()) {
+                const bool live = mProcVar0 != 0 && hybridClimb::defer(this, current.pos.y);
+                if (mProcVar0 != 0 && (live ? std::fabs(rate) < 0.01f : lkT60_countStep())) {
                     mProcVar0 = 0;
                     lkT60_counted(mCurProc, 2, 0);
                     setLadderFootSe();
@@ -2147,12 +2255,14 @@ BOOL daPy_lk_c::procClimbMoveSide() {
              * first step (the hands of the previous frame's end), dt of it per step (d_a_player_climb_t60.h) */
             f32 fVar1 = lkT60Climb_travel(dVar5, m35A0) * 0.8f; /* HD: HIO folded */
             f32 fVar2 = fVar1 * cM_ssin(mProcVar2);
+            const float startY = current.pos.y;
             current.pos.y = gabi::fmadds(fVar1, cM_scos(mProcVar2), current.pos.y);
             current.pos.x = gabi::fmadds(fVar2, cM_scos(shape_angle.y), current.pos.x);
             f32 z = gabi::fnmsubs(fVar2, cM_ssin(shape_angle.y), current.pos.z);
             m35A0 = lkT60Climb_spacing(dVar5);
             current.pos.z = z;
-            checkBgClimbMove();
+            if (!hybridClimb::defer(this, startY))
+                checkBgClimbMove();
         }
     }
     return TRUE;
@@ -2543,7 +2653,10 @@ BOOL daPy_lk_c::procWHidePeep() {
 
 /* 0242B800 */
 f32 daPy_lk_c::getCrawlMoveSpeed() {
-    f32 fVar1 = mFrameCtrlUnder[0].getFrame();
+    // Straight auto-crawl has one stroke command after animeUpdate.
+    // Sample its rate curve once and integrate that command in two moves.
+    f32 fVar1 = hybridLink::crawlStep() && mCurProc == player_move::daPyProc_CRAWL_AUTO_MOVE_e
+                    ? lkT60_endFrame(&mFrameCtrlUnder[0]) : mFrameCtrlUnder[0].getFrame();
     if (!(fVar1 < 17.0f)) {
         fVar1 = fVar1 - 17.0f;
     }
@@ -3053,6 +3166,8 @@ BOOL daPy_lk_c::procCrawlMove() {
 BOOL daPy_lk_c::procCrawlAutoMove() {
     /* true60 (d_a_player_crawl_t60.h): the body on the frame's tick30 step at dt 1 (exact frame form) */
     if (lkT60Crawl_skip()) {
+        if (hybridLink::split() && t60::tick30())
+            setResetFlg0(resetFlg0() | player_move::daPyRFlg0_CRAWL_AUTO_MOVE);
         return TRUE;
     }
     lkT60Crawl_open();

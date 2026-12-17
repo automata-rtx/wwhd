@@ -2615,7 +2615,11 @@ BOOL daPy_lk_c::changeSwimUpProc() {
    * surface test is A's one test of the frame, before the frame's move: on the frame's first step from the frame-start
    * pos.y and A's pushed speed.y (lkT60_swimSurfaceSpeed); the later steps do not test (step 2 tested the half-frame
    * pos.y, 4.75 higher, and crossed the 55.1 depth a frame early). dt 1: the original test. */
-  if (t60::dt() == 1.0f ? (mWaterY - current.pos.y < 55.1f && !(speed.y < 0.0f))
+  // Hybrid samples the actual depth and this half's push together.
+  // Don't surface on projected upward speed while Link still descends.
+  const bool physicalRise = hybridLink::split() && !mDemo.mDemoType &&
+                            (mCurProc == 0x36 || mCurProc == 0x37);
+  if ((t60::dt() == 1.0f || physicalRise) ? (mWaterY - current.pos.y < 55.1f && !(speed.y < 0.0f))
                         : (t60::first_step() && mWaterY - current.pos.y < 55.1f &&
                            !(lkT60_swimSurfaceSpeed(lkT60_vStart) < 0.0f))) {
     lkT60_swimRiseDrop(); /* true60: the surface sets pos.y / speed.y below: no push in this step's add */

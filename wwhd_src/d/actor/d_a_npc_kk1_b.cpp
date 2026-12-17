@@ -752,8 +752,9 @@ BOOL daNpc_Kk1_c::_execute() {
     t60w::Guard<daNpc_Kk1_c> t60g(this, t60npc::Logic<daNpc_Kk1_c>::kOps); /* true60: whole frame on tick30, end at every return */
     if (t60g.skip) {
         if (hybridNpc::midpoint() && !dComIfGp_event_runCheck() &&
-            mHomeInitialized && !mDemoSuspend && mActionState == 3 && !mTalkRequested)
-            hybridNpc::advance(this);
+            mHomeInitialized && !mDemoSuspend && mActionState == 3 && !mTalkRequested &&
+            mActionStep >= 1 && mActionStep <= 3 && mPathRun.mPath.get())
+            hybridNpc::previewRoute(this, mOnPath);
         return TRUE;
     }
     const auto* walk = hybridNpc::decide(this);

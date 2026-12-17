@@ -2,6 +2,7 @@
 // Register widths, guest layouts, stack objects and call order follow the verified source.
 #include "d/d_flower.h"
 #include "d/d_grass_t60.h"
+#include "d/fork_flower.h"
 #include "port_native_draw.h"
 #include "port_hooks.h"
 using namespace gabi;
@@ -320,10 +321,7 @@ void dFlower_data_c::WorkAt_NoCutAnim(fopAc_ac_c* actor, u32 mask, s32 room, flo
 /* 025453B8 */
 void dFlower_data_c::WorkAt(fopAc_ac_c* actor, u32 mask, s32 room, flower::HitInf* hit) {
     u32 collision = static_cast<flower::HitInf*>(hit)->mpAtObject.v;
-    if (collision &&
-        (at<dCcD_GObjInf>(collision)->mAtType &
-         (flower::AT_TYPE_WIND | flower::AT_TYPE_NORMAL_ARROW | flower::AT_TYPE_FIRE_ARROW |
-          flower::AT_TYPE_ICE_ARROW | flower::AT_TYPE_LIGHT_ARROW | flower::AT_TYPE_HOOKSHOT))) {
+    if (fork60::flowerCut::bends(collision)) {
         WorkAt_NoCutAnim(actor, mask, room, hit, at<void>(collision));
         return;
     }
@@ -331,9 +329,12 @@ void dFlower_data_c::WorkAt(fopAc_ac_c* actor, u32 mask, s32 room, flower::HitIn
         u32 play = ea(dComIfGp_get());
         s32 index = (s8)mAnmIdx;
         u32 packet = u32(at<dComIfG_inf_c>(play)->play.mpFlowerPacket);
-        at<dFlower_anm_c>(packet + offsetof(dFlower_packet_c, mAnm) +
-                          u32(index) * sizeof(dFlower_anm_c))
-            ->mActive = 0;
+        auto* slot = at<dFlower_anm_c>(packet + offsetof(dFlower_packet_c, mAnm) +
+                                       u32(index) * sizeof(dFlower_anm_c));
+        slot->mActive = 0;
+        // A closing recovery must not write a slot freed at the midpoint.
+        if (fork60::flowerCut::active())
+            mAnmIdx = u16(slot->mAngleY) >> 13;
     }
     mFlags = (u8)mFlags | 8;
     if (!particleAnglesReady) {
@@ -406,6 +407,8 @@ static s32 flower60_chaseAngleS(void* value, s32 target, s32 step) {
     return ret;
 }
 
+static void flower60_recover_between(u32 packet, dFlower_data_c* data);
+
 /* 025457C4 */
 void dFlower_data_c::hitCheck(fopAc_ac_c* player, s32 room) {
     Local<flower::HitInf> hit;
@@ -414,12 +417,64 @@ void dFlower_data_c::hitCheck(fopAc_ac_c* player, s32 room) {
     u32 play = ea(dComIfGp_get());
     u32 mask =
         flowerCheckMass(&at<flower::MassGameView>(play)->mMass, &mPosition, actor.get(), hit.get());
+    // Chk's last actor may be a body from a different registration.
+    const bool split = fork60::flowerCut::active();
+    u32 attacker = *actor;
+    if (split) {
+        if (mask & 1) attacker = fork60::flowerCut::owner(hit->mpAtObject.get());
+        if (mask & 2) {
+            *actor = fork60::flowerCut::owner(hit->mpCoObject.get());
+            if (!*actor) mask &= ~2u;
+        }
+    }
     bool attack = false;
     if (mask & 1) {
-        u32 a = (*actor);
+        u32 a = attacker;
         if (a && at<fopAc_ac_c>(a)->mProcName != fpcNm_TSUBO_e &&
             at<fopAc_ac_c>(a)->mProcName != flower::fpcNm_STONE_e)
             attack = true;
+    }
+    if (split) {
+        const u32 packet = at<dComIfG_inf_c>(play)->play.mpFlowerPacket;
+        auto& touch = fork60::flowerCut::contact(packet, ea(this));
+        if (mFlags & FLAG_CUT) return;
+        if (attack || (mask & 2)) {
+            const bool cut = attack && !fork60::flowerCut::bends(hit->mpAtObject.v);
+            const bool ready = !mParticleTimer;
+            // A simultaneous cut supersedes a push and its particle.
+            if (!cut && (mask & 2))
+                WorkCo(at<fopAc_ac_c>(*actor), mask, room);
+            if (attack)
+                WorkAt(at<fopAc_ac_c>(attacker), mask, room, hit.get());
+            if (ready && mParticleTimer) touch.particle.start(ea(this), true);
+            touch.preview = false;
+            touch.recovery.clear();
+            if (mAnmIdx >= 8) {
+                g_grass60Slots[(u8)mAnmIdx].valid = false;
+                touch.recovery.begin(ea(&at<dFlower_packet_c>(packet)->mAnm[(u8)mAnmIdx]));
+            }
+            return;
+        }
+        if (mAnmIdx < 8) return;
+        const u32 slot = ea(&at<dFlower_packet_c>(packet)->mAnm[(u8)mAnmIdx]);
+        auto& saved = g_grass60Slots[(u8)mAnmIdx];
+        const bool adjacent = touch.recovery.follows(slot);
+        // First miss after a bend is half a recovery, even across tick30.
+        // Commit the full chase only if the same flower still owns it.
+        if (adjacent && touch.preview && saved.valid &&
+            load<u32>(slot) == saved.last[0] && load<u32>(slot+4) == saved.last[1]) {
+            store<u32>(slot, saved.start[0]);
+            store<u32>(slot+4, saved.start[1]);
+        } else if (adjacent || !t60::tick30()) {
+            saved.valid = false;
+            flower60_recover_between(packet, this);
+            touch.preview = true;
+            touch.recovery.begin(slot);
+            return;
+        }
+        saved.valid = false;
+        touch.preview = false;
+        touch.recovery.begin(slot);
     }
     if (!(mask & 2) && !attack) {
         s32 index = (s8)mAnmIdx;
@@ -457,7 +512,7 @@ void dFlower_data_c::hitCheck(fopAc_ac_c* player, s32 room) {
     if (mask & 2)
         WorkCo(at<fopAc_ac_c>((*actor)), mask, room);
     if (!((u8)mFlags & dFlower_data_c::FLAG_CUT) && attack)
-        WorkAt(at<fopAc_ac_c>((*actor)), mask, room, hit.get());
+        WorkAt(at<fopAc_ac_c>(attacker), mask, room, hit.get());
 }
 
 /* 02545998 */
@@ -746,7 +801,7 @@ void dFlower_packet_c::calc() {
     // flowers' slots at dt (no sword set-up, no hit checks: the one-sweep-per-frame attack rule); the tick30 step puts the slots back to the
     // frame's start and runs the original frame at dt 1
     const f32 t60p = grass60_progress();
-    if (t60::dt() != 1.0f && t60::tick30())
+    if (t60::dt() != 1.0f && t60::tick30() && !fork60::flowerCut::active())
         grass60_restore_all(ea(mAnm), 72);
     f32 scale = swayScale;
     for (u32 i = 0; i < 8; ++i) {
@@ -760,9 +815,24 @@ void dFlower_packet_c::calc() {
     if (!head)
         return;
     if (grass60_between()) {
+        // Hybrid handles contact and recovery together on either half.
+        const bool split = fork60::flowerCut::active();
+        if (split) {
+            if (fork60::flowerCut::resetSound(ea(this)))
+                cutSoundFlag = 0;
+            auto& mass = at<flower::MassGameView>(ea(dComIfGp_get()))->mMass;
+            flowerMassSetRadius(mass.mShape, collisionRadius);
+            flowerMassSetHeight(mass.mShape, groundRaise);
+            mass.mAttribute = 0xB;
+            mass.mEnabled = 2;
+        }
         for (; head; head = head->mpNext.get())
-            if (!(head->mFlags & dFlower_data_c::FLAG_CULLED))
-                flower60_recover_between(ea(this), head);
+            if (!(head->mFlags & dFlower_data_c::FLAG_CULLED)) {
+                if (split && !(head->mFlags & (dFlower_data_c::FLAG_CUT |
+                                               dFlower_data_c::FLAG_GROUND_PENDING)))
+                    head->hitCheck(nullptr, room);
+                if (!split) flower60_recover_between(ea(this), head);
+            }
         return;
     }
     u32 play = ea(dComIfGp_get());
@@ -795,14 +865,16 @@ void dFlower_packet_c::calc() {
     mPlayerSwordMoveAngle = u16(angle);
     swordTop[1] = sy;
     swordTop[2] = sz;
-    cutSoundFlag = 0;
+    if (fork60::flowerCut::resetSound(ea(this)))
+        cutSoundFlag = 0;
     play = ea(dComIfGp_get());
     flowerMassSetRadius(at<flower::MassGameView>(play)->mMass.mShape, collisionRadius);
     flowerMassSetHeight(at<flower::MassGameView>(play)->mMass.mShape, groundRaise);
     at<flower::MassGameView>(play)->mMass.mAttribute = 0xB;
     at<flower::MassGameView>(play)->mMass.mEnabled = 2;
     do {
-        if (!(head->mFlags & dFlower_data_c::FLAG_CULLED))
+        if (!(head->mFlags & dFlower_data_c::FLAG_CULLED) &&
+            !(fork60::flowerCut::active() && (head->mFlags & dFlower_data_c::FLAG_GROUND_PENDING)))
             head->hitCheck(at<fopAc_ac_c>(player), room);
         head = head->mpNext.get();
     } while (head);
@@ -825,7 +897,12 @@ void dFlower_packet_c::update() {
         auto* data = &mData[i];
         if (!(data->mFlags & dFlower_data_c::FLAG_ACTIVE))
             continue;
-        flowerCLib_calcTimer(&data->mParticleTimer);
+        // update is also called by the draw path on extra pictures.
+        if (fork60::flowerCut::active() && data->mParticleTimer) {
+            if (fork60::flowerCut::contact(ea(this), ea(data)).particle.count(ea(data)))
+                flowerCLib_calcTimer(&data->mParticleTimer);
+        } else if (!fork60::enabled() || (fork60::step() && t60::tick30()))
+            flowerCLib_calcTimer(&data->mParticleTimer);
         if ((data->mFlags & dFlower_data_c::FLAG_GROUND_PENDING) && groundUpdates < 8) {
             f32 y = checkGroundY(&data->mPosition);
             u8 flags = data->mFlags;

@@ -9,6 +9,7 @@
  */
 #include "d/actor/d_a_npc_ob1.h"
 #include "d/t60_npc.h" /* true60: the NPC form, the whole frame on the tick30 step (the whole-frame form rule) */
+#include "d/actor/fork_npc.h"
 
 enum Ob1State : s8 {
     Ob1Wait = 1,
@@ -234,7 +235,7 @@ void daNpc_Ob1_c::setMtx(s32 force) {
             mAnmEnd = 1;
         }
         mPrevFrame = mpMorf->getFrame();
-        mObjAcch.CrrPos(dComIfG_Bgsp());
+        hybridNpc::correct(this);
     }
     tevStr.mRoomNo = (s8)dBgS_GetRoomId(dComIfG_Bgsp(), gnd_poly(mObjAcch)); /* tevStr.mRoomNo */
     tevStr.mEnvrIdxOverride =
@@ -1430,8 +1431,13 @@ BOOL daNpc_Ob1_c::_draw() {
 /* 022A7BB4 */
 BOOL daNpc_Ob1_c::_execute() {
     t60w::Guard<daNpc_Ob1_c> t60g(this, t60npc::Logic<daNpc_Ob1_c>::kOps); /* true60: whole frame on tick30, end at every return */
-    if (t60g.skip) /* true60: a step before the tick30 step: no logic (picture: frame interpolation) */
+    if (t60g.skip) {
+        if (hybridNpc::midpoint() && !dComIfGp_event_runCheck() && mbInit && !mbHidden &&
+            !mbDemo && !mbSkipMove && !mbTalk && !mbPointPassed && mStt == Ob1Walk && mMoveMode == 1)
+            hybridNpc::steer(this, [this] { ob_clcMovSpd(); });
         return TRUE;
+    }
+    const auto* walk = hybridNpc::decide(this);
     if (mbInit == 0) {
         // HD: preserve the GHS word-copy order z, x, y without quieting NaNs.
         mHomeAngle.y = current.angle.y;
@@ -1466,7 +1472,7 @@ BOOL daNpc_Ob1_c::_execute() {
         }
         if (mbSkipMove == 0) {
             ob_nMove();
-            fopAcM_posMoveF(this, &mStts.m_cc_move);
+            hybridNpc::prepare(this, walk);
         }
         if (mbKeepAngle == 0) {
             mAngle.x = current.angle.x;

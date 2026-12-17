@@ -48,7 +48,12 @@ void eventFlag() {
 namespace TagEvent {
 void order(daTag_Event_c* actor, u32 number) {
     s32 index = actor->mEventIdx;
-    TagEvent_orderOtherEventId(actor, index, number, 65535, 0, 1);
+    // FORK: 025D7A58 returns the queue's acceptance, including a prior
+    // identical order. A rejected entry still owns its READY retry.
+    const s32 queued = TagEvent_orderOtherEventId(actor, index, number, 65535, 0, 1);
+    if (hybridPuzzle::pair() && !t60::tick30())
+        if (auto* h = hybridPuzzle::history<hybridPuzzle::Hunt>(actor))
+            h->ordered = queued != 0;
 }
 s32 selectMjEvent(daTag_Event_c* actor, u32 fallback) {
     u32 state = play();
@@ -79,6 +84,11 @@ bool huntRange(daTag_Event_c* actor, u32 player, s32 bit, bool useSwitch) {
     f32 distance = PSVECSquareMag(horizontal.get());
     f32 radius = actor->scale.x;
     f32 radiusSquared = radius * radius;
+    if (hybridPuzzle::pair()) {
+        const f32 r2 = radiusSquared * 10000.0f, limit = actor->scale.y * 100.0f;
+        return hybridPuzzle::entry(actor, gabi::at<fopAc_ac_c>(player), player,
+                                   distance < r2 && height <= limit, r2, limit);
+    }
     if (!(distance < radiusSquared * 10000.0f)) return false;
     f32 limit = actor->scale.y;
     if (height > limit * 100.0f) return false;
@@ -380,9 +390,8 @@ s32 daTag_Event_c::actionSpeHunt() {
     u32 player = TagEvent_game(TagEvent::play())->mLinkPlayer;
     if (!player || huntBlocked()) return 1;
     if (TagEvent::huntRange(this, player, 255, false)) {
-        s32 index = mEventIdx;
         mAction = daTag_Event_c::ACTION_SPE_READY;
-        TagEvent_orderOtherEventId(this, index, 255, 65535, 0, 1);
+        TagEvent::order(this, 255);
     }
     return 1;
 }
@@ -456,13 +465,14 @@ s32 daTag_Event_c::actionHunt2() {
 s32 daTag_Event_c::huntBlocked() {
     // HD: delay proximity triggers while the arrival counter is inactive.
     u32 delay = mArrivalDelay;
-    if (delay != 0) { mArrivalDelay = delay + 1; return 1; }
+    const bool advance = !hybridPuzzle::pair() || t60::tick30();
+    if (delay != 0) { if (advance) mArrivalDelay = delay + 1; return 1; }
     u32 state = TagEvent::play();
     s32 change = gabi::ftoi((f32)TagEvent_game(state)->mArrivalChange);
     state = TagEvent::play();
     u32 count = (u16)TagEvent_game(state)->mArrivalCount;
     if ((s32)(count + (u32)change) > 0) return 0;
-    if (change < 0) mArrivalDelay = (u32)mArrivalDelay + (u32)change;
+    if (advance && change < 0) mArrivalDelay = (u32)mArrivalDelay + (u32)change;
     return 1;
 }
 
@@ -473,7 +483,14 @@ s32 daTag_Event_Draw(daTag_Event_c* actor) {
 
 /* 024A7BAC */
 s32 daTag_Event_Execute(daTag_Event_c* actor) {
-    if (!t60c::end()) return TRUE; /* true60 (the shared-world-state rule): the event tag's frame on the tick30 step at the line place */
+    if (!fork60::step()) return TRUE;
+    if (!t60c::end() && !(hybridPuzzle::pair() && hybridPuzzle::midpoint(actor))) return TRUE;
+    if (hybridPuzzle::pair() && t60::tick30() && hybridPuzzle::awaitingOrder(actor)) {
+        const s32 bit = actor->getSwbit();
+        if (actor->mAction != daTag_Event_c::ACTION_SPE_READY && bit != 255 && TagEvent::isSwitch(actor, bit))
+            actor->mAction = daTag_Event_c::ACTION_WAIT;
+        return TRUE;
+    }
     switch ((u8)actor->mAction) {
     case daTag_Event_c::ACTION_ARRIVAL: actor->actionArrival(); break;
     case daTag_Event_c::ACTION_HUNT: actor->actionHunt(); break;
@@ -502,6 +519,7 @@ s32 daTag_Event_Delete(daTag_Event_c* actor) {
 
 /* 024A7CAC */
 s32 daTag_Event_Create(daTag_Event_c* actor) {
+    hybridPuzzle::reset<hybridPuzzle::Hunt>(actor);
     u32 condition = actor->actor_condition;
     if (!(condition & 8)) {
         if (actor) {
@@ -610,7 +628,7 @@ ext 025BA0C0 s32 TagEvent_isSwitch(u32, s32, s32)
 ext 025B9E38 void TagEvent_onSwitch(u32, s32, s32)
 ext 025B8B94 s32 TagEvent_isEventBit(u32, u32)
 ext 025B8B68 void TagEvent_onEventBit(u32, u32)
-ext 025D7A58 void TagEvent_orderOtherEventId(daTag_Event_c*, s32, u32, u32, s32, s32)
+ext 025D7A58 s32 TagEvent_orderOtherEventId(daTag_Event_c*, s32, u32, u32, s32, s32)
 ext 02543F10 s32 TagEvent_getEventIdx(u32, u32, u32)
 ext 0201ADE0 void TagEvent_subtract(const cXyz*, cXyz*, const cXyz*)
 ext 028E8DD0 f32 PSVECSquareMag(const cXyz*)

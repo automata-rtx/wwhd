@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Self-test of compare60.py (true60 T-03) on synthetic run folders in the trace formats of the port's test aids.
+"""Legacy True60 compatibility tests for compare60.py (T-03), using synthetic traces.
+For experimental Hybrid 60 acceptance, use hybrid_pair_test.py and HYBRID.md.
+The parity and timing expectations in this file apply only to the legacy comparator.
 
 A: a 30 Hz run (one logic step per frame, dt 1). B: the same scenario at N = 2 (and 4) steps per frame (dt 1/N, full on
 the last step of a frame), Link converted (an execute every step), an enemy unconverted (executes on full steps only).

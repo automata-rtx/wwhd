@@ -14,6 +14,7 @@
  */
 #include "d/actor/d_a_hookshot.h"
 #include "d/actor/d_a_hookshot_t60.h"
+#include "d/fork_passengers.h"
 namespace {
 struct HookshotLinkage {
     u8 bytes[32];
@@ -508,6 +509,7 @@ BOOL daHookshot_c::procWait() {
                 fopAcM_SetParam(this, Mode_Pull);
                 mShipRideFlg = false;
                 setProc(PROC_PULL);
+                fork60::passengers::attach(gabi::ea(mLinChk + 0x14), gabi::ea(&current.pos));
                 dBgS* bgs = dComIfG_Bgsp();
                 cXyz* triPla = (cXyz*)cBgS_GetTriPla(bgs, hookshotLine(mLinChk)->mBgIndex,
                                                      hookshotLine(mLinChk)->mPolyIndex);
@@ -696,6 +698,7 @@ BOOL daHookshot_c::procShot() {
             fopAcM_SetParam(this, Mode_Pull);
             mShipRideFlg = false;
             setProc(PROC_PULL);
+            fork60::passengers::attach(gabi::ea(mLinChk + 0x14), gabi::ea(&current.pos));
             dBgS* bgs = dComIfG_Bgsp();
             cXyz* plane = (cXyz*)cBgS_GetTriPla(bgs, hookshotLine(mLinChk)->mBgIndex,
                                                 hookshotLine(mLinChk)->mPolyIndex);
@@ -767,8 +770,16 @@ BOOL daHookshot_c::procPlayerPull() {
     /* true60 (hand, rule 14 order, pair): the pull is decided on the frame's tick30 step from
      * Link's frame-end root, as the original's execute after Link's frame; the in-between steps hold (Link adds the
      * frame's vector over his steps of the NEXT frame, as he adds it in the next frame at 30 Hz) */
-    if (t60c::on() && !t60c::end())
+    if (t60c::on() && !t60c::end()) {
+        // Follow the actual midpoint without spending another chain link
+        // or changing the following interval's pull command.
+        if (fork60::mode() == 1 && t60::steps() == 2 && mCarryActorID == 0xFFFFFFFFu &&
+            fopAcM_GetParam(this) != Mode_Return &&
+            cBgS_ChkPolySafe(dComIfG_Bgsp(), mLinChk + 0x14) &&
+            dBgS_ChkMoveBG(dComIfG_Bgsp(), mLinChk + 0x14))
+            dBgS_MoveBgTransPos(dComIfG_Bgsp(), mLinChk + 0x14, true, &current.pos, &mHookAngle, nullptr);
         return TRUE;
+    }
     fopAc_ac_c* carry_actor = nullptr;
     if (mCarryActorID != 0xFFFFFFFFu) {
         carry_actor = fopAcM_SearchByID(mCarryActorID);

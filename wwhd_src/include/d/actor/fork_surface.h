@@ -1,4 +1,4 @@
-// FORK: physical half steps for the wheel and descending lilypads only.
+// FORK: physical half steps for supported rigid carriers.
 #pragma once
 #include "d/fork_hybrid.h"
 #include "d/fork_passengers.h"

@@ -6,7 +6,7 @@
 namespace fork60::passengers {
 struct Motion {
     struct Sample {
-        u32 rider, process, poly, actor, id, mesh, slot, stamp;
+        u32 rider, process, poly, actor, id, mesh, slot, stamp, attachment;
         s16 yaw;
         bool closing;
         float matrix[3][4];
@@ -33,22 +33,39 @@ struct Motion {
     }
     template<class Mesh>
     bool board(u32 actor, u32 id, Mesh* bg, u32 rider, u32 poly) {
-        const u32 stamp = t60_step_counter();
         if (rider != wwhd_t60_exec_proc || rider != probeActor || poly != probePoly ||
-            stamp != probeStamp || !bg->pm_base || !(bg->m_flags & 1))
+            t60_step_counter() != probeStamp)
+            return false;
+        return remember(actor, id, bg, rider, poly, 0);
+    }
+    template<class Mesh>
+    static bool rigid(u32 actor, Mesh* bg) {
+        if (!actor || !bg || !bg->pm_base || (bg->m_flags & 0x81) != 1)
             return false;
         const s16 profile = gabi::load<s16>(actor + 0x0E);
-        if (profile != 0x78 && profile != 0x7B && !lift::supported(actor))
+        if (profile != 0x39 && profile != 0x44 && profile != 0x6F &&
+            profile != 0x78 && profile != 0x7B && !lift::supported(actor))
             return false;
         // Only the three rigid correction routines in d_bg_s. In particular,
         // a deforming background cannot be recovered from a matrix.
         const u32 fn = bg->m_crr_func;
-        if (fn != 0x024EE658 && fn != 0x024EE708 && fn != 0x024EE76C)
-            return false;
+        return fn == 0x024EE658 || fn == 0x024EE708 || fn == 0x024EE76C;
+    }
+    void release(u32 rider, u32 poly, u32 pos) {
+        for (u32 n = 0; n < 8; ++n) {
+            auto& s = samples[(bucket(poly) + n) & 255];
+            if (s.rider == rider && s.poly == poly && s.attachment == pos)
+                s.rider = 0;
+        }
+    }
+    template<class Mesh>
+    bool remember(u32 actor, u32 id, Mesh* bg, u32 rider, u32 poly, u32 attachment) {
+        const u32 stamp = t60_step_counter();
+        if (!rider || !rigid(actor, bg)) return false;
         Sample* free = nullptr;
         for (u32 n = 0; n < 8; ++n) {
             auto& s = samples[(bucket(poly) + n) & 255];
-            if (s.rider == rider && s.poly == poly) {
+            if (s.rider == rider && s.poly == poly && s.attachment == attachment) {
                 free = &s;
                 break;
             }
@@ -61,6 +78,7 @@ struct Motion {
         s.rider = rider;
         s.process = gabi::load<u32>(rider + 4);
         s.poly = poly;
+        s.attachment = attachment;
         s.actor = actor;
         s.id = id;
         s.mesh = gabi::ea(bg);
@@ -74,17 +92,18 @@ struct Motion {
         return true;
     }
 
-    const Sample* previous(u32 actor, u32 id, u32 mesh, u32 slot, u32 poly, u32 pos) const {
+    const Sample* previous(u32 actor, u32 id, u32 mesh, u32 slot, u32 poly, u32 pos,
+                           bool attached = false) const {
         const u32 rider = wwhd_t60_exec_proc;
-        if (!rider || (pos != rider + 0x314 && pos != rider + 0x300))
+        if (!rider || (!attached && pos != rider + 0x314 && pos != rider + 0x300))
             return nullptr;
         for (u32 n = 0; n < 8; ++n) {
             const auto& s = samples[(bucket(poly) + n) & 255];
             if (s.rider != rider || s.poly != poly || s.actor != actor ||
-                s.id != id || s.mesh != mesh || s.slot != slot)
+                s.id != id || s.mesh != mesh || s.slot != slot || s.attachment != (attached ? pos : 0))
                 continue;
             const u32 age = t60_step_counter() - s.stamp;
-            if ((age == 1 || (age == 2 && s.closing && t60::tick30())) &&
+            if (((attached && age == 0) || age == 1 || (age == 2 && s.closing && t60::tick30())) &&
                 s.process == gabi::load<u32>(rider + 4))
                 return &s;
         }

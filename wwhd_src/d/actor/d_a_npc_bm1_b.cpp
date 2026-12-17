@@ -10,6 +10,7 @@
  */
 #include "d/actor/d_a_npc_bm1_b.h"
 #include "d/t60_npc.h" /* true60: the NPC form, the whole frame on the tick30 step (the whole-frame form rule) */
+#include "d/actor/fork_npc.h"
 
 // HD: part A owns global gc_tu; behavior-only vtables stay private to this source.
 static const gc_tu_data l_behaviorTu = {
@@ -1862,8 +1863,14 @@ BOOL daNpc_Bm1_c::_draw() {
 /* 02200D58 */
 BOOL daNpc_Bm1_c::_execute() {
     t60w::Guard<daNpc_Bm1_c> t60g(this, t60npc::Logic<daNpc_Bm1_c>::kOps); /* true60: whole frame on tick30, end at every return */
-    if (t60g.skip) /* true60: a step before the tick30 step: no logic (picture: frame interpolation) */
+    if (t60g.skip) {
+        if (hybridNpc::midpoint() && !dComIfGp_event_runCheck() && mbRanExecute &&
+            !mbInitPostman0 && !mbInDemo && !mSkipPosMove && !mTalking && !mFlyState &&
+            mStatus == 0x11 && !mWalkArrived && !mHD_A08 && (mAnmNum == 0x14 || mAnmNum == 0xE))
+            hybridNpc::steer(this, [this] { bm_clcMovSpd(); });
         return TRUE;
+    }
+    const auto* walk = hybridNpc::decide(this);
     mHD_A08 = 0; /* HD */
     if (!mbRanExecute) {
         mInitialPos.copy(current.pos);
@@ -1897,7 +1904,7 @@ BOOL daNpc_Bm1_c::_execute() {
             bm_nMove();
         }
         if (!mSkipPosMove) {
-            fopAcM_posMoveF(this, &mStts.m_cc_move); /* mStts.GetCCMoveP() */
+            hybridNpc::prepare(this, walk);
         }
         if (!mbSetShapeAngle) {
             shape_angle.x = current.angle.x;
@@ -1907,7 +1914,7 @@ BOOL daNpc_Bm1_c::_execute() {
     }
     eventOrder();
     t60g.model = true; /* true60: the frame reached its model step */
-    setMtx(0);
+    hybridNpc::modelCorrection(this, walk, [this] { setMtx(0); });
     if (!mbInDemo) {
         setCollision(50.0f, 160.0f);
     }

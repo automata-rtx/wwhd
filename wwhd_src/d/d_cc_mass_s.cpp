@@ -1,6 +1,8 @@
 /* Collision mass manager and camera capsule tests, verified against WWHD. */
 #include "d/d_cc_mass_s.h"
 #include "d/fork_hybrid.h" // FORK
+#include "d/fork_mass.h"
+#include "d/fork_mass_blade.h"
 #include <cmath>
 static f32 l_zero = 0.0;
 static f32 l_negativeInfinity = -1000000000.0;
@@ -124,16 +126,21 @@ void* dCcMassS_MngNative_constructor(void* p) {
 /* 02516C14 */
 void dCcMassS_MngNative::Set(MassCollisionObj* obj, u32 priority) {
     dCcMassS_Obj* o;
-    // FORK: Prepare and the vegetation attack sweep use only the final list.
-    // Cleared midpoint entries must not compete for slots or consume game RNG.
-    if (fork60::enabled() && (!fork60::step() || !t60::tick30())) return;
+    // FORK: each physical vegetation pass consumes its own five-slot list.
+    if (!fork60::step()) return;
+    if (fork60::enabled() && !t60::tick30()) {
+        const auto& play = gabi::at<dComIfG_inf_c>(gabi::ea(this) - PLAY_CCMASS)->play;
+        if (t60::steps() != 2 || (!play.mpGrassPacket && !play.mpFlowerPacket &&
+                                  !play.mpTreePacket && !play.mpWoodPacket)) return;
+    }
     s32 count = (s32)mMassObjCount;
     if (count >= 5) {
         for (u32 i = 0; i < 5; i++) {
             o = &mMassObjs[i];
             s32 old = o->mPriority;
             if (old > (s32)priority ||
-                (old == (s32)priority && massRandom(l_one) < l_replaceChance)) {
+                (old == (s32)priority && fork60::mass::replace(this, obj, o->mpObj, priority, i,
+                    [] { return massRandom(l_one) < l_replaceChance; }))) {
                 o->mPriority = priority;
                 o->mpObj = obj;
                 o->mpCallback = 0;
@@ -187,6 +194,7 @@ void dCcMassS_MngNative::GetCamTopPos(cXyz* out) {
 }
 /* 02516E1C */
 void dCcMassS_MngNative::Prepare() {
+    fork60::mass::sweep.prepare(this);
     // Dispatch preserves HD argument-register setup as well as the receiver.
     // Targets may consume live-in r4; no nolivein exemption is used.
     gabi::Local<MassAab> area;
@@ -284,7 +292,9 @@ u32 dCcMassS_MngNative::Chk(cXyz* pos, gptr<fopAc_ac_c>* actor, dCcMassS_HitInf*
         h->mpArea = 0;
         h->mCoHitLen = z;
     }
-    if (mChkFlags & massFlag::AREA) {
+    const bool plant = fork60::mass::physicalPlant(mChkFlags, mResultCamBit);
+    const bool midPlant = plant && !t60::tick30();
+    if (!midPlant && (mChkFlags & massFlag::AREA)) {
         dCcMassS_Obj* base = mMassAreas;
         // GHS compares wrapping 32-bit guest addresses, including after callbacks alter counts.
         for (u32 cursor = gabi::ea(base);
@@ -316,7 +326,11 @@ u32 dCcMassS_MngNative::Chk(cXyz* pos, gptr<fopAc_ac_c>* actor, dCcMassS_HitInf*
              cursor < u32(gabi::ea(base) + (u32)mMassObjCount * sizeof(dCcMassS_Obj));
              cursor += sizeof(dCcMassS_Obj)) {
             dCcMassS_Obj* o = gabi::at<dCcMassS_Obj>(cursor);
-            if (!massDivideChk(&o->mDivideInfo, divide.get()))
+            const auto& sweep = fork60::mass::sweep;
+            const u32 segment = sweep.segment[o-base];
+            if (segment && (segment == 1 || (!plant && sweep.extra))) continue;
+            const bool arc = plant && segment;
+            if (!arc && !massDivideChk(&o->mDivideInfo, divide.get()))
                 continue;
             MassCollisionObj* obj = o->mpObj;
             if (!obj) {
@@ -328,15 +342,17 @@ u32 dCcMassS_MngNative::Chk(cXyz* pos, gptr<fopAc_ac_c>* actor, dCcMassS_HitInf*
             MassShape* s = gabi::call_ptr<MassShape*>(
                 objectVtable(obj->__vtbl)->GetShapeAttr, obj, gabi::at<void>(obj->__vtbl),
                 gabi::at<void>(objectVtable(obj->__vtbl)->GetShapeAttr));
+            auto cross = [&] { return massCrossAtTg(&mCylAttr, s, atHit.get()); };
             if (g && (obj->mAtSPrm & massFlag::COLLIDER_SET) &&
-                !(g->mAtSPrm & massFlag::AT_NO_MASS) && massCrossAtTg(&mCylAttr, s, atHit.get()) &&
+                !(g->mAtSPrm & massFlag::AT_NO_MASS) && (arc ? sweep.cross(segment, cross) : cross()) &&
                 (mChkFlags & massFlag::ATTACK)) {
                 *actor = obj->mStts->mp_actor;
                 result |= massFlag::RESULT_ATTACK;
                 if (h)
                     h->mpAtObj = obj;
             }
-            if (!(obj->mCoSPrm & massFlag::COLLIDER_SET) || !massCrossCo(&mCylAttr, s, len.get()) ||
+            if ((midPlant && !(mChkFlags & massFlag::COLLISION)) ||
+                !(obj->mCoSPrm & massFlag::COLLIDER_SET) || !massCrossCo(&mCylAttr, s, len.get()) ||
                 !(mChkFlags & massFlag::COLLISION))
                 continue;
             fopAc_ac_c* act = obj->mStts->mp_actor;
@@ -361,7 +377,7 @@ u32 dCcMassS_MngNative::Chk(cXyz* pos, gptr<fopAc_ac_c>* actor, dCcMassS_HitInf*
             }
         }
     }
-    if ((mFlag & massFlag::CAMERA_ENABLED) && massDivideChk(&mDivideInfo, divide.get()) &&
+    if (!midPlant && (mFlag & massFlag::CAMERA_ENABLED) && massDivideChk(&mDivideInfo, divide.get()) &&
         massCrossCapsule(&mCylAttr, &mCpsAttr, camLen.get())) {
         u32 shift = (u32)mResultCamBit + 1;
         u32 bit = (shift & 0x20) ? 0 : 1u << (shift & 31);

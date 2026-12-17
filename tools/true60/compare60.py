@@ -3,6 +3,9 @@
            [--strict-until FRAME --cause "[side=link|enemy] rule=R [hit=SPEC] decision=TEXT"] [--keyed-proof PAIR ...] [--ship NAME]
            [--cloth FILE:NV:POS0:POS1:SPEED]
 
+Experimental Hybrid 60: compare60.py RUN_A RUN_B [END] --hybrid [--hybrid-spec FILE | --uninterrupted | --diagnostics-only].
+See HYBRID.md for the acceptance evidence and the 30 Hz motion reference.
+
 True60 T-03: the game state of a 30 Hz run (RUN_A, the reference) and an N-step run (RUN_B, true60 at 60 or 120 Hz
 logic) of the same scripted scenario (pair60.sh), compared at full steps (the step that ends a 30 Hz frame) with
 "equivalent" gates instead of the identity compare.py asks for (1.3 DoD 3: procedure timeline within
@@ -298,11 +301,21 @@ stuck 60 (actor-plaus: frames allowed on top of twice A's longest unchanged stat
 """
 import collections
 import glob
+import importlib.util
 import math
 import os
 import re
 import struct
 import sys
+
+
+def load_hybrid_pair():
+    # compare60 is also loaded directly from its path by verifier tests.
+    path = os.path.join(os.path.dirname(__file__), "hybrid_pair.py")
+    spec = importlib.util.spec_from_file_location("hybrid_pair", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 # the strict RNG-pair rule (8d) addenda: the accepted rules a strict cut's --cause may name, per side
 LIFE_OFF = 0x22  # si.bin (the dComIfGs save area; dSv_info_c at +0x20) -> dSv_player_status_a_c::mLife (u16, big-endian)
@@ -3448,6 +3461,11 @@ ADMP_SPECS = {}  # --admp-spec NAME=FILE: per-dump specs (NAME without .admp); t
 
 def main():
     args = sys.argv[1:]
+    hybrid_pair = load_hybrid_pair()
+    if any(a == "--hybrid" or a.startswith("--hybrid=") for a in args):
+        return hybrid_pair.main(args)
+    if any(a in ("--hybrid-spec", "--uninterrupted", "--diagnostics-only") or a.startswith("--hybrid-spec=") for a in args):
+        die("compare60: Hybrid comparison options require --hybrid.")
     kv = {}
     pos = []
     admp_spec = None
@@ -3537,6 +3555,9 @@ def main():
     if len(pos) < 2:
         die(__doc__)
     A, B = pos[0], pos[1]
+    for run in (A, B):
+        if hybrid_pair.hybrid_capture(run):
+            die(f"compare60: {run} is a Hybrid capture. Select --hybrid for Hybrid 60 validation.")
     end = int(float(pos[2]) * 30) if len(pos) > 2 else None
     sa, sb = origin(A), origin(B)
     print("origin: %s step %s, %s step %s" % (A, sa, B, sb))

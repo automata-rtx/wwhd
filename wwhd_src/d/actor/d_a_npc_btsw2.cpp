@@ -6,6 +6,7 @@
  */
 #include "d/actor/d_a_npc_btsw2.h"
 #include "d/t60_npc.h" /* true60 (npc_btsw2): the NPC form, the whole frame on the tick30 step (the whole-frame form rule) */
+#include "d/actor/fork_npc.h"
 
 const gc_tu_data gc_tu = {.safeString = 0x10018A00};
 const char daNpc_Btsw2_c::m_arc_name[] = "Btsw";
@@ -569,8 +570,13 @@ void daNpc_Btsw2_c::pathMove() {
             setAnm(7);
         }
     }
-    // HD: this call passes the status object directly.
-    Btsw2PosMove(this, &mStts);
+    // The Hybrid preview stops after steering. Only the action tests
+    // arrival and consumes the two random draws at a stop.
+    if (hybridNpc::previewActor == this) return;
+    if (const auto* walk = hybridNpc::pending(this, hybridNpc::Phase::Decision))
+        hybridNpc::prepare(this, walk);
+    else
+        Btsw2PosMove(this, &mStts); // HD: passes the status object directly.
     gabi::Local<cXyz> remaining;
     cXyz_mi(destination.get(), remaining.get(), &current.pos);
     f32 dx = remaining->x;
@@ -678,8 +684,14 @@ BOOL daNpc_Btsw2_c::_delete() {
 /* 0221D034 */
 BOOL daNpc_Btsw2_c::_execute() {
     t60w::Guard<daNpc_Btsw2_c> t60g(this, t60npc::Logic<daNpc_Btsw2_c>::kOps); /* true60: whole frame on tick30, end at every return */
-    if (t60g.skip) /* true60: a step before the tick30 step: no logic (picture: frame interpolation) */
+    if (t60g.skip) {
+        if (hybridNpc::midpoint() && !dComIfGp_event_runCheck() && mpPath.get() &&
+            mActionStatus == ACTION_ONGOING && mMode == 1 && !mTalking &&
+            !mbTurnToPath && mWaitTimer == 0)
+            hybridNpc::steer(this, [this] { pathMove(); }, false);
         return TRUE;
+    }
+    const auto* walk = hybridNpc::decide(this);
     u32 a = address(this);
     s16 neckMin = l_HIO.mNpc.mMinHeadX;
     s16 headMax = l_HIO.mNpc.mMaxHeadX;
@@ -711,7 +723,10 @@ BOOL daNpc_Btsw2_c::_execute() {
     }
     eventOrder();
     u32 play = dComIfGp_ea();
-    Btsw2CorrectPosition(&mObjAcch, &gabi::at<dComIfG_inf_c>(play)->play.mBgS);
+    if (walk && walk->phase == hybridNpc::Phase::Correction)
+        hybridNpc::correct(this);
+    else
+        Btsw2CorrectPosition(&mObjAcch, &gabi::at<dComIfG_inf_c>(play)->play.mBgS);
     play = dComIfGp_ea();
     s8 room = Btsw2GroundRoom(&gabi::at<dComIfG_inf_c>(play)->play.mBgS,
                               static_cast<cBgS_PolyInfo*>(&mObjAcch.m_gnd));

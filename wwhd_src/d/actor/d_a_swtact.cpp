@@ -53,6 +53,7 @@ BOOL daSwTact_c::CreateHeap() {
 
 /* 024A3714 */
 void daSwTact_c::CreateInit() {
+    hybridPuzzle::reset<hybridPuzzle::Performance>(this);
     /* cull_size[] = {-120, -10, -120, 120, 10, 120} */
     mSwitchNo = daSwTact_prm::getSwitchNo(this);
     mAnswer = daSwTact_prm::getAnswer(this);
@@ -129,9 +130,13 @@ s32 daSwTact_c::getAnswer() {
 
 /* 024A3A48 */
 bool daSwTact_c::_execute() {
+    if (!fork60::step()) return true;
     t60w::Guard<daSwTact_c> t60g(this, t60objw::Logic<daSwTact_c>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
-    if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
+    if (t60g.skip && !hybridPuzzle::pair())
         return true;
+    auto* performance = fork60::enabled() ? hybridPuzzle::history<hybridPuzzle::Performance>(this) : nullptr;
+    const int previous = performance ? performance->song : -1;
+    if (performance) performance->song = -1;
     fopAc_ac_c* player = dComIfGp_getPlayer(0); /* daPy_getPlayerActorClass() */
     u32 stts1 = checkPlayerStatus(1, daPyStts1_WIND_WAKER_CONDUCT_e);
 
@@ -155,6 +160,10 @@ bool daSwTact_c::_execute() {
         }
 
         s32 tactMusic = gabi::call_ptr<s32>(getPlayerVirtuals(player)->getTactMusic.get(), player);
+        if (performance) {
+            performance->song = tactMusic;
+            if (previous == tactMusic) tactMusic = -1;
+        }
         switch (mAnswer) {
         case 0:
             if (tactMusic == 0)
@@ -193,7 +202,7 @@ bool daSwTact_c::_execute() {
     }
 
     mPlayerStatus = stts1;
-    set_mtx();
+    if (!t60g.skip) set_mtx();
 
     return true;
 }

@@ -9,6 +9,7 @@
  */
 #include "d/actor/d_a_npc_bm1.h"
 #include "gc_api/d/d_com_inf_game.h"
+#include "d/actor/fork_npc.h"
 
 const gc_tu_data gc_tu = {.safeString = 0x10016F80};
 
@@ -656,7 +657,7 @@ void daNpc_Bm1_c::setMtx(u32 i_param_1) {
             mpWingMorf->play(&eyePos, 0, 0);
         }
         mpHeadMorf->play(&eyePos, 0, 0);
-        mObjAcch.CrrPos(dComIfG_Bgsp());
+        hybridNpc::modelGround(this);
         // HD:with the HD-only flag at 0xA08 set, the actor stays at its old position
 
         if (mbKeepOldPosition != 0) {

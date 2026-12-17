@@ -151,11 +151,13 @@ static inline f64 wood60_addCalcAngle(f64 v, s32 target, s32 scale, s32 maxStep,
 
 /* the tick30 step (dt < 1): every slot an earlier step of this frame moved goes back to the frame's start if the
  * earlier steps left it as it is (else someone wrote it since: keep it); the entries are done */
-static inline void wood60_restore_all(u32 anm0) {
+static inline void wood60_restore_all(u32 anm0, bool separateCuts = false) {
     const u32 tag = wood60_tag();
     for (u32 i = 0; i < kWood60Slots; i++) {
         Wood60Slot& s = g_wood60Slots[i];
         const u32 anm = anm0 + i * 0x8C;
+        if (separateCuts && gabi::load<u32>(anm + 0x60) == dWood::Anm_c::Mode_Cut)
+            continue;
         if (s.valid && s.tag == tag && wood60_same(anm, s.last)) {
             wood60_write(anm, s.start);
         }

@@ -4,6 +4,7 @@
  * Every address remains verified.
  */
 #include "d/actor/d_a_boko.h"
+#include "d/actor/d_a_boko_hybrid.h"
 #include "d/actor/d_a_boko_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule) */
 #include "sead/ElementAt.h"
 static dCcD_SrcCps l_cps_src;
@@ -685,7 +686,10 @@ BOOL daBoko_c::procMove_init() {
 BOOL daBoko_c::procMove() {
   bool bounced = false;
   this->mChainTimer = 20;
-  bokoMovePosition(this, 0);
+  if (hybridBoko::Step::get(this))
+    hybridBoko::Step::move(this);
+  else
+    bokoMovePosition(this, 0);
   f32 previousRootY = this->mRootPos.y, previousTopY = this->mTopPos.y;
   this->setTopRootPos(1);
   dBgS_GndChk* ground = &m_ground_check;
@@ -694,6 +698,8 @@ BOOL daBoko_c::procMove() {
   m_ground_check.m_pos.z = f32(this->mRootPos.z);
   auto* play = bokoGameInfo();
   f32 rootFloor = bokoGroundCross(&play->play.mBgS, ground);
+  auto* pair = hybridBoko::Step::get(this);
+  const u32 rootPoly = pair ? hybridBoko::surface(ground) : 0;
   if (rootFloor == -1000000000.0f)
     rootFloor = f32(this->mAcch.m_ground_h);
   m_ground_check.m_pos.x = f32(this->mTopPos.x);
@@ -714,8 +720,10 @@ BOOL daBoko_c::procMove() {
       result = u32(gabi::ftoi(value - uintThreshold)) + 0x80000000u;
     return result > 100 ? 100u : result;
   };
-  if ((rootGap < topGap && rootGap < bokoGroundGap) ||
-      (topGap < rootGap && topGap < bokoGroundGap)) {
+  if (((rootGap < topGap && rootGap < bokoGroundGap) ||
+       (topGap < rootGap && topGap < bokoGroundGap)) &&
+      (!pair || hybridBoko::newContact(pair, rootGap < topGap,
+                                       rootGap < topGap ? rootPoly : hybridBoko::surface(ground)))) {
     f32 vertical = this->speed.y;
     if (vertical < -10.0f) {
       vertical *= -0.5f;
@@ -762,20 +770,22 @@ BOOL daBoko_c::procMove() {
   }
   s32 rotation = this->mRotAngleSpeed, angular = this->mPitchSpeed;
   auto magnitude = [](s32 value) { return value < 0 ? -value : value; };
-  s16 pitch =
-      s16(s32(s16(this->shape_angle.x)) +
-          (magnitude(rotation) > magnitude(angular) ? rotation : angular));
-  this->shape_angle.x = pitch;
-  if (!rotation) {
-    if (pitch > 0x3A00)
-      this->shape_angle.x = 0x3A00;
-    else if (pitch < -0x3A00)
-      this->shape_angle.x = -0x3A00;
-  }
-  if (this->mPitchSpeed) {
-    s32 roll = this->shape_angle.z;
-    bokoApproachAngle(&this->shape_angle.z,
-                     magnitude(roll) > 0x4000 ? -0x8000 : 0, 5, 0x1000, 0x100);
+  if (hybridBoko::spin(this, bounced)) {
+    s16 pitch =
+        s16(s32(s16(this->shape_angle.x)) +
+            (magnitude(rotation) > magnitude(angular) ? rotation : angular));
+    this->shape_angle.x = pitch;
+    if (!rotation) {
+      if (pitch > 0x3A00)
+        this->shape_angle.x = 0x3A00;
+      else if (pitch < -0x3A00)
+        this->shape_angle.x = -0x3A00;
+    }
+    if (this->mPitchSpeed) {
+      s32 roll = this->shape_angle.z;
+      bokoApproachAngle(&this->shape_angle.z,
+                       magnitude(roll) > 0x4000 ? -0x8000 : 0, 5, 0x1000, 0x100);
+    }
   }
   f32 vertical = this->speed.y;
   play = bokoGameInfo();
@@ -850,12 +860,27 @@ BOOL daBoko_c::procMove() {
 
 /* 020C2978 */
 BOOL daBoko_c::procThrow() {
+  auto* pair = hybridBoko::Step::get(this);
+  const bool mid = hybridBoko::Step::mid(this);
+  if (pair && bokoAttackHit(&this->mCps)) {
+    // The previous Move already reached the victim. Spend this half
+    // moving away, without arming a second outbound attack.
+    const f32 random = bokoRandom(16384.0f);
+    setThrowReverse(s16(gabi::ftoi(random + f32(s32(s16(current.angle.y))))));
+    return procMove();
+  }
   BokoVectorFrame previous;
   previous.payload.x = this->mRootPos.x;
   previous.payload.y = this->mRootPos.y;
   previous.payload.z = this->mRootPos.z;
   this->mChainTimer = 20;
-  bokoMovePosition(this, 0);
+  if (pair) {
+    previous.payload.x = pair->rootX;
+    previous.payload.y = pair->rootY;
+    previous.payload.z = pair->rootZ;
+    hybridBoko::Step::move(this);
+  } else
+    bokoMovePosition(this, 0);
   f32 zero = 0.0f;
   BokoVectorFrame horizontal;
   horizontal.payload.x = this->speed.x;
@@ -868,8 +893,9 @@ BOOL daBoko_c::procThrow() {
   s32 yaw = bokoAtan2(f32(this->speed.x), f32(this->speed.z));
   s16 timer = this->mThrowGravityDelay;
   this->shape_angle.y = s16(yaw);
-  this->current.angle.y = s16(yaw);
-  if (timer > 0) {
+  // atan2 quantization is feedback into the next frame's mover.
+  if (!mid) this->current.angle.y = s16(yaw);
+  if (!mid && timer > 0) {
     timer = s16(timer - 1);
     this->mThrowGravityDelay = timer;
     if (!timer)
@@ -885,6 +911,7 @@ BOOL daBoko_c::procThrow() {
   BOOL hit = bokoAttackHit(&this->mCps);
   u32 flags = u32(bokoWord(this->mAcch.m_flags));
   if (hit || (flags & 0x30) || (flags & 0x200)) {
+    if (mid) this->current.angle.y = s16(yaw);
     collision = true;
     if ((flags & 0x200) && f32(this->speed.y) > zero)
       this->speed.y = f32(this->speed.y) * -0.5f;
@@ -896,14 +923,20 @@ BOOL daBoko_c::procThrow() {
     else
       direction = this->current.angle.y;
   }
-  bokoSetCapsuleEnds(&this->mCps.mStart, &previous.payload, &this->mTopPos);
-  play = bokoGameInfo();
-  bokoRegisterCollision(&play->play.mCcS, &this->mCps);
-  if (!collision) {
+  if (!pair) {
+    bokoSetCapsuleEnds(&this->mCps.mStart, &previous.payload, &this->mTopPos);
+    play = bokoGameInfo();
+    bokoRegisterCollision(&play->play.mCcS, &this->mCps);
+  }
+  auto* end = &this->mTopPos;
+  if (!collision || (pair && (flags & 0x230))) {
     dBgS_LinChk* line = &m_line_check;
     bokoSetLine(line, &this->old.pos, &this->mTopPos, this);
     play = bokoGameInfo();
-    if (bokoLineCross(&play->play.mBgS, line)) {
+    const bool crossed = bokoLineCross(&play->play.mBgS, line);
+    if (pair && crossed) end = &m_line_check.mLin.mEnd;
+    if (crossed && !collision) {
+      if (mid) this->current.angle.y = s16(yaw);
       play = bokoGameInfo();
       u16 poly = u16(m_line_check.mPolyIndex), object = u16(m_line_check.mBgIndex);
       auto* plane = bokoTrianglePlane(&play->play.mBgS, object, poly);
@@ -915,6 +948,14 @@ BOOL daBoko_c::procThrow() {
         direction = this->current.angle.y;
       collision = true;
     }
+  }
+  // Keep the complete chord for slow readers. The server records the
+  // midpoint root separately for the second fast narrow phase.
+  if (pair) {
+    bokoSetCapsuleEnds(&this->mCps.mStart, &previous.payload, end);
+    pair->stopped = mid && collision;
+    fork60::projectile::mark(gabi::ea(&mCps), mid ? fork60::projectile::First : fork60::projectile::Continue);
+    bokoRegisterCollision(&bokoGameInfo()->play.mCcS, &this->mCps);
   }
   if (collision)
     this->setThrowReverse(direction);
@@ -1059,6 +1100,11 @@ BOOL daBoko_c::procCarry() {
 
 /* 020C183C */
 BOOL daBoko_c::execute() {
+  auto physical = hybridBoko::Step(this, hybridBoko::start(this));
+  if (hybridBoko::Step::mid(this)) {
+    hybridBoko::midpoint(this);
+    return 1;
+  }
   /* true60: the whole frame on the tick30 step (end at every return; d_a_boko_t60.h) */
   t60w::Guard<daBoko_c> t60g(this, boko_t60::ops());
   if (t60g.skip) {
@@ -1075,7 +1121,12 @@ BOOL daBoko_c::execute() {
     this->mSpawnDelay = s16(delay - 1);
     return 1;
   }
-  if (s16(this->mProcSlot))
+  auto* pair = hybridBoko::Step::get(this);
+  if (pair && pair->stopped && mNowMode == Mode_MOVE_e) {
+    fork60::projectile::mark(gabi::ea(&mCps), fork60::projectile::Stopped);
+    bokoRegisterCollision(&bokoGameInfo()->play.mCcS, &this->mCps);
+  }
+  if (s16(this->mProcSlot) && !(pair && pair->settled && mNowMode == Mode_WAIT_e))
     (this->*bokoCurrentProcedure(*this))();
   u32 y = u32(bokoWord(this->current.pos.y)), z = u32(bokoWord(this->current.pos.z)),
       x = u32(bokoWord(this->current.pos.x));
@@ -1110,7 +1161,7 @@ BOOL daBoko_c::execute() {
   if (this->mFlameTimer) {
     if (this->mNowMode != Mode_ENEMY_CARRY_e)
       this->mFlameTimer = s16(s16(this->mFlameTimer) - 1);
-    bool wet = extinguish;
+    bool wet = extinguish || (pair && pair->wet);
     if (!wet) {
       BokoFloatFrame height;
       if (bokoWaterHeight(&this->mTopPos, &height.payload))

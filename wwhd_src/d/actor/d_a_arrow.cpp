@@ -8,6 +8,8 @@
  */
 #include "d/actor/d_a_arrow.h"
 #include "d/actor/d_a_arrow_t60.h" /* true60 (t60conv): step helpers */
+#include "d/actor/d_a_arrow_hybrid.h"
+#include "d/actor/fork_arrow_attachment.h"
 
 const gc_tu_data gc_tu = {.safeString = 0x10007210};
 
@@ -92,12 +94,16 @@ static inline void set_model_mtx(daArrow_c *a) {
     mDoMtx_ZXYrotM(mDoMtx_stack_c::get(), a->shape_angle.x, a->shape_angle.y, 0);
     J3DModel_setBaseTRMtx(a->mpModel, mDoMtx_stack_c::get());
 }
-static inline void at_cps_set(daArrow_c *a, cXyz *end) {
-    cM3dGCps_Set(a->mAtCps.mCps, &a->current.pos, end, 5.0f); /* SetStartEnd + SetR(5.0f) */
+static inline void at_cps_set(daArrow_c *a, cXyz *end, cXyz *start = nullptr, bool paired = false) {
+    if (start) {
+        hybridArrow::resetTarget(a);
+        fork60::projectile::mark(gabi::ea(&a->mAtCps), paired ? fork60::projectile::Continue : fork60::projectile::First);
+    }
+    cM3dGCps_Set(a->mAtCps.mCps, start ? start : &a->current.pos, end, 5.0f);
     ArrowCapsuleGeometry *capsule = gabi::at<ArrowCapsuleGeometry>(gabi::ea(a->mAtCps.mCps));
     PSVECSubtract(&capsule->mEnd, &capsule->mStart, &a->mAtCps.mGObjAt.mVec); /* CalcAtVec() */
     dComIfG_Ccsp_Set(&a->mAtCps);
-    dCcMassS_Mng_Set(&a->mAtCps, 1);
+    if (!start || t60::tick30()) dCcMassS_Mng_Set(&a->mAtCps, 1);
 }
 
 static BOOL daArrowExecute(void *i_this);
@@ -113,7 +119,8 @@ static inline void rebound(daArrow_c *a) {
     PSVECScale(&a->speed, &a->speed, -0.1f);
     f32 xz = absXZ(a->speed.x, a->speed.z);
     f32 sy = gabi::fadds_ppc(a->speed.y, xz);
-    a->current.pos.copy(a->old.pos);
+    if (!hybridProjectile::split())
+        a->current.pos.copy(a->old.pos);
     a->mSpinSpeedX = 0x2C00;
     a->speed.y = sy;
 }
@@ -166,7 +173,9 @@ void daArrow_c::_atHit(dCcD_GObjInf *thisObjInf, fopAc_ac_c *hitActor, dCcD_GObj
     gabi::Local<cXyz> hitPos;
     hitPos->set(thisObjInf->mGObjAt.mHitPos.x, thisObjInf->mGObjAt.mHitPos.y, thisObjInf->mGObjAt.mHitPos.z);
     gabi::Local<cXyz> diff;
-    cXyz_mi(hitPos, diff, &current.pos);
+    // FORK: collision dispatch runs after the actor's dt has been restored.
+    const bool split = fork60::mode() == 1 && t60::steps() == 2;
+    cXyz_mi(hitPos, diff, split ? &hybridArrow::geometry(this)->mStart : &current.pos);
     f32 hitDist = std_sqrtf(PSVECSquareMag(diff));
     if (hitDist < mNearestHitDist) { // bge: unordered skips
         mNearestHitDist = hitDist;
@@ -346,7 +355,14 @@ void daArrow_c::arrowShooting() {
     cXyz_pl(&current.pos, sum, step);
     gabi::Local<cXyz> end;
     end->copy(*sum);
-    at_cps_set(this, end);
+    if (hybridProjectile::split()) {
+        if (auto* flight = hybridArrow::find(this)) *flight = {};
+        mpAtHitActor = 0;
+        mHitActorProcID = 0;
+        end->copy(current.pos);
+    } else {
+        at_cps_set(this, end);
+    }
 
     mAtHitPos.copy(*end); /* clrAtHitNormal(); setAtHitPosBuff(&end) */
     mbHitActor = false;
@@ -700,11 +716,16 @@ BOOL daArrow_c::procWait() {
 
 /* 02054040 */
 BOOL daArrow_c::procMove() {
+    const bool physical = hybridProjectile::split();
+    if (physical) {
+        if (t60::first_step()) t60c::unmark(56, this);
+        else if (t60c::marked(56, this)) return TRUE; // pending joint deletion
+    }
     /* true60 (hand, rules 14 / one-sweep-per-frame attack / 6): the in-between steps show the frame's flight (visual only); the tick30 step
      * restores the frame start and runs the original frame: hit reads, the BG line check over the whole frame segment,
      * the AT capsule once per frame (d_a_arrow_t60.h) */
     f32 t60cap = 1.0f;
-    if (ar60::on() && t60::first_step()) {
+    if (!physical && ar60::on() && t60::first_step()) {
         /* visual only: the share of the frame move before the wall the frame's flight stops at (A's resting point,
          * the cross point less speed / 4), so the in-between steps do not show the arrow behind it */
         gabi::Local<cXyz> ahead;
@@ -721,7 +742,7 @@ BOOL daArrow_c::procMove() {
                 t60cap = 0.0f;
         }
     }
-    const s32 t60step =
+    const s32 t60step = physical ? ar60::kOriginal :
         ar60::frameStep(this, &current.pos, &old.pos, &shape_angle.x, speed.x, speed.y, speed.z, 0, t60cap,
                         mpModel ? gabi::ea(&mpModel->mBaseTransformMtx) : 0u);
     if (t60step == ar60::kVisual) {
@@ -732,22 +753,50 @@ BOOL daArrow_c::procMove() {
         return TRUE;
     }
     speedF = 100.0f;
-    PSVECAdd(&current.pos, &speed, &current.pos);
-    gabi::Local<cXyz> step;
-    cXyz_ml(&speed, step, 0.25f);
-    gabi::Local<cXyz> sum;
-    cXyz_pl(&current.pos, sum, step);
-    gabi::Local<cXyz> quarterStepPos;
-    quarterStepPos->copy(*sum);
-    dBgS_LinChk_Set(&mLinChk, &old.pos, quarterStepPos, this);
+    bool falling = false;
+    auto* flight = physical ? hybridArrow::find(this) : nullptr;
+    const bool previous = flight && flight->previous(this);
+    const bool wall = previous && flight->wall;
+    const bool deferred = wall && flight->waiting;
+    bool reflected = false;
+    auto fly = [&] {
+        // The first range crossing changes speed at the end of that move.
+        // Only subsequent intervals start under gravity.
+        if (t60::first_step() && mFlewFar) {
+            gabi::Local<cXyz> offset;
+            cXyz_mi(&current.pos, offset, &mImpactPos);
+            falling = vec_abs(offset) > 25000.f;
+            if (falling) {
+                // Flight back inside the range no longer gets the force.
+                gabi::Local<cXyz> next;
+                cXyz_pl(&current.pos, next, &speed);
+                cXyz_mi(next, offset, &mImpactPos);
+                falling = vec_abs(offset) > 25000.f;
+            }
+        }
+        falling = t60c::held(falling, 50, this);
+        hybridArrow::advance(this, false, falling);
+    };
+    auto line = [&] {
+        gabi::Local<cXyz> step;
+        cXyz_ml(&speed, step, 0.25f);
+        gabi::Local<cXyz> sum;
+        cXyz_pl(&current.pos, sum, step);
+        dBgS_LinChk_Set(&mLinChk, &old.pos, sum, this);
+    };
+    if (!physical) {
+        PSVECAdd(&current.pos, &speed, &current.pos);
+        line();
+    }
     u16 sy = shape_angle.y, sx = shape_angle.x, sz = shape_angle.z;
     mHitAngle.z = sz;
     mHitAngle.x = sx;
     mHitAngle.y = sy;
 
-    if (t60step != ar60::kTick30) /* true60: on the tick30 step the first step's copy stands */
+    if (physical ? t60::first_step() : t60step != ar60::kTick30)
         PSMTXCopy(mpModel ? &mpModel->mBaseTransformMtx : nullptr, &mModelMtx);
-    mBlurAngle.z = mBlurAngle.z + 0x889;
+    if (!deferred)
+        mBlurAngle.z = mBlurAngle.z + (physical ? t60c::share(0x889) : 0x889);
 
     void *poly = static_cast<cBgS_PolyInfo *>(&mLinChk);
     cXyz *crossP = &mLinChk.mLin.mEnd; /* mLinChk.GetCrossP() */
@@ -756,13 +805,19 @@ BOOL daArrow_c::procMove() {
     s32 hitType = 0;      // No hit
     bool bg_check = true; /* HD: the paths join at the background line check */
 
-    if (mAtCps.ChkAtHit()) {
+    if (physical ? previous && hybridArrow::reached(this) : mAtCps.ChkAtHit()) {
         fopAc_ac_c *ac;
         if (mArrowType == TYPE_LIGHT && !mbLinkReflect && (at->mRPrm & 1) /* ChkAtShieldHit */ &&
             (ac = ArrowAtHitActor(at)) != nullptr && fpcM_GetName(ac) == 0xA8 /* fpcNm_PLAYER_e */) {
             ArrowAtHitActor(at); /* mAtCps.GetAtHitAc() */
             hitPos->copy(at->mHitPos);
             mbLinkReflect = true;
+            if (physical) {
+                hybridArrow::stopAt(this, *hitPos);
+                old.pos.copy(current.pos);
+                reflected = true;
+                if (deferred) mBlurAngle.z = mBlurAngle.z + t60c::share(0x889);
+            }
             ShieldReflect(); // Reflected hit
         } else {
             fopAc_ac_c *hitActor;
@@ -816,6 +871,7 @@ BOOL daArrow_c::procMove() {
                         particle_setP1(0x2A1 /* ID_IT_JN_ARWG_HITA00 */, &mImpactPos, temp10);
                         seStartCurrent(this, 0x69DC /* JA_SE_OBJ_LIGHT_ARW_EFF */, 0);
                         fopAcM_delete(this);
+                        if (physical) return TRUE;
                     }
                     // otherwise: no hit (pass through)
                 } else if (hitWasBlocked) {
@@ -843,6 +899,7 @@ BOOL daArrow_c::procMove() {
                         gabi::at<ArrowWords>(self(&mHitJointOffset))->x =
                             (u32)gabi::at<ArrowWords>(self(temp12.get()))->x;
                     } else if (jnt == -3 /* JntHitIdx_DELETE_e */) {
+                        if (physical) t60c::mark(56, this);
                         fopAcM_delete(this);
                         return TRUE;
                     }
@@ -858,6 +915,7 @@ BOOL daArrow_c::procMove() {
         }
 
         if (hitType == 1) { // Blocked hit
+            if (physical) hybridArrow::stopAt(this, *hitPos);
             rebound(this);
             set_model_mtx(this);
             seStartCurrent(this, 0x287A /* JA_SE_LK_ARROW_REBOUND */, 0x20);
@@ -880,8 +938,60 @@ BOOL daArrow_c::procMove() {
         }
     }
 
+    if (physical && bg_check && (!wall || reflected)) {
+        fly();
+        line();
+        const bool blocked = cBgS_LineCross(dComIfG_Bgsp(), &mLinChk);
+        if (blocked) hybridArrow::stopAt(this, *crossP);
+        const bool paired = previous && !reflected && t60::tick30();
+        gabi::Local<cXyz> start;
+        start->copy(paired ? hybridArrow::geometry(this)->mStart : old.pos);
+        if (!blocked && check_water_in()) {
+            set_model_mtx(this);
+            return TRUE;
+        }
+        at_cps_set(this, crossP, start, paired);
+        if (flight) {
+            *flight = {};
+            flight->actor = this;
+            flight->id = mBsPcId;
+            flight->step = t60_step_counter();
+            flight->x = current.pos.x;
+            flight->y = current.pos.y;
+            flight->z = current.pos.z;
+            flight->wall = blocked;
+        }
+        if (blocked && flight) {
+            if (cBgS_ChkPolySafe(dComIfG_Bgsp(), poly) && dBgS_ChkMoveBG(dComIfG_Bgsp(), poly))
+                fork60::passengers::attach(gabi::ea(poly), gabi::ea(&mImpactPos));
+            // Position stops now. Resolve the first actor vs. wall once
+            // Move has seen the segment ending at this exact obstruction.
+            set_model_mtx(this);
+            return TRUE;
+        }
+        bg_check = blocked;
+    }
     if (bg_check) {
-        if (cBgS_LineCross(dComIfG_Bgsp(), &mLinChk)) {
+        if (physical || cBgS_LineCross(dComIfG_Bgsp(), &mLinChk)) {
+            // FORK: a mesh can disappear while the collision server
+            // resolves a competing actor hit. Never use the recycled slot.
+            if (wall && !deferred && t60::tick30()) {
+                // Midpoint Move saw only fast receivers. Submit exactly
+                // the clipped segment to the closing Move, with no new
+                // flight, then read its result before any wall effects.
+                flight->waitForSlow(this, poly);
+                hybridArrow::resetTarget(this);
+                fork60::projectile::mark(gabi::ea(&mAtCps), fork60::projectile::Stopped);
+                dComIfG_Ccsp_Set(&mAtCps);
+                dCcMassS_Mng_Set(&mAtCps, 1);
+                set_model_mtx(this);
+                return TRUE;
+            }
+            if (wall && (flight->removed || !cBgS_ChkPolySafe(dComIfG_Bgsp(), poly))) {
+                t60c::mark(56, this);
+                fopAcM_delete(this);
+                return TRUE;
+            }
             mImpactPos.copy(*crossP);
             gabi::Local<cXyz> back;
             cXyz_ml(&speed, back, 0.25f);
@@ -955,6 +1065,10 @@ BOOL daArrow_c::procMove() {
                     particle_setP1(0xC /* ID_AK_JN_NG */, &mImpactPos, temp9);
                     seStartCurrent(this, 0x287A /* JA_SE_LK_ARROW_REBOUND */, mtrlSndId);
                 } else {
+                    if (wall && dBgS_ChkMoveBG(dComIfG_Bgsp(), poly)) {
+                        flight->restoreTip(this);
+                        hybridArrow::carry(this, poly);
+                    }
                     seStartCurrent(this, 0x2879 /* JA_SE_LK_ARROW_HIT */, mtrlSndId);
                 }
             }
@@ -963,13 +1077,29 @@ BOOL daArrow_c::procMove() {
         }
     }
 
+    // A deferred wall belongs to the preceding interval. Start this
+    // interval in its resolved procedure so the latch doesn't swallow
+    // the first two halves of a rebound or delay the next shake tick.
+    if (deferred && !reflected && t60::first_step()) {
+        t60c::procBegin(1, this, t60c::procWord(mCurrProcFunc));
+        if (proc_is(this, A_procReturn)) {
+            old.pos.copy(current.pos);
+            return procReturn();
+        }
+    }
+    // The procedure latch holds a midpoint impact through the second
+    // execute. Never arm another forward capsule after sticking or bouncing.
+    if (physical && (!t60::tick30() || !proc_is(this, A_procMove))) {
+        set_model_mtx(this);
+        return TRUE;
+    }
     if (proc_is(this, A_procWater)) {
         set_model_mtx(this);
     } else {
         gabi::Local<cXyz> d;
         cXyz_mi(&current.pos, d, &mImpactPos);
         if (vec_abs(d) > 25000.0f) { // ble: unordered skips
-            f32 vy = speed.y - 2.0f;
+            f32 vy = falling ? (f32)speed.y : speed.y - 2.0f;
             if (vy < -100.0f) { // bge
                 vy = -100.0f;
             }
@@ -991,6 +1121,7 @@ BOOL daArrow_c::procMove() {
         createBlur();
 
         set_model_mtx(this);
+        if (physical) return TRUE;
 
         gabi::Local<cXyz> step2;
         cXyz_ml(&speed, step2, 1.25f);
@@ -1005,31 +1136,37 @@ BOOL daArrow_c::procMove() {
 
 /* 02055450 */
 BOOL daArrow_c::procReturn() {
+    const bool physical = hybridProjectile::split();
     /* true60 (hand, rules 14 / 6): the in-between steps show the frame's fall and spin (visual only); the tick30 step
      * restores the frame start and runs the original frame (d_a_arrow_t60.h) */
-    if (ar60::frameStep(this, &current.pos, &old.pos, &shape_angle.x, speed.x, speed.y - 2.0f, speed.z,
+    if (!physical && ar60::frameStep(this, &current.pos, &old.pos, &shape_angle.x, speed.x, speed.y - 2.0f, speed.z,
                         (s16)mSpinSpeedX, 1.0f, mpModel ? gabi::ea(&mpModel->mBaseTransformMtx) : 0u) ==
         ar60::kVisual) {
         speedF = 0.0f;
         set_model_mtx(this);
         return TRUE;
     }
-    f32 sy = speed.y - 2.0f;
     speedF = 0.0f;
-    speed.y = sy;
-    PSVECAdd(&current.pos, &speed, &current.pos);
-    shape_angle.x = shape_angle.x + mSpinSpeedX;
+    if (physical) {
+        hybridArrow::advance(this, true, true);
+        shape_angle.x = shape_angle.x + t60c::share(mSpinSpeedX);
+    } else {
+        speed.y = speed.y - 2.0f;
+        PSVECAdd(&current.pos, &speed, &current.pos);
+        shape_angle.x = shape_angle.x + mSpinSpeedX;
+    }
     gabi::Local<cXyz> step;
     cXyz_ml(&speed, step, 0.25f);
     gabi::Local<cXyz> quarterStepPos;
     cXyz_pl(&current.pos, quarterStepPos, step);
-    mWaterEffect = daPy_lk_c_setItemWaterEffect(this, mWaterEffect, 1);
+    if (!physical) mWaterEffect = daPy_lk_c_setItemWaterEffect(this, mWaterEffect, 1);
     dBgS_LinChk_Set(&mLinChk, &old.pos, quarterStepPos, this);
-    setBlur();
+    if (!physical || t60::tick30()) setBlur();
 
     if (cBgS_LineCross(dComIfG_Bgsp(), &mLinChk)) {
         void *triPla = dBgS_GetTriPla(dComIfG_Bgsp(), static_cast<cBgS_PolyInfo *>(&mLinChk));
         if (triPla) { /* HD: null check */
+            if (physical) cXyz_mi(&mLinChk.mLin.mEnd, &current.pos, step);
             f32 temp2 = vec_abs(&speed);
             gabi::Local<cXyz> temp1;
             C_VECReflect(&speed, triPla, temp1);
@@ -1044,10 +1181,11 @@ BOOL daArrow_c::procReturn() {
                 mBounceGround = true;
             }
         }
-    } else if (mBounceGround && speed.y < 0.0f) { // bge: unordered skips
+    } else if ((!physical || t60::tick30()) && mBounceGround && speed.y < 0.0f) { // bge: unordered skips
         fopAcM_delete(this);
     }
 
+    if (physical) mWaterEffect = daPy_lk_c_setItemWaterEffect(this, mWaterEffect, 1);
     set_model_mtx(this);
 
     return TRUE;
@@ -1057,8 +1195,15 @@ BOOL daArrow_c::procReturn() {
 BOOL daArrow_c::procStop_BG() {
     /* true60 (hand, 30 Hz visual-motion): the 30 Hz form, on the tick30 step only (timers, the moving background's frame transform, the
      * CO sphere and its pick-up read once per tick30 collision Move) */
-    if (!t60c::end())
+    if (!t60c::end()) {
+        // FORK: move the attachment at the physical rate. Pickup and
+        // lifetime still belong to the closing execute.
+        if (hybridArrow::follow(this)) {
+            set_model_mtx(this);
+            return TRUE;
+        }
         return ar60::stopBgPicture(this); /* (an earlier step's own shake, a picture) */
+    }
     speedF = 0.0f;
     void *poly = static_cast<cBgS_PolyInfo *>(&mLinChk); /* mLinChk's cBgS_PolyInfo */
 
@@ -1090,6 +1235,7 @@ BOOL daArrow_c::procStop_BG() {
 
     if (dBgS_ChkMoveBG(dComIfG_Bgsp(), poly)) {
         dBgS_MoveBgTransPos(dComIfG_Bgsp(), poly, true, &mImpactPos, &current.angle, &shape_angle);
+        if (hybridProjectile::split()) mHitAngle.y = shape_angle.y;
         temp2 = TRUE;
     }
 
@@ -1366,6 +1512,10 @@ BOOL daArrow_c::_execute() {
                            gabi::at<void>(p));
         }
         t60c::procEnd(1, this, t60c::procWord(mCurrProcFunc));
+    } else if (vidx != 0 && proc_is(this, A_procStop_BG) && hybridArrow::follow(this)) {
+        // FORK: the procedure latch holds timers after a new stick. The
+        // supporting mesh can still move during that first closing step.
+        set_model_mtx(this);
     }
 
     u32 cx = gabi::at<ArrowWords>(self(&current.pos))->x, cy = gabi::at<ArrowWords>(self(&current.pos))->y,

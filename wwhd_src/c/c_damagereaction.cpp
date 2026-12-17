@@ -3,6 +3,7 @@
 #include "c/c_damagereaction.h"
 #include "true60.h"
 #include "d/fork_contact.h"
+#include "d/fork_hybrid.h" // FORK
 #include "c/c_damagereaction_facedown_t60.h" /* frame 72: the face-down flag once per frame */
 #include "c/c_damagereaction_carrier_t60.h" /* rider rule: hold on a 30 Hz carrier */
 #include "c/c_damagereaction_bounce_t60.h" /* the landing bounce once per frame */
@@ -54,6 +55,7 @@ static inline u32 t60dr_frame() { return t60dr_frame_tag(); }
  * collider status). Only at dt < 1. */
 namespace {
 struct T60drPush {
+    u32 process; // FORK: mStts can be reused within one pair
     u32 frame; /* the 30 Hz frame tag it was held in (an entry left by a call that missed its tick30 step is stale) */
     f32 held[3];
 };
@@ -126,6 +128,29 @@ struct T60drFall {
 };
 std::unordered_map<u32, T60drFall> t60drFalls;
 }  // namespace
+// FORK: a hit between the two checks starts a new trajectory. The old
+// floor correction, pivot and displacement belong to the standing body.
+static bool hybrid_throw(const damagereaction* dr) {
+    return t60::dt() == .5f && t60::steps() == 2 && fork60::mode() == 1 &&
+           (dr->mEnemyType == damagereaction::TYPE_BOKOBLIN || dr->mEnemyType == damagereaction::TYPE_MOBLIN) &&
+           dr->mKnockedDown == 1 && dr->mLaunched && dr->mKnockbackSpeed != 0.f;
+}
+static bool hybrid_launch(damagereaction* dr, int react) {
+    if (react != 1 || !t60::tick30() || !hybrid_throw(dr)) return false;
+    const u32 key = gabi::ea(dr);
+    t60drPos::s_entries.erase(key);
+    t60drSpeedMoves.erase(key);
+    t60drFalls.erase(key);
+    return true;
+}
+static f32 hybrid_flight_share(damagereaction* dr, f32 v, f32 quarter) {
+    const f32 share = gabi::fmuls_ppc(v, quarter);
+    if (!hybrid_throw(dr) || dr->mInvincibleTimer != 0) return share;
+    // Move v/4 before subtracting 12. Halfway along that arc is
+    // v/8 + 3/8. Shorten the correction when gravity reaches the cap.
+    const f32 drop = v <= -200.f ? 0.f : v < -194.f ? v + 200.f : 6.f;
+    return gabi::fadds_ppc(share, drop * .0625f);
+}
 /* the step's fall term (dt = 1: not called; the original's fmadds) */
 static f32 t60dr_fall_step(damagereaction* dr, f32 quarter, f32* exactY = nullptr) {
     const f32 v = dr->mpEnemy->speed.y;
@@ -134,12 +159,12 @@ static f32 t60dr_fall_step(damagereaction* dr, f32 quarter, f32* exactY = nullpt
         T60drFall& e = t60drFalls[a];
         e.frame = frame, e.start = v, e.left = v;
         e.y0 = dr->mpEnemy->current.pos.y, e.launched = false;
-        e.sum = gabi::fmuls_ppc(v, quarter);
+        e.sum = hybrid_flight_share(dr, v, quarter); // FORK
         return e.sum;
     }
     auto it = t60drFalls.find(a);
     if (it == t60drFalls.end() || it->second.frame != frame)
-        return gabi::fmuls_ppc(v, quarter); /* no first-step move this frame: the step's own */
+        return hybrid_flight_share(dr, v, quarter); // FORK: includes a closing-step launch
     T60drFall& e = it->second;
     if (v != e.left)
         e.start = v, e.launched = true;
@@ -251,12 +276,16 @@ static void t60dr_push_step(const cXyz* cc, f32 out[3], f32* whole = nullptr) {
     f32 dt = t60::dt();
     auto it = t60drPushes.find(a);
     bool known = it != t60drPushes.end() && it->second.frame == frame;
+    // Only the body writer has a status here. Ice uses an unrelated vector.
+    const u32 process = whole && fork60::contact::active() ? gabi::load<u32>(a + 0x10) : 0;
+    if (whole && fork60::contact::active() && known && it->second.process != process) known = false;
     T60drPush* e = it != t60drPushes.end() ? &it->second : &t60drPushes[a];
     f32 x = cc->x, y = cc->y, z = cc->z;
     bool fresh = x != 0.0f || y != 0.0f || z != 0.0f;
     bool held = known && (e->held[0] != 0.0f || e->held[1] != 0.0f || e->held[2] != 0.0f);
     /* true60 (c_damagereaction_push_t60.h): a later step's push is an in-between Move's (A: next frame) */
     if (!known || t60::first_step() || (fresh && !held && t60drPush::takeLate() && !fork60::contact::active())) {
+        e->process = process;
         e->frame = frame;
         e->held[0] = x, e->held[1] = y, e->held[2] = z;
     }
@@ -1664,6 +1693,7 @@ static s32 dr_damage_set(u32 address) {
         break;
     }
 
+    const bool freshLaunch = hybrid_launch(dr, react); // FORK
     if (dr->mSkipMoveOnce == 0 && test_sw == 0) {
         if (dr->mDownTimers[0] == 0) {
             // HD: action 18 cancels the additional forward displacement.
@@ -1733,14 +1763,11 @@ static s32 dr_damage_set(u32 address) {
                     f32 push[3];
                     if (dt != 1.0f) {
                         t60dr_push_step(pStts->GetCCMoveP(), push, t60PosHeld);
-                        // FORK: the compensated write rebuilds the whole frame
-                        // from t60PosHeld. Include the new displacement once there too.
-                        const auto extra = fork60::contact::extra(gabi::ea(pStts), push[0], push[2]);
+                        // FORK: the closing writer reconstructs both halves from t60PosHeld.
+                        const auto extra = fork60::contact::extra(gabi::ea(pStts), push[0], push[2], t60PosHeld);
                         if (extra.x || extra.z) {
                             push[0] += extra.x;
                             push[2] += extra.z;
-                            t60PosHeld[0] += extra.x;
-                            t60PosHeld[2] += extra.z;
                         }
                         moveX = push[0];
                         t60PosPush = true;
@@ -1891,7 +1918,8 @@ static s32 dr_damage_set(u32 address) {
         }
     }
 
-    if (dr->mAcch.ChkGroundHit() && !t60drb::skip(&dr->mBounceCount, gabi::ea(dr), dr->mpEnemy.get())) { /* true60: one ground reaction a frame */
+    // FORK: a real new impact must not restore the pre-hit stop either.
+    if (dr->mAcch.ChkGroundHit() && (freshLaunch || !t60drb::skip(&dr->mBounceCount, gabi::ea(dr), dr->mpEnemy.get()))) {
         if (dr->mKnockedDown != 0 && react == 0 && (dr->mBounceCount == 0 || !(dr->mpEnemy->speed.y > -100.0f))) {
             react = 0x14;
             t60drb::entry(gabi::ea(dr), dr->mpEnemy.get()); /* true60: the speed before the bounce */

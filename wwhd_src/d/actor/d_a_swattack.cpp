@@ -8,6 +8,7 @@
  */
 #include "d/actor/d_a_swattack.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
+#include "d/actor/fork_puzzle.h"
 
 static dCcD_SrcCyl l_cyl_src;
 
@@ -41,8 +42,9 @@ cPhs_State daSwAt_c::_create() {
 
 /* 024A0CBC */
 bool daSwAt_c::_execute() {
+    if (!fork60::step()) return true;
     t60w::Guard<daSwAt_c> t60g(this, t60objw::Logic<daSwAt_c>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
-    if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
+    if (t60g.skip && !hybridPuzzle::pair())
         return true;
     bool triggered = false;
     if (mCyl.ChkTgHit()) {
@@ -91,7 +93,9 @@ bool daSwAt_c::_execute() {
         }
     }
 
-    if (triggered) {
+    // Read each Move before the next registration clears it. Sustained
+    // hits need no further writes until the room switch has been reset.
+    if (triggered && (!hybridPuzzle::pair() || !dComIfGs_isSwitch(mSwitchNo, home.roomNo))) {
         dComIfGs_onSwitch(mSwitchNo, home.roomNo);
     }
 

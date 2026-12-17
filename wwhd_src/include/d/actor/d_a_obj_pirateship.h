@@ -155,6 +155,7 @@ struct Act_c : fopAc_ac_c {
     BOOL Delete();
     void pirateCreate(be<s32>* indices);
     void set_mtx();
+    void setDeckMtx(bool midpoint);
     BOOL CreateHeap();
     BOOL Draw();
     void partsCreate();

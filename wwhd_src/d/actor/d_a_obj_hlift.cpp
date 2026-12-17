@@ -373,11 +373,14 @@ s32 Act_c::Execute(gptr<Mtx34>* out) {
         gabi::store<s16>(bg + 0xAE, s16(s16(shape_angle.y) - previousYaw));
     };
     float offset = lift.split ? float(mVibOffsetY) : 0.f;
+    float sampleY = 0.f;
     const bool intermediate = lift.advance(this, offset, [&](fork60::lift::Pose& end) {
+        sampleY = end.y;
         bool stop = false;
         if ((mMode == Mode_L_U || mMode == Mode_U_L) && s16(mTimeLag) <= 0) {
             const bool up = mMode == Mode_L_U;
             const float d = distance(this), homeY = home.pos.y;
+            sampleY = fork60::lift::liftEnd(end.y, homeY, d, mMoveSpeed, up, lift.dt * float(t60::step()));
             end.y = fork60::lift::liftEnd(end.y, homeY, d, mMoveSpeed, up);
             stop = end.y == (up ? homeY + d : homeY);
         }
@@ -394,6 +397,8 @@ s32 Act_c::Execute(gptr<Mtx34>* out) {
     if (lift.split)
         mVibOffsetY = offset;
     if (intermediate) {
+        // FORK: the physical mesh and yaw use the speed-first ramp.
+        current.pos.y = sampleY;
         rot_set();
         publishYaw();
         set_mtx();

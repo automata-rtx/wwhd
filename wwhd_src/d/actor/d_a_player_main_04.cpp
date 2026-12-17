@@ -23,8 +23,10 @@
 #include "d/actor/d_a_player_seinit_t60.h"
 #include "d/actor/d_a_player_swshsnd_t60.h"
 #include "d/actor/d_a_player_crawl_t60.h"
+#include "d/actor/d_a_player_climb_hybrid.h" // FORK
 #include "d/actor/d_a_player_neckdmg_t60.h" /* true60: the damage neck eases at the full step */
 #include "d/actor/d_a_player_at_t60.h"
+#include "d/fork_blade.h" // FORK
 #include "d/actor/d_a_player_maba_t60.h"
 #include "d/actor/d_a_player_hatwind_t60.h"
 #include "d/actor/d_a_player_necktgt_t60.h" /* true60 */
@@ -184,7 +186,8 @@ static inline bool lk_hybridPhysicalCarrier(fopAc_ac_c* carrier) {
     const u32 actor = gabi::ea(carrier);
     const s16 profile = gabi::load<s16>(actor + 0x0E);
     return fork60::lift::stepping(actor) ||
-           ((profile == 0x78 || profile == 0x7B) && !t60wc::isWhole(actor) &&
+           ((profile == 0x39 || profile == 0x44 || profile == 0x6F || profile == 0x78 || profile == 0x7B) &&
+            !t60wc::isWhole(actor) &&
             !t60_held(gabi::load<u32>(actor + 4)));
 }
 
@@ -4169,7 +4172,13 @@ void daPy_lk_c::setCollision() {
          * positions on the frame's first step) to its end positions, the spin cylinder moved from its last tick30
          * position (its AT vector = the frame's move); an AT start on any step of the frame takes the start form
          * (StartCAt; root -> top only, no sweep vector), as the original's one update at the frame's end does. */
-        if (lkT60_atFrameSet()) {
+        // FORK: a real midpoint attack for receivers with half-step hit
+        // readers. The closing Move still supplies the original long sweep
+        // to frame-only receivers. See fork_blade_server.h.
+        const bool blade = fork60::blade::active() && t60::dt() == .5f &&
+                           mEquipItem == LinkItemConstants::daPyItem_SWORD_e;
+        const bool midBlade = blade && !t60::tick30();
+        if (lkT60_atFrameSet() || midBlade) {
             const bool started = (rflg & LinkCollisionConstants::daPyRFlg0_UNK1) || lkT60_atStartedInFrame();
             proc = mCurProc;
             if (proc == LinkCollisionConstants::daPyProc_CUT_TURN_e ||
@@ -4213,10 +4222,18 @@ void daPy_lk_c::setCollision() {
             }
         }
         /* true60 (the one-sweep-per-frame attack rule): registered for the frame's tick30 collision Move only (one sweep per 30 Hz frame) */
-        if (lkT60_atStep()) {
+        if (lkT60_atStep() || midBlade) {
+            // FORK: if a swing started halfway through this pair the two
+            // trailing capsules belong only to its second physical segment.
+            const bool spin = (mAtCyl.mObjAt.mSPrm & 1) != 0;
+            const bool start = (rflg & LinkCollisionConstants::daPyRFlg0_UNK1) != 0;
+            const bool extra = blade && !spin && !midBlade && !start && lkT60_atStartedInFrame();
+            if (blade)
+                fork60::blade::mark(spin ? gabi::ea(&mAtCyl) : gabi::ea(&mAtCps[0]), start, extra);
             LinkCollision_setCollider(&mAtCyl);
-            LinkCollision_setMass(&mAtCyl);
+            LinkCollision_setMass(&mAtCyl); // FORK: vegetation samples both physical poses
             for (u32 i = 0; i < 3; i++) {
+                if (extra && i) mAtCps[i].mObjAt.mSPrm = mAtCps[i].mObjAt.mSPrm | 1;
                 LinkCollision_setCollider(&mAtCps[i]);
                 LinkCollision_setMass(&mAtCps[i]);
             }
@@ -4638,7 +4655,8 @@ BOOL daPy_lk_c::execute() {
     LinkUpdate_copyAngles(current.angle, l_debug_current_angle);
     mCameraInfoIdx = (s32)dComIfGp_getPlayerCameraID(0); /* mCameraInfoIdx */
     mExecStartPos.copy(current.pos);
-    if (mCurProc != LinkUpdateConstants::daPyProc_HOOKSHOT_FLY_e /* daPyProc_HOOKSHOT_FLY_e */ && !(dComIfGp_getPlayerStatus0() & LinkPoseConstants::daPyStts0_SHIP_RIDE_e) &&
+    const bool climbCarry = hybridClimb::beforeCarry(this); // FORK: one owner through the pull-up
+    if (!climbCarry && mCurProc != LinkUpdateConstants::daPyProc_HOOKSHOT_FLY_e /* daPyProc_HOOKSHOT_FLY_e */ && !(dComIfGp_getPlayerStatus0() & LinkPoseConstants::daPyStts0_SHIP_RIDE_e) &&
         !(mModeFlg & (LinkUpdateConstants::ModeFlg_ROPE | LinkUpdateConstants::ModeFlg_CLIMB | LinkUpdateConstants::ModeFlg_LADDER)) && mCurProc != LinkUpdateConstants::daPyProc_DEMO_TOOL_e && mAcch.m_ground_h != -1000000000.0f &&
         !(mNoResetFlg0 & (daPyFlg0_UNK20000000 | daPyFlg0_UNK80000000)) && LinkUpdateApi::ChkPolySafe(dComIfG_Bgsp(), static_cast<cBgS_PolyInfo*>(&mAcch.m_gnd)) &&
         LinkPoseApi::ChkMoveBG(dComIfG_Bgsp(), static_cast<cBgS_PolyInfo*>(&mAcch.m_gnd))) {
@@ -4664,7 +4682,7 @@ BOOL daPy_lk_c::execute() {
      * Link (rule 14, same step), no coupling to hold; a carrier whose actor is unknown counts as unconverted. */
     if (t60::steps() > 1 && (((dComIfGp_getPlayerStatus0() & LinkPoseConstants::daPyStts0_SHIP_RIDE_e) &&
                               lk_t60CarrierUnconverted(dComIfGp_getShipActor())) ||
-        ((!fork60::enabled() || mAcch.ChkGroundHit()) && mAcch.m_ground_h != -1000000000.0f &&
+        (!climbCarry && (!fork60::enabled() || mAcch.ChkGroundHit()) && mAcch.m_ground_h != -1000000000.0f &&
          LinkUpdateApi::ChkPolySafe(dComIfG_Bgsp(), static_cast<cBgS_PolyInfo*>(&mAcch.m_gnd)) &&
          LinkPoseApi::ChkMoveBG(dComIfG_Bgsp(), static_cast<cBgS_PolyInfo*>(&mAcch.m_gnd)) &&
          lk_t60CarrierUnconverted(LinkPoseApi::GetActorPointer(dComIfG_Bgsp(), (u32)mAcch.m_gnd.mBgIndex))))) {
@@ -4743,9 +4761,11 @@ BOOL daPy_lk_c::execute() {
     }
     /* true60 (d_a_player_bghit_t60.h): window 2 - the frame's later steps decide on the frame-end BG
      * check's hits (setDemoData / endDemoMode / checkNextMode, setStickData, the procedure dispatch) */
-    lkT60Bg::begin(mAcch.m_flags, mAcchCir[0].m_flags, mAcchCir[1].m_flags, mAcchCir[2].m_flags, lkT60_frameTag());
-    lkT60_gaViewBegin(mGroundAngle); /* true60 (d_a_player_footga_t60.h): the frame-start ground angle */
-    lkT60GcView::begin(mGroundCode); /* true60 (d_a_player_landhist_t60.h): the frame-start ground code */
+    const bool liveTerrain = lkT60Bg::decisionBegin(this, lkT60_frameTag());
+    if (!liveTerrain) {
+        lkT60_gaViewBegin(mGroundAngle);
+        lkT60GcView::begin(mGroundCode);
+    }
     setDemoData();
     setStickData();
     if (mEquipItem == LinkUpdateConstants::dItemNo_GRAPPLING_HOOK_e /* dItemNo_GRAPPLING_HOOK_e */ && (mCurProc == LinkUpdateConstants::daPyProc_ROPE_SUBJECT_e || mCurProc == LinkUpdateConstants::daPyProc_ROPE_MOVE_e)) {
@@ -4780,8 +4800,9 @@ BOOL daPy_lk_c::execute() {
         /* true60 (d_a_player_bghit_t60.h deadChangeHeld): changeDeadProc on the first step only */
         if (!(!lkT60ChgHeld && changeDemoProc()) && !(!lkT60Bg::deadChangeHeld() && changeDeadProc()) &&
             mCurProc != LinkUpdateConstants::daPyProc_DEMO_LAVA_DAMAGE_e && mCurProc != LinkUpdateConstants::daPyProc_DEMO_FREEZE_DAMAGE_e) {
-            if (lkT60ChgHeld || !changeAutoJumpProc()) {
-                if (!lkT60Bg::swimInHeld()) /* true60: the water entry on the frame's first step */
+            const bool contact = liveTerrain && mCurProc == lkT60Bg::midpoint.proc && !mDemo.mDemoType;
+            if ((lkT60ChgHeld && !(contact && lkT60Bg::midpoint.edge)) || !changeAutoJumpProc()) {
+                if (!lkT60Bg::swimInHeld() || (contact && lkT60Bg::midpoint.water))
                     changeSwimProc();
             }
         }
@@ -4813,7 +4834,9 @@ BOOL daPy_lk_c::execute() {
     }
     lkT60_procOpen(gabi::ea(&mCurProc)); /* true60 (rule 1, 2026-11-17): first step: inits from here on mark */
     lkT60Maba::body_start(); /* true60 (d_a_player_maba_t60.h kKeyB): the body's calls match the tick30 body's */
-    if (lk_t60FirstExec() || !((s_lkT60ProcHold.valid && s_lkT60ProcHold.tag == lkT60_frameTag() &&
+    const bool freshLanding = liveTerrain && lkT60Bg::midpoint.landing && mAcch.ChkGroundHit() &&
+                              mCurProc == lkT60Bg::midpoint.proc && hybridLink::ordinary(this);
+    if (lk_t60FirstExec() || freshLanding || !((s_lkT60ProcHold.valid && s_lkT60ProcHold.tag == lkT60_frameTag() &&
                                 s_lkT60ProcHold.proc == (s32)mCurProc) ||
                                lkT60_midHeld((s32)mCurProc, lkT60_frameTag()))) { /* held: entered on the first step
                                                                                    * (or a middle step) */
@@ -4821,7 +4844,7 @@ BOOL daPy_lk_c::execute() {
         if (idx != 0) {
             /* true60: a body of a procedure entered at an earlier step of this frame does not
              * see the ground hit (it waits for the frame-end check) */
-            const bool lkT60EntryHid = lkT60Bg::entryHideBegin(mAcch.m_flags, gabi::ea(&mCurProc), lkT60_frameTag());
+            const bool lkT60EntryHid = !freshLanding && lkT60Bg::entryHideBegin(mAcch.m_flags, gabi::ea(&mCurProc), lkT60_frameTag());
             u32 obj = b + (s32)mCurProcFunc.d;
             if (idx < 0) {
                 gabi::call_ptr(mCurProcFunc.f, obj);
@@ -4842,6 +4865,8 @@ BOOL daPy_lk_c::execute() {
      * body's unmatched noted draws here (inits: where the procedure called them) */
     lkT60Maba::body_end(b);
     lkT60Crawl_afterBody(this);
+    if (liveTerrain && mCurProc != lkT60Bg::midpoint.proc)
+        hybridLink::remainder.begin(this);
     lkT60GcView::end(mGroundCode); /* true60: the step's real ground code back */
     lkT60_gaViewEnd(mGroundAngle); /* true60: the step's real ground angle back */
     lkT60Bg::end(mAcch.m_flags, mAcchCir[0].m_flags, mAcchCir[1].m_flags, mAcchCir[2].m_flags); /* true60: the real hits back, the part's own writes kept */
@@ -4868,7 +4893,8 @@ BOOL daPy_lk_c::execute() {
     u32 sp14z, sp14x, sp14y;
     sp14z = lk_fbits(current.pos.z);
     sp14x = lk_fbits(current.pos.x);
-    sp14y = lk_fbits(current.pos.y);
+    const f32 moveStartY = current.pos.y;
+    sp14y = lk_fbits(moveStartY);
     if (lkT60Land::frameStartStep()) { /* true60: the frame start for the landing frame's check */
         lkT60Land::frameStart(this, lkT60_frameTag(), LinkPoseApi::checkHeavyStateOn(this) != 0);
     }
@@ -4884,6 +4910,7 @@ BOOL daPy_lk_c::execute() {
         f32 crawlDt = lkT60Crawl_moveOpen();
         posMove();
         lkT60Crawl_moveClose(crawlDt);
+        hybridClimb::afterMove(this); // FORK
     }
     mOldSpeed.copy(speed);
     u32 sp8z = lk_fbits(current.pos.z);
@@ -4920,7 +4947,7 @@ BOOL daPy_lk_c::execute() {
         /* true60 (d_a_player_stepdown_t60.h): the lift-off frame ends where A's does */
         f32 lkY = current.pos.y, lkVy = speed.y;
         bool lkGnd = false;
-        if (lkT60_liftOffStep((mAcch.m_flags & dBgS_Acch::GROUND_HIT) != 0,
+        if (!hybridLink::remainder.active(this) && lkT60_liftOffStep((mAcch.m_flags & dBgS_Acch::GROUND_HIT) != 0,
                               (mModeFlg & 0x10452822) != 0 || (mNoResetFlg0 & 0x80000000) != 0, mAcch.m_ground_h, lkY,
                               lkVy, lkGnd)) {
             current.pos.y = lkY;
@@ -4932,6 +4959,10 @@ BOOL daPy_lk_c::execute() {
     if (t60::dt() != 1.0f) /* true60 (d_a_player_landhist_t60.h): the direct-hit bits as A's check */
         mAcch.m_flags = lkT60LandHist::apply(mAcch.m_flags, mAcch.m_ground_h, mAcch.m_ground_up_h,
                                              (mModeFlg & 0x10452822) != 0, lkT60_frameTag());
+    if (hybridLink::split() && (t60::first_step() || hybridLink::remainder.active(this)))
+        lkT60Bg::midpoint.checked(this, lkT60_frameTag(), acf, moveStartY,
+                                  !(lkT60SnapF & dBgS_Acch::GROUND_HIT) && (mAcch.m_flags & dBgS_Acch::GROUND_HIT) &&
+                                  current.pos.y < lkT60SnapY);
     checkLavaFace(oldPos.get(), 0);
     if (mModeFlg & LinkPoseConstants::ModeFlg_SWIM) { /* ModeFlg_SWIM */
         if ((mNoResetFlg0 & daPyFlg0_UNK100) && !checkSwimFallCheck()) {

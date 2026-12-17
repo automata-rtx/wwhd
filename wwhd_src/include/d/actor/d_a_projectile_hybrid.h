@@ -50,19 +50,25 @@ static inline bool falling(A* a) {
 // at large heights and when the second gravity step hits maxFallSpeed.
 // Reconcile only when neither BG nor another actor changed the arc.
 template<class A>
-static inline void dropHeight(A* a, float y, float vy) {
+static inline void clampedHeight(A* a, float y, float vy, float limit, bool free) {
     const float start = held(a, 41, y);
     const float launch = held(a, 42, vy);
     const float g = held(a, 43, a->gravity);
-    const float cap = held(a, 44, a->maxFallSpeed);
+    const float cap = held(a, 44, limit);
     const float midSpeed = held(a, 45, a->speed.y);
     const float midY = held(a, 46, a->current.pos.y);
-    if (t60::tick30() && y == midY && vy == midSpeed && g == a->gravity &&
-        cap == a->maxFallSpeed && a->mStts.m_cc_move.y == 0.f) {
+    const bool paired = t60c::held(t60::first_step() && free, 47, a);
+    if (t60::tick30() && paired && free && y == midY && vy == midSpeed &&
+        g == a->gravity && cap == limit) {
         const float end = launch + g < cap ? cap : launch + g;
         a->speed.y = end;
         a->current.pos.y = start + end;
     }
+}
+
+template<class A>
+static inline void dropHeight(A* a, float y, float vy) {
+    clampedHeight(a, y, vy, a->maxFallSpeed, a->mStts.m_cc_move.y == 0.f);
 }
 
 // At sea coordinates, adding half a float speed twice can lose an ulp

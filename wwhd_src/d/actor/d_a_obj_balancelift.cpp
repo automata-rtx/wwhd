@@ -3,6 +3,8 @@
  */
 #include "d/actor/d_a_obj_balancelift.h"
 #include "d/fork_hybrid.h"
+#include "d/actor/fork_surface.h"
+#include "d/actor/fork_balance.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
 static daBalancelift_HIO_c l_HIO;
 static BalanceDebugTuning sDebugTuning;
@@ -44,11 +46,86 @@ s32 daObjBlift_ride_actor_check(fopAc_ac_c* actor) {
     }
     return type == BALANCE_AM2 || type == BALANCE_NPC_OS || type == BALANCE_NPC_CB1;
 }
+// FORK: the coupled lifts must see the same signed load even if the rider
+// executes between them. Freeze each half on its first read. A later contact
+// starts at the next opportunity, for one half (or two for a dt=1 rider).
+namespace fork60::balance {
+struct Load {
+    int weight = 0;
+    float x = 0, y = 0, z = 0;
+};
+struct Feedback {
+    struct Contact {
+        u32 pair, rider, lift, stamp, reported;
+        Load load;
+        bool used;
+    } contacts[256]{};
+    struct Read { u32 pair, stamp; bool used; } reads[256]{};
+
+    static u32 owner(daBalancelift_c* a) {
+        return a->mIsSecond ? u32(a->parentActorID) : u32(a->mBsPcId);
+    }
+    void submit(daBalancelift_c* a, u32 rider, Load load) {
+        const u32 pair = owner(a), now = t60_step_counter();
+        u32 first = now;
+        for (auto& r : reads)
+            if (r.used && r.stamp == now && r.pair == pair)
+                first = now + 1;
+        // A repeated report straddling the first reader has already been
+        // applied. Do not invent another half of occupancy.
+        if (first != now)
+            for (const auto& c : contacts)
+                if (c.used && c.reported == now && c.stamp == now &&
+                    c.pair == pair && c.rider == rider)
+                    return;
+        const u32 duration = t60::dt() == 1.f ? 2 : 1;
+        for (u32 i = 0; i < duration; ++i) {
+            const u32 stamp = first + i;
+            Contact* slot = nullptr;
+            for (auto& c : contacts) {
+                if (c.used && c.pair == pair && c.rider == rider && c.stamp == stamp) {
+                    slot = &c; // repeated Acch or a transfer within this sample
+                    break;
+                }
+                if (!slot && (!c.used || s32(now - c.stamp) > 1))
+                    slot = &c;
+            }
+            if (slot)
+                *slot = {pair, rider, a->mBsPcId, stamp, now, load, true};
+        }
+    }
+    Load sample(daBalancelift_c* a, u32 stamp) {
+        const u32 pair = owner(a);
+        if (stamp == t60_step_counter()) {
+            Read* free = nullptr;
+            for (auto& r : reads) {
+                if (r.used && r.pair == pair) { free = &r; break; }
+                if (!free && (!r.used || r.stamp != stamp)) free = &r;
+            }
+            if (free) *free = {pair, stamp, true};
+        }
+        Load sum;
+        for (const auto& c : contacts) {
+            if (!c.used || c.stamp != stamp || c.pair != pair) continue;
+            sum.weight += c.load.weight;
+            if (c.lift == a->mBsPcId) {
+                sum.x += c.load.x;
+                sum.y += c.load.y;
+                sum.z += c.load.z;
+            }
+        }
+        return sum;
+    }
+};
+static Feedback feedback;
+} // namespace fork60::balance
+
 /* 0231AF88 */
 void ride_call_back(void* bg, daBalancelift_c* lift, fopAc_ac_c* rider) {
     if (!fork60::step()) // FORK: neither shared weight nor pivot impulses on display passes
         return;
-    if (t60objw::cbSkip()) /* true60: a rider's weight counts once a frame, on the tick30 step */
+    const bool split = fork60::mode() == 1 && t60::steps() == 2;
+    if (!split && t60objw::cbSkip()) /* true60: a rider's weight counts once a frame, on the tick30 step */
         return;
 
     s32 added = daObjBlift_ride_actor_check(rider);
@@ -59,6 +136,11 @@ void ride_call_back(void* bg, daBalancelift_c* lift, fopAc_ac_c* rider) {
     balanceSubtract(riderPos.get(), delta.get(), &lift->mPivot);
     f32 factor = (f32)l_HIO.mRideForce;
     balanceScaleVector(delta.get(), delta.get(), factor);
+    if (split) {
+        fork60::balance::feedback.submit(lift, rider->mBsPcId,
+            {lift->mIsSecond ? -added : added, delta->x, delta->y, delta->z});
+        return;
+    }
     balanceAddVector(&lift->mPivotVelocity, delta.get(), &lift->mPivotVelocity);
     s16 second = lift->mIsSecond;
     auto* sharedWeight = (be<s16>*)lift->mSharedWeight;
@@ -147,6 +229,20 @@ void daBalancelift_c::calc_weight() {
 
     auto* sharedWeight = (be<s16>*)mSharedWeight;
     s16 second = mIsSecond, value = *sharedWeight;
+    int first = value;
+    if (fork60::mode() == 1 && t60::steps() == 2) {
+        auto& feedback = fork60::balance::feedback;
+        const u32 now = t60_step_counter();
+        const auto b = feedback.sample(this, now);
+        const auto a = t60::tick30() ? feedback.sample(this, now - 1) : b;
+        first += a.weight;
+        value = s16(value + b.weight);
+        // The midpoint helper restores this velocity after publishing its
+        // matrix. At close apply just the duration-weighted impulse once.
+        mPivotVelocity.x = f32(mPivotVelocity.x) + .5f * (a.x + b.x);
+        mPivotVelocity.y = f32(mPivotVelocity.y) + .5f * (a.y + b.y);
+        mPivotVelocity.z = f32(mPivotVelocity.z) + .5f * (a.z + b.z);
+    }
     f32 length = (f32)l_HIO.mChainLength;
     if (!second) {
         if (value == 0) {
@@ -200,6 +296,18 @@ void daBalancelift_c::calc_weight() {
     velocity = gabi::fmadds(0.005f, target - old, velocity) * 0.92f;
     mVerticalSpeed = velocity;
     mChainLength = old + velocity;
+    if ((first > 0) != (value > 0) || (first < 0) != (value < 0)) {
+        // The spring selects an endpoint by SIGN, not weight magnitude.
+        // For a change at t=.5 split the velocity-first parabola there.
+        // v(1) = (vA+vB)/2, x(1)-x0 = 5/8 vA + 3/8 vB.
+        float start = l_HIO.mChainLength;
+        if (!first) start -= .5f * f32(l_HIO.mLengthRange);
+        else if ((first > 0) == bool(second)) start -= f32(l_HIO.mLengthRange);
+        const float prior = balanceSqrt(gabi::fmsubs(start, start, distance));
+        const float difference = .005f * .92f * (prior - target);
+        mVerticalSpeed = velocity + .5f * difference;
+        mChainLength = old + (velocity + .625f * difference);
+    }
     balanceSubtract(&mTargetChainPosition, delta.get(), &mChainPosition);
     f32 force = (f32)l_HIO.mChainForce;
     balanceScaleVector(delta.get(), delta.get(), force);
@@ -207,7 +315,8 @@ void daBalancelift_c::calc_weight() {
     f32 damping = (f32)l_HIO.mChainDamping;
     balanceScaleVector(&mChainVelocity, &mChainVelocity, damping);
     balanceAddVector(&mChainPosition, &mChainVelocity, &mChainPosition);
-    if ((f32)mVerticalSpeed > 1.0f) {
+    if ((f32)mVerticalSpeed > 1.0f && // FORK: no sound on a private spring sample
+        !(fork60::mode() == 1 && t60::steps() == 2 && !t60::tick30())) {
         s8 room = (s8)current.roomNo;
         s32 reverb = balanceGetReverb(room);
         balanceStartSound(0x3024, &current.pos, 0, reverb);
@@ -396,10 +505,19 @@ BOOL daBalanceliftDelete(daBalancelift_c* lift) {
 
 /* 0231BCE4 */
 BOOL daBalanceliftExecute(daBalancelift_c* lift) {
-    // FORK: retain whole carrier timing. Both halves must consume the same
-    // signed weight before clearing it. Wind and hit impulses follow Move.
+    // FORK: each half samples rider feedback. Wind and hit impulses
+    // retain one owner at the closing collision read.
     if (!fork60::step())
         return 0;
+    auto sample = fork60::surface::Step(lift, lift->mBackground && lift->mSharedWeight &&
+                                      lift->mSharedFlags && lift->mModel && lift->mChainPacket);
+    if (sample.midpoint()) {
+        if (!sample.held) {
+            fork60::balance::midpoint(lift);
+            balanceMoveBackground(lift->mBackground.get());
+        }
+        return 0;
+    }
     t60w::Guard<daBalancelift_c> t60g(lift, t60objw::Logic<daBalancelift_c>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
     if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
         return 0;

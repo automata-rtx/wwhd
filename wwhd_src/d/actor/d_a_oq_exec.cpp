@@ -563,11 +563,22 @@ static inline void action_itai(oq_class* i_this) {
     }
 }
 
+// A spent rock must not advance or submit either sphere after impact.
+// daOQ_Execute already exits before movement when mDeleted is set.
+static inline void tama_delete(oq_class* rock) {
+    if (hybridProjectile::split()) {
+        rock->mDeleted = 1;
+        fopAcM_delete(rock);
+    } else {
+        oq_t60_delete(rock);
+    }
+}
+
 /* the rock hits something: splash of debris, gone */
 static inline void tama_break(oq_class* i_this) {
     oq_se_a(i_this, 0x692C, 0);
     oq_particle(0xC, &i_this->current.pos);
-    oq_t60_delete(i_this); /* true60: the request on the tick30 step */
+    tama_delete(i_this);
 }
 
 /* mAction 0x1E: the rock in flight (type 6) */
@@ -576,6 +587,7 @@ static inline void action_tama_shoot(oq_class* i_this, bool t60Held) {
     dComIfGp_get();
     u8 m = i_this->mMode;
     const bool split = hybridProjectile::split();
+    if (split && i_this->mDeleted) return;
     const bool bounced = split && i_this->mActionFlags[0] != 0;
     if (t60Held || (m == 0x28 && !oq_t60_first())) {
         /* true60: a state entered on an earlier step of this frame waits for the next frame (the flight
@@ -635,7 +647,12 @@ static inline void action_tama_shoot(oq_class* i_this, bool t60Held) {
                         s16 n1 = ac != nullptr ? fpcM_GetName(ac) : 0x7FFF;
                         s16 n2 = i_this != nullptr ? fpcM_GetName(i_this) : 0x7FFF;
                         if (n1 == n2 && ((oq_class*)ac)->mType == OQ_ROCK) {
-                            fopAcM_delete(ac); /* two rocks */
+                            if (split) {
+                                auto* other = (oq_class*)ac;
+                                if (!other->mDeleted) tama_delete(other);
+                            } else {
+                                fopAcM_delete(ac); /* two rocks */
+                            }
                         }
                     }
                     tama_break(i_this);
@@ -644,6 +661,7 @@ static inline void action_tama_shoot(oq_class* i_this, bool t60Held) {
                 tama_break(i_this);
             }
         }
+        if (split && i_this->mDeleted) return;
         if (i_this->mTimer[0] == 0) {
             i_this->mTamaAtSph.OffAtSPrmBit(1);
             i_this->mTamaTgSph.OffTgSPrmBit(1);
@@ -657,8 +675,9 @@ static inline void action_tama_shoot(oq_class* i_this, bool t60Held) {
         f32 s = i_this->scale.x;
         i_this->scale.z = s;
         i_this->scale.y = s;
-        if (s < 0.1f && !(split && oq_t60_delete_pending(i_this))) {
-            oq_t60_delete(i_this); /* true60: the request on the tick30 step */
+        if (s < 0.1f) {
+            tama_delete(i_this);
+            if (split) return;
         }
     }
     if (t60::dt() == 1.0f) {
@@ -671,11 +690,9 @@ static inline void action_tama_shoot(oq_class* i_this, bool t60Held) {
     }
     // FORK: consume both background results before the next CrrPos can
     // clear them. Attack hits and reflections still win on the first
-    // step. Keep the original last move and tick30 sphere registration.
+    // step. A reflection invalidates the inbound terrain result.
     if (split) {
-        if (oq_t60_delete_pending(i_this) || (m == 0x2A && i_this->scale.x < 0.1f) ||
-            (!bounced && i_this->mActionFlags[0] != 0))
-            return;
+        if (!bounced && i_this->mActionFlags[0] != 0) return;
     } else if (!oq_t60_first()) {
         return;
     }
@@ -687,7 +704,7 @@ static inline void action_tama_shoot(oq_class* i_this, bool t60Held) {
             pos.x = (f32)i_this->current.pos.x;
             pos.y = h;
             shibuki_set_(i_this, &pos, 0.4f);
-            oq_t60_delete(i_this); /* true60: the request on the tick30 step */
+            tama_delete(i_this);
             return;
         }
     }
@@ -731,7 +748,7 @@ static inline void action_tama_shoot(oq_class* i_this, bool t60Held) {
     }
     oq_se(i_this, 0x692C, 0);
     oq_particle(0xC, &i_this->current.pos);
-    oq_t60_delete(i_this); /* true60: the request on the tick30 step */
+    tama_delete(i_this);
 }
 
 /* true60: a held step replays the motion blocks the frame's dispatch call ran (d_a_oq_t60.h), in A's call
@@ -877,8 +894,10 @@ static BOOL daOQ_Execute(oq_class* i_this) {
         gabi::Local<cXyz> t60Push; /* true60 (the first-step push rule): the frame's held push of the tick30 Move */
         const bool splitFlight = t == OQ_ROCK && hybridProjectile::split();
         const f32 x = splitFlight ? f32(a_this->current.pos.x) : 0.f;
+        const f32 y = splitFlight ? f32(a_this->current.pos.y) : 0.f;
         const f32 z = splitFlight ? f32(a_this->current.pos.z) : 0.f;
-        if (oq_t60_push_step(i_this, t60Push, (i_this->mBodyCoCyl.mObjCo.mSPrm & 1) != 0))
+        const bool pushed = oq_t60_push_step(i_this, t60Push, (i_this->mBodyCoCyl.mObjCo.mSPrm & 1) != 0);
+        if (pushed)
             fopAcM_posMove(a_this, t60Push);
         else
             fopAcM_posMove(a_this, nullptr);
@@ -892,6 +911,10 @@ static BOOL daOQ_Execute(oq_class* i_this) {
         if (dv != 0.0f)
             a_this->current.pos.y = gabi::fadds_ppc(
                 (f32)a_this->current.pos.y, gabi::fmuls_ppc(gabi::fmuls_ppc(dv, gabi::fsubs_ppc(1.0f, t60::dt())), 0.5f));
+        // FORK: unequal changes across the -100 clamp leave a residual in the
+        // two arc terms. Finish the free arc before the second terrain sweep.
+        if (splitFlight)
+            hybridProjectile::clampedHeight(i_this, y, t60Vy0, -100.f, !pushed || t60Push->y == 0.f);
         /* the bob's step: the move's y on the tick30 step only, the whole frame's (d_a_oq_t60.h oq_t60_bob_ran) */
         if (oq_t60_bob_ran(i_this)) {
             const f32 vy = a_this->speed.y;

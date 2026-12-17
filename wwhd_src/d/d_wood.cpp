@@ -1,6 +1,7 @@
 // Wood and bush animation, collision and HD GX2 rendering.
 #include "d/d_wood.h"
 #include "d/d_wood_t60.h"
+#include "d/fork_mass_plants.h"
 #include "port_native_draw.h"
 #include "port_hooks.h"
 #include "bindings.h"
@@ -494,12 +495,28 @@ static void checkAnimation(s32 index) {
                     gabi::guest_addr("(int)id >= 0 && (int)id < AnmID_Max"));
 }
 
+static fork60::plants::Half woodFall[72];
+static fork60::plants::Timer woodCooldown[200];
+
+// search_anm can preempt a lower priority animation. Its previous
+// owner must not subsequently finish the new owner's cut in proc().
+static void woodClaim(Packet_c *packet, s32 chosen) {
+    if (!fork60::plants::active() || chosen < AnmID_Norm_Max) return;
+    woodFall[chosen].clear();
+    g_wood60Slots[chosen].valid = false;
+    if (packet->mAnm[chosen].mMode == Anm_c::Mode_Max) return;
+    for (auto& other : packet->mUnit)
+        if ((other.mFlags & Unit_c::STATE_ACTIVE) && other.mAnmIdx == chosen)
+            other.mAnmIdx = packet->search_anm(Anm_c::Mode_Norm);
+}
+
 /* inlined into dWood::Unit_c::cc_hit_before_cut */
 static void pushHit(Unit_c *unit, Packet_c *packet, gptr<fopAc_ac_c> *actor, s32 chosen) {
     mDoAud_seStart(JA_SE_OBJ_TREE_SWING, &unit->mPos);
     s32 index = unit->mAnmIdx, oldAnimIdx = index;
     if (index < AnmID_Norm_Max) {
         if (chosen != AnmID_Norm_Invalid) {
+            woodClaim(packet, chosen);
             index = chosen;
             unit->mAnmIdx = index;
         }
@@ -525,10 +542,23 @@ void dWood::Unit_c::cc_hit_before_cut(Packet_c *packet) {
     woodHitConstruct(&(*inf));
     void *mass = gabi::at<void>(dComIfGp_ea() + PLAY_CCMASS);
     u32 ret = woodCheckMass(mass, &mPos, &(*actor), &(*inf));
+    const bool split = fork60::plants::active();
+    const u32 offset = gabi::ea(this) - gabi::ea(packet->mUnit);
+    auto* clock = split && offset < sizeof(packet->mUnit) ? &woodCooldown[offset / sizeof(Unit_c)] : nullptr;
     s16 cooldown = mAnimCooldown;
-    if (cooldown > 0) {
+    if (cooldown > 0 && (!split || (clock ? clock->count(gabi::ea(this)) : t60::tick30()))) {
         cooldown = (s16)(cooldown - 1);
         mAnimCooldown = cooldown;
+    }
+    if (split) {
+        // Keep the closing MOVE above even when a cut is already falling.
+        if (mAnmIdx >= AnmID_Norm_Max && packet->mAnm[(s32)mAnmIdx].mMode == Anm_c::Mode_Cut)
+            return;
+        if (ret & 1) {
+            auto* obj = inf->mpAtObj.get();
+            *actor = obj && obj->mStts.get() ? obj->mStts->mp_actor.get() : nullptr;
+            if (!(*actor)) ret &= ~1u;
+        }
     }
     constexpr u32 nonCutAttacks = AT_TYPE_WIND | AT_TYPE_BOMB | AT_TYPE_FIRE |
                                   AT_TYPE_NORMAL_ARROW | AT_TYPE_FIRE_ARROW | AT_TYPE_ICE_ARROW |
@@ -538,16 +568,20 @@ void dWood::Unit_c::cc_hit_before_cut(Packet_c *packet) {
         if ((*actor) && cooldown == 0) {
             s32 chosen = hdWood_searchAnimation(gabi::ea(packet), Anm_c::Mode_PushInto);
             mAnimCooldown = 20;
+            if (clock) clock->start(gabi::ea(this), false);
             pushHit(this, packet, &(*actor), chosen);
         }
     }
-    if ((ret & 2) && (*actor) && (*inf).mpCoObj && (*inf).mpCoObj->mStts) {
+    if (split && !(ret & 1) && (ret & 2) && inf->mpCoObj && inf->mpCoObj->mStts)
+        *actor = inf->mpCoObj->mStts->mp_actor;
+    if ((ret & 2) && (!split || !(ret & 1)) && (*actor) && (*inf).mpCoObj && (*inf).mpCoObj->mStts) {
         s32 chosen = hdWood_searchAnimation(gabi::ea(packet), Anm_c::Mode_PushInto);
         fopAc_ac_c *attacker = (*actor);
         // HD: the unordered comparison also permits NaN hit lengths.
         if (attacker && (s16)attacker->mProfName == fpcNm_PLAYER_e &&
             !((*inf).mCoHitLen < collisionPushDistance) && (s16)mAnimCooldown == 0) {
             mAnimCooldown = 20;
+            if (clock) clock->start(gabi::ea(this), false);
             pushHit(this, packet, &(*actor), chosen);
         }
     }
@@ -561,6 +595,7 @@ void dWood::Unit_c::cc_hit_before_cut(Packet_c *packet) {
             if (index < AnmID_Norm_Max)
                 return;
         } else {
+            woodClaim(packet, index);
             mAnmIdx = index;
             if (index < AnmID_Norm_Max)
                 return;
@@ -575,6 +610,7 @@ void dWood::Unit_c::cc_hit_before_cut(Packet_c *packet) {
     Anm_c *to = &sead::elementAt<Anm_c>(gabi::ea(packet->mAnm), (u32)current); /* sibling: wraps at 32 bits as on the console */
     checkAnimation(oldAnimIdx);
     to->mode_cut_init(&sead::elementAt<Anm_c>(gabi::ea(packet->mAnm), (u32)oldAnimIdx), (s16)targetAngle); /* sibling: wraps at 32 bits as on the console */
+    if (split) woodFall[current].clear();
     settingTevStruct(dKy_getEnvlight(), TEV_TYPE_BG0, &mPos,
                      reinterpret_cast<dKy_tevstr_c *>(&mTevStr));
     JPABaseEmitter *emitter =
@@ -932,7 +968,7 @@ void dWood::Packet_c::calc_cc() {
     f32 radius = collisionRadius;
     woodMassSetRadius(gabi::ea(game->mShape), radius);
     woodMassSetHeight(gabi::ea(game->mShape), radius);
-    game->mAttribute = 19;
+    game->mAttribute = fork60::plants::flags();
     game->mEnabled = 1;
     Room_c *header = &mRoom[(u32)room];
     gptr<Unit_c> *begin = header->mpUnits;
@@ -942,6 +978,7 @@ void dWood::Packet_c::calc_cc() {
         if (!((u32)unit->mFlags & Unit_c::STATE_CUT))
             unit->cc_hit_before_cut(this);
     }
+    if (fork60::plants::midpoint()) return;
     game = gabi::at<WoodMassView>(woodGetGameInfo());
     radius = cutCollisionRadius;
     woodMassSetRadius(gabi::ea(game->mShape), radius);
@@ -1057,14 +1094,39 @@ static void wood60_play_between(dWood::Packet_c *packet, u32 idx, f32 progress) 
     wood60_leave(s, anm);
 }
 
+// A late cut must not spend a full fall, fade or countdown on its first
+// half. Use the same integrator and commit one original step per pair.
+static void woodPlayCut(Packet_c *packet, u32 i) {
+    auto& anim = packet->mAnm[i];
+    auto& half = woodFall[i];
+    auto& slot = g_wood60Slots[i];
+    const u32 addr = gabi::ea(&anim);
+    if (half.follows(addr) && slot.valid && wood60_same(addr, slot.last)) {
+        wood60_write(addr, slot.start);
+        slot.valid = false;
+        half.clear();
+        const f32 prev = t60_set_dt(1.0f);
+        anim.mode_cut(packet);
+        t60_set_dt(prev);
+    } else {
+        slot.valid = false;
+        half.begin(addr);
+        const f32 prev = t60_set_dt(0.5f);
+        wood60_play_between(packet, i, 0.5f);
+        t60_set_dt(prev);
+    }
+}
+
 /* 025D0994 */
 void dWood::Packet_c::calc() {
     // true60 (d_wood_t60.h): the earlier steps move the playing slots at dt (no hit checks, no decisions:
     // the one-sweep-per-frame attack rule); the tick30 step puts them back to the frame's start and runs the original frame at dt 1
     f32 t60PreviousDt = 1.0f;
     bool t60Pinned = false;
+    const bool split = fork60::plants::active();
     if (t60::dt() != 1.0f) {
         if (!t60::tick30()) {
+            if (split) calc_cc();
             const f32 progress = wood60_progress();
             const cXyz *wind = gabi::at<cXyz>(woodGetWindVector());
             const f32 power = woodGetWindPower();
@@ -1072,11 +1134,17 @@ void dWood::Packet_c::calc() {
             for (u32 i = 0; i < AnmID_Norm_Max; ++i)
                 mAnm[i].mode_norm_set_wind(power, (s16)heading);
             for (u32 i = 0; i < 72; ++i)
-                wood60_play_between(this, i, progress);
+                if (split && mAnm[i].mMode == Anm_c::Mode_Cut) woodPlayCut(this, i);
+                else wood60_play_between(this, i, progress);
+            if (split)
+                for (Unit_c &unit : mUnit)
+                    if ((unit.mFlags & Unit_c::STATE_ACTIVE) && unit.mAnmIdx >= AnmID_Norm_Max &&
+                        mAnm[(s32)unit.mAnmIdx].mMode == Anm_c::Mode_Cut)
+                        unit.proc(this);
             return;
         }
         wood60_progress();
-        wood60_restore_all(gabi::ea(&mAnm[0]));
+        wood60_restore_all(gabi::ea(&mAnm[0]), split);
         t60PreviousDt = t60_set_dt(1.0f);
         t60Pinned = true;
     }
@@ -1086,8 +1154,9 @@ void dWood::Packet_c::calc() {
     const s32 angle = woodAtan2(vector->x, vector->z);
     for (u32 i = 0; i < AnmID_Norm_Max; ++i)
         mAnm[i].mode_norm_set_wind(strength, (s16)angle);
-    for (Anm_c &animation : mAnm)
-        animation.play(this);
+    for (u32 i = 0; i < 72; ++i)
+        if (split && mAnm[i].mMode == Anm_c::Mode_Cut) woodPlayCut(this, i);
+        else mAnm[i].play(this);
     for (Unit_c &unit : mUnit)
         unit.proc(this);
     if (t60Pinned)

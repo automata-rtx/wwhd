@@ -379,7 +379,7 @@ bool daNpcBmcon_c::_execute() {
         if (hybridNpc::midpoint() && !dComIfGp_event_runCheck() &&
             mExeMode == 2 && !mTalk && !mbChangingStage &&
             (mNpcNo != NPC_BMCON2 || (dComIfGp_getStartStageLayer() != 2 && dComIfGp_getStartStageLayer() != 3)))
-            hybridNpc::advance(this);
+            hybridNpc::accelerate(this, mTargetSpeed, mAnmIdx == 5 ? 0.3f : 0.1f);
         return false;
     }
     const auto* walk = hybridNpc::decide(this);

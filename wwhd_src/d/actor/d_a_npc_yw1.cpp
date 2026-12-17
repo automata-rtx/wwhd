@@ -1047,6 +1047,10 @@ BOOL daNpc_Yw1_c::walk_1() {
         target = 0.0f;
     }
     cLib_chaseF(&speedF, target, l_child(mHioNo).mWalkAccel);
+    if (hybridNpc::previewActor == this) {
+        if (!gabi::ftoi(target) && !gabi::ftoi(speedF)) speedF = 0.0f;
+        return TRUE;
+    }
     f32 rate = speedF * l_child(mHioNo).mWalkAnmRate;
     mpMorf->setPlaySpeed(rate - 0.5f >= 0.0f ? rate : 0.5f); /* fsel */
     if (gabi::ftoi(target) != 0 || gabi::ftoi(speedF) != 0) {
@@ -1285,8 +1289,9 @@ BOOL daNpc_Yw1_c::_execute() {
     t60w::Guard<daNpc_Yw1_c> t60g(this, t60npc::Logic<daNpc_Yw1_c>::kOps); /* true60: whole frame on tick30, end at every return */
     if (t60g.skip) {
         if (hybridNpc::midpoint() && !dComIfGp_event_runCheck() &&
-            mbInit && !mbAwaitRescue && !mbTalk && mStt == Yw1Walk)
-            hybridNpc::advance(this);
+            mbInit && !mbAwaitRescue && !mbTalk && mStt == Yw1Walk && !mbTsuboLost &&
+            mActStep >= 1 && mActStep <= 3 && mPathRun.mPath.get())
+            hybridNpc::previewRoute(this, mbPathEnd);
         return TRUE;
     }
     const auto* walk = hybridNpc::decide(this);

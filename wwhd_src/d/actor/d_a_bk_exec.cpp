@@ -9,6 +9,7 @@
  */
 #include "d/actor/d_a_bk_exec.h"
 #include "d/actor/d_a_bk_t60.h"
+#include "d/actor/d_a_bk_hybrid.h"
 #include "d/fork_contact.h"
 #include "c/c_damagereaction_bounce_t60.h" /* true60: the frame's bounce, for the shape copy */
 #include <unordered_map>
@@ -38,6 +39,9 @@ __attribute__((weak)) void wait_set(bk_class* a) { bkExec_wait_set(a); }
  * keyed by the Bokoblin, tagged with the frame. dt = 1: nothing. */
 struct BkT60CalcWords {
     u32 tag;
+    u32 owner, step;
+    bool sightReady;
+    Vec3f sightEye;
     s16 head;
     f32 eye[3];
     f32 attn[3];
@@ -52,6 +56,9 @@ static void bk_t60_calc_keep(bk_class* i_this) {
         return;
     BkT60CalcWords& w = bk_t60_calc_map()[gabi::ea(i_this)];
     w.tag = bk_t60_frame_tag();
+    w.owner = i_this->mBsPcId;
+    w.step = t60_step_counter();
+    w.sightReady = false;
     w.head = i_this->mHeadAngleY;
     w.eye[0] = i_this->eyePos.x;
     w.eye[1] = i_this->eyePos.y;
@@ -72,6 +79,8 @@ static void bk_t60_calc_restore(bk_class* i_this) {
     if (it == bk_t60_calc_map().end() || it->second.tag != bk_t60_frame_tag())
         return;
     const BkT60CalcWords& w = it->second;
+    if (fork60::enemy::pair() && (w.owner != i_this->mBsPcId || t60_step_counter() - w.step != 1))
+        return;
     i_this->mHeadAngleY = w.head;
     i_this->eyePos.x = w.eye[0];
     i_this->eyePos.y = w.eye[1];
@@ -90,13 +99,22 @@ static void bk_t60_calc_restore(bk_class* i_this) {
  * 1.40 off A's, Link's eye 0.025 off from f31 with his position equal, the Bokoblin's head target 10 off at 33). On a step
  * before the tick30 step the frame-start values are put back when the execute ends, so every reader outside the
  * Bokoblin sees the previous frame's final calc until the tick30 calc writes the frame's final one. dt = 1: nothing. */
-static void bk_t60_calc_publish(bk_class* i_this) {
+static void bk_t60_calc_publish(bk_class* i_this, bool calculated) {
     if (t60::dt() == 1.0f || t60::tick30())
         return;
     auto it = bk_t60_calc_map().find(gabi::ea(i_this));
     if (it == bk_t60_calc_map().end() || it->second.tag != bk_t60_frame_tag())
         return;
-    const BkT60CalcWords& w = it->second;
+    BkT60CalcWords& w = it->second;
+    if (fork60::enemy::midpoint()) {
+        if (w.owner != i_this->mBsPcId || w.step != t60_step_counter())
+            return;
+        // Early exits still publish the old values, but supply no sight sample.
+        if (calculated) {
+            w.sightEye = i_this->eyePos.get();
+            w.sightReady = true;
+        }
+    }
     i_this->eyePos.x = w.eye[0];
     i_this->eyePos.y = w.eye[1];
     i_this->eyePos.z = w.eye[2];
@@ -104,9 +122,26 @@ static void bk_t60_calc_publish(bk_class* i_this) {
     i_this->attention_info.position.y = w.attn[1];
     i_this->attention_info.position.z = w.attn[2];
 }
+#if defined(GABI_GAME_BUILD) && GABI_T60
+// Fight and execute link as separate units. Keep the cache private to execute.
+extern "C" __attribute__((visibility("default"))) bool wwhd_fork_bk_pursuit_eye(
+    u32 actor, u32 owner, u32 frame, f32* eye) {
+    auto it = bk_t60_calc_map().find(actor);
+    if (it == bk_t60_calc_map().end())
+        return false;
+    const BkT60CalcWords& w = it->second;
+    if (!w.sightReady || w.owner != owner || w.tag != frame || t60_step_counter() - w.step != 1)
+        return false;
+    eye[0] = w.sightEye.x;
+    eye[1] = w.sightEye.y;
+    eye[2] = w.sightEye.z;
+    return true;
+}
+#endif
 struct BkT60CalcPublish {
     bk_class* bk;
-    ~BkT60CalcPublish() { bk_t60_calc_publish(bk); }
+    bool calculated = false;
+    ~BkT60CalcPublish() { bk_t60_calc_publish(bk, calculated); }
 };
 
 /* ---- inlined GameCube functions ---- */
@@ -832,7 +867,7 @@ static inline void demo_camera(bk_class* i_this) {
 BOOL daBk_Execute(bk_class* i_this) {
     dComIfGp_get(); /* daPy_py_c* player = dComIfGp_getPlayer(0): unused */
     bk_t60_calc_keep(i_this); /* true60 (the process-order read rule): the previous calc's words at the frame start */
-    const BkT60CalcPublish t60Publish{i_this}; /* true60 (process-order read across actors): put back for outside readers at the end */
+    BkT60CalcPublish t60Publish{i_this}; /* true60 (process-order read across actors): put back for outside readers at the end */
 
     /* HD: fell far below its home: set the switch and the actor flag, delete */
     if (i_this->mDeathSwitch != 0 && i_this->current.pos.y < i_this->home.pos.y - 5000.0f) {
@@ -915,14 +950,14 @@ BOOL daBk_Execute(bk_class* i_this) {
          * falls on the first step and the new state moves on every step of the frame, as the original counts, decides,
          * then moves its whole frame. The blink and the lighting (both draw cM_rnd before Bk_move)
          * run on the first step too, so the frame's draws keep the original order. */
+        fork60::enemy::countHit(i_this->mBsPcId, i_this->mNoHitTimer, bk_t60_first());
+        fork60::enemy::countHit(i_this->mBsPcId, i_this->mRecentHitTimer, bk_t60_first());
+        fork60::enemy::countHit(i_this->mBsPcId, i_this->dr.mHitStunTimer, bk_t60_first());
+        fork60::enemy::countAttackWait(i_this->mAtHitWait, i_this->mBsPcId, bk_t60_first());
         if (bk_t60_first()) {
-            if (i_this->mNoHitTimer != 0)
-                i_this->mNoHitTimer = i_this->mNoHitTimer - 1;
-            if (i_this->mRecentHitTimer != 0)
-                i_this->mRecentHitTimer = i_this->mRecentHitTimer - 1;
-            if (i_this->mAtHitWait != 0)
-                i_this->mAtHitWait = i_this->mAtHitWait - 1;
             i_this->mFrameCounter = i_this->mFrameCounter + 1;
+            fork60::enemy::beforeCount(i_this->mTimers[4], i_this->mSideStepTimer > 2);
+            fork60::enemy::beforeCount(i_this->mTimers[2]);
             for (int i = 0; i < 5; i++) {
                 if (i_this->mTimers[i] != 0) {
                     i_this->mTimers[i] = i_this->mTimers[i] - 1;
@@ -936,8 +971,6 @@ BOOL daBk_Execute(bk_class* i_this) {
                 i_this->mWeaponRunTimer = i_this->mWeaponRunTimer - 1;
             if (i_this->mWeaponViewWait != 0)
                 i_this->mWeaponViewWait = i_this->mWeaponViewWait - 1;
-            if (i_this->dr.mHitStunTimer != 0)
-                i_this->dr.mHitStunTimer = i_this->dr.mHitStunTimer - 1;
         }
 
         if (i_this->mSwitchNo != 0xFF && i_this->mType == 6 &&
@@ -1034,7 +1067,10 @@ BOOL daBk_Execute(bk_class* i_this) {
         i_this->mBtNowFrame = 0.0f;
         /* true60 (the process-order read rule): the frame's decisions read the previous frame's final calc (bk_t60_calc_keep) */
         bk_t60_calc_restore(i_this);
+        auto hitWindow = fork60::enemy::HitWindow(i_this->mBsPcId, i_this->mNoHitTimer,
+            i_this->mRecentHitTimer, i_this->dr.mHitStunTimer); // FORK
         damage_check(i_this);
+        hitWindow.finish();
         /* true60: a state change by damage_check on an in-between step makes this step's Bk_move the
          * frame's last dispatch call (d_a_bk_t60.h bk_t60_frame_work) */
         bk_t60_note_before_move(i_this, t60AiState);
@@ -1154,6 +1190,7 @@ BOOL daBk_Execute(bk_class* i_this) {
         bk_t60_play(&i_this->mpMorf, &i_this->eyePos, 0, 0);
     }
     i_this->mpMorf->calc();
+    t60Publish.calculated = true;
 
     enemy_fire(&i_this->mEnemyFire);
 
@@ -1206,9 +1243,10 @@ BOOL daBk_Execute(bk_class* i_this) {
         i_this->mCoCyl.SetC(sp4C);
         dComIfG_Ccsp_Set(&i_this->mCoCyl);
         dCcMassS_Set(&i_this->mCoCyl, 3);
-    } else if (fork60::contact::midpoint() && !i_this->mNoHitTimer && !i_this->mJumpStep &&
-               i_this->dr.mAction >= 0 && i_this->dr.mAction <= 4) { // patrol through fight_run
-        fork60::contact::body(fork60::contact::Bokoblin, &i_this->mCoCyl, &i_this->dr.mStts, sp4C.get());
+    } else if (fork60::contact::midpoint()) {
+        fork60::contact::body(fork60::contact::Bokoblin, &i_this->mCoCyl, &i_this->dr.mStts, sp4C.get(),
+            !i_this->mNoHitTimer && !i_this->mJumpStep &&
+            i_this->dr.mAction >= 0 && i_this->dr.mAction <= 4); // patrol through fight_run
     }
 
     gabi::Local<cXyz> sp40;

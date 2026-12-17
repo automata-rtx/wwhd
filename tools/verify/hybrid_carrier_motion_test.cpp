@@ -14,8 +14,8 @@ static s16 yaw = 32760;
 static unsigned riderId = 20;
 namespace gabi {
 template<class T> T load(unsigned p) {
-    if (p == 100 + 0x0E) return 0x7B;
-    if (p == 100 + 0x32A) return yaw;
+    if (p == 100 + 0x0E || p == 200 + 0x0E) return 0x7B;
+    if (p == 100 + 0x32A || p == 200 + 0x32A) return yaw;
     assert(p == 1004 || p == 2004);
     return riderId;
 }
@@ -27,6 +27,113 @@ struct Mesh {
     s16 m_diff_shape_angle_y = 3;
     struct Matrix { float m[3][4]{}; } mCurMtx, mOldMtx;
 };
+
+static void rigidCarry() {
+    using fork60::passengers::Motion;
+    Motion motion;
+    Mesh mesh;
+    constexpr u32 rider = 1000, poly = 1010;
+    wwhd_t60_exec_proc = rider;
+    wwhd_t60_step_counter = 20;
+    yaw = 0;
+    mesh.mCurMtx = {{{1,0,0,3}, {0,1,0,0}, {0,0,1,4}}};
+    mesh.mOldMtx = {{{1,0,0,8}, {0,1,0,0}, {0,0,1,9}}};
+
+    // A custom probe, a static mesh, and an expired probe must not attach.
+    motion.probe(poly, rider + 0x318);
+    assert(!motion.board(100, 1, &mesh, rider, poly));
+    motion.probe(poly, rider + 0x314);
+    mesh.m_flags = 0;
+    assert(!motion.board(100, 1, &mesh, rider, poly));
+    mesh.m_flags = 1;
+    ++wwhd_t60_step_counter;
+    assert(!motion.board(100, 1, &mesh, rider, poly));
+    motion.probe(poly, rider + 0x314);
+    assert(motion.board(100, 1, &mesh, rider, poly));
+    ++wwhd_t60_step_counter;
+    const auto previous = [&](u32 pos) {
+        return motion.previous(100, 1, mesh.address, mesh.m_id, poly, pos);
+    };
+    assert(!previous(rider + 0x318));
+    const auto* sample = previous(rider + 0x314);
+    assert(sample);
+
+    int calls = 0;
+    motion.correct(*sample, &mesh, [&] { ++calls; });
+    assert(calls == 0 && mesh.mOldMtx.m[0][3] == 8 && mesh.m_diff_shape_angle_y == 3);
+
+    // Local point (2, 3) on the XZ plane. A +90 degree turn about the
+    // fixture origin and a translation to (7, 14) put it at (4, 16).
+    mesh.mCurMtx = {{{0,0,-1,7}, {0,1,0,0}, {1,0,0,14}}};
+    yaw = 16384;
+    float x = 5, z = 7;
+    motion.correct(*sample, &mesh, [&] {
+        ++calls;
+        const auto& from = mesh.mOldMtx.m;
+        const auto& to = mesh.mCurMtx.m;
+        const float dx = x - from[0][3], dz = z - from[2][3];
+        const float localX = from[0][0] * dx + from[2][0] * dz;
+        const float localZ = from[0][2] * dx + from[2][2] * dz;
+        x = to[0][0] * localX + to[0][2] * localZ + to[0][3];
+        z = to[2][0] * localX + to[2][2] * localZ + to[2][3];
+        assert(mesh.m_diff_shape_angle_y == 16384);
+    });
+    assert(calls == 1 && x == 4 && z == 16);
+    assert(mesh.mOldMtx.m[0][3] == 8 && mesh.mOldMtx.m[2][3] == 9 && mesh.m_diff_shape_angle_y == 3);
+}
+
+// Two independent translated surfaces, one rider. A confirmed transfer
+// supersedes the old sample even if that mesh moves again before correction.
+static void transfer(bool atClose) {
+    fork60::passengers::Motion motion;
+    Mesh a, b;
+    b.address=73;
+    b.m_id=6;
+    a.mCurMtx = b.mCurMtx = {{{1,0,0,0},{0,1,0,0},{0,0,1,0}}};
+    constexpr u32 rider=1000, poly=1010;
+    wwhd_t60_exec_proc=rider;
+    wwhd_t60_step_counter=40;
+    wwhd_t60_tick30=atClose;
+    yaw=0;
+    auto board = [&](Mesh& m, u32 id) {
+        motion.probe(poly,rider+0x314);
+        assert(motion.board(&m==&a ? 100 : 200,id,&m,rider,poly));
+    };
+    auto prior = [&](Mesh& m, u32 id) {
+        return motion.previous(&m==&a ? 100 : 200,id,m.address,m.m_id,poly,rider+0x314);
+    };
+    auto step = [&] {
+        ++wwhd_t60_step_counter;
+        wwhd_t60_tick30=!wwhd_t60_tick30;
+        a.mCurMtx.m[0][3]+=4;
+        b.mCurMtx.m[0][3]-=2;
+    };
+    float x=10;
+    auto carry = [&](Mesh& m,u32 id) {
+        const auto* from=prior(m,id);
+        assert(from);
+        motion.correct(*from,&m,[&] { x+=m.mCurMtx.m[0][3]-m.mOldMtx.m[0][3]; });
+    };
+    board(a,1);
+    step();
+    carry(a,1);
+    assert(x==14);
+    board(b,2);
+    step();
+    assert(!prior(a,1) && !prior(b,1));
+    carry(b,2);
+    assert(x==12);
+    // No further ground contact. Wait beyond even a whole rider's
+    // two-step window, then reboard without inheriting missed travel.
+    step();
+    step();
+    assert(!prior(b,2));
+    board(a,1);
+    step();
+    carry(a,1);
+    assert(x==16);
+}
+
 int main() {
     using namespace fork60::passengers;
     History history;
@@ -92,5 +199,8 @@ int main() {
     assert(!prior(1000));
     mesh.m_crr_func = 0;
     assert(!board(1000));
-    std::puts("PASS scoped holds, transfers, wrap, mixed rates, matrix and yaw recovery, stale samples");
+    rigidCarry();
+    transfer(false);
+    transfer(true);
+    std::puts("Carrier fixtures passed: holds, transfers, rigid carry, wrapped yaw and stale samples");
 }

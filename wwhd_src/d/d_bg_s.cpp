@@ -889,6 +889,66 @@ bool BgSystemHD::dBgS::SphChk(u8* chk, void* user) {
     return ret;
 }
 
+#if defined(GABI_GAME_BUILD) && GABI_T60
+extern "C" __attribute__((visibility("default"))) void wwhd_fork_attach(unsigned poly, unsigned pos) {
+    if (!wwhd_t60_exec_proc || t60::steps() != 2)
+        return;
+    auto* world = gabi::at<BgSystemHD::dBgS>(dComIfGp_ea() + 0x12A0);
+    auto* hit = gabi::at<BgSystemHD::cBgS_PolyInfo>(poly);
+    const u32 slot = hit->m_bg_index;
+    if (slot >= 256 || !BgAPI_cBgS_ChkPolySafe(world, hit))
+        return;
+    auto* entry = sead::elementPtr(world->m_chk_element, slot);
+    if (entry->ChkUsed() && entry->m_actor_ptr)
+        passengerMotion.remember(entry->m_actor_ptr, entry->m_actor_id,
+            entry->m_bgw_base_ptr.get(), wwhd_t60_exec_proc, poly, pos);
+}
+
+// FORK: climbing does not issue RideCallBack. Track the saved wall or
+// landing polygon separately from Link's ground probe. A later carrier's
+// move flag can already be clear by the time Link next executes.
+extern "C" __attribute__((visibility("default"))) unsigned wwhd_fork_climb(unsigned poly, unsigned pos, unsigned op) {
+    const u32 rider = wwhd_t60_exec_proc;
+    if (t60::steps() != 2 || !rider || pos != rider + 0x314 || !poly || op > 4 ||
+        gabi::load<s16>(rider + 0xe) != 0xa8) return 0;
+    if (op == 4) {
+        passengerMotion.release(rider, poly, pos);
+        return 0;
+    }
+    auto* world = gabi::at<BgSystemHD::dBgS>(dComIfGp_ea() + 0x12A0);
+    auto* hit = gabi::at<BgSystemHD::cBgS_PolyInfo>(poly);
+    const u32 slot = hit->m_bg_index;
+    if (slot >= 256 || !BgAPI_cBgS_ChkPolySafe(world, hit)) return 0;
+    auto* entry = sead::elementPtr(world->m_chk_element, slot);
+    const u32 actor = entry->m_actor_ptr, id = entry->m_actor_id;
+    auto* bg = entry->m_bgw_base_ptr.get();
+    if (!entry->ChkUsed() || !actor || !bg || bg->m_id != slot ||
+        gabi::load<u32>(actor + 4) != id || !passengerMotion.rigid(actor, bg)) return 0;
+    // A scheduling hold stops new split admissions, but does not erase
+    // motion already owed to an attached climber.
+    if (op != 2 && (t60_held(id) || (t60wc::isWhole(actor) && !fork60::lift::stepping(actor)))) return 0;
+    const u32 mesh = gabi::ea(bg);
+    if (!op) return mesh;
+    const auto* from = passengerMotion.previous(actor, id, mesh, slot, poly, pos, true);
+    if (op == 2 && !from) return 0;
+    if (from && from->stamp == t60_step_counter()) return mesh;
+    auto apply = [&] {
+        // actor_place::angle follows current.pos, shape_angle follows current.
+        const u32 fn = gabi::at<BgVtable>(bg->__vtbl)->mTransPos.get();
+        gabi::call_ptr(fn, bg, hit, actor, 1u, gabi::at<cXyz>(pos),
+                       gabi::at<csXyz>(pos + 12), gabi::at<csXyz>(rider + 0x328));
+    };
+    if (op == 2) passengerMotion.correct(*from, bg, apply);
+    // Reserve the attachment before applying a first movement. If the
+    // history is full the ordinary caller still owns that displacement.
+    if (!passengerMotion.remember(actor, id, bg, rider, poly, pos)) return 0;
+    if (op == 3 && (bg->m_move_flag & 1)) apply();
+    if (t60::tick30())
+        passengerHistory.board(actor, id, rider, gabi::load<u32>(rider + 4), gabi::load<u32>(0x101FF558));
+    return mesh;
+}
+#endif
+
 /* MoveBgCrrPos / MoveBgTransPos / MoveBgMatrixCrrPos: virtual BgSystemHD::dBgW::CrrPos 0x44 / TransPos 0x4C /
  * MatrixCrrPos 0x54 */
 static inline void MoveBgProc(BgSystemHD::dBgS* bgs, BgSystemHD::cBgS_PolyInfo* polyInfo,
@@ -896,7 +956,8 @@ static inline void MoveBgProc(BgSystemHD::dBgS* bgs, BgSystemHD::cBgS_PolyInfo* 
                               const char* file, u32 line, const char* msg, be<u32> BgVtable::* slot,
                               bool polySafe) {
 #if defined(GABI_GAME_BUILD) && GABI_T60
-    const bool track = slot == &BgVtable::mCrrPos && fork60::mode() == 1 && t60::steps() == 2;
+    const bool hybrid = fork60::mode() == 1 && t60::steps() == 2;
+    const bool track = slot == &BgVtable::mCrrPos && hybrid;
     if (track)
         passengerMotion.probe(gabi::ea(polyInfo), gabi::ea(pos));
 #endif
@@ -913,26 +974,58 @@ static inline void MoveBgProc(BgSystemHD::dBgS* bgs, BgSystemHD::cBgS_PolyInfo* 
 #if defined(GABI_GAME_BUILD) && GABI_T60
         // A carrier later in the process list moved after this rider last
         // ran. ClrMoveFlag can already have cleared that step's flag.
-        if (track && elm->m_actor_ptr) {
+        const u32 rider = wwhd_t60_exec_proc;
+        const bool attachment = hybrid && slot == &BgVtable::mTransPos && angle && rider &&
+            ((gabi::ea(pos) == rider + 0x7C0 && gabi::load<s16>(rider + 0x0E) == 0x1D8) ||
+             (gabi::ea(pos) == rider + 0x314 && gabi::load<s16>(rider + 0x0E) == 0xA9));
+        if ((track || attachment) && elm->m_actor_ptr && !(bgwp->m_flags & 0x80)) {
             const auto* from = passengerMotion.previous(elm->m_actor_ptr, elm->m_actor_id,
-                gabi::ea(bgwp), bg_index, gabi::ea(polyInfo), gabi::ea(pos));
-            if (from && (fork60::lift::stepping(from->actor) || !t60wc::isWhole(from->actor)) &&
-                BgAPI_cBgS_ChkPolySafe(bgs, polyInfo)) {
-                passengerMotion.correct(*from, bgwp, [&] {
-                    u32 fn = (gabi::at<BgVtable>(bgwp->__vtbl)->*slot).get();
-                    gabi::call_ptr(fn, bgwp, polyInfo, (u32)elm->m_actor_ptr, accept, pos, angle, shape_angle);
-                });
+                gabi::ea(bgwp), bg_index, gabi::ea(polyInfo), gabi::ea(pos), attachment);
+            auto apply = [&] {
+                const u32 fn = (gabi::at<BgVtable>(bgwp->__vtbl)->*slot).get();
+                // TypicalRotY requires a shape angle. The hook has only
+                // one orientation, so pass it once, in that slot.
+                const bool hook = attachment && !shape_angle;
+                gabi::call_ptr(fn, bgwp, polyInfo, (u32)elm->m_actor_ptr, accept, pos,
+                               hook ? nullptr : angle, hook ? angle : shape_angle);
+            };
+            if ((attachment || from) && !BgAPI_cBgS_ChkPolySafe(bgs, polyInfo))
+                return;
+            if (from && (attachment || fork60::lift::stepping(from->actor) || !t60wc::isWhole(from->actor))) {
+                passengerMotion.correct(*from, bgwp, apply);
+                if (attachment)
+                    passengerMotion.remember(from->actor, from->id, bgwp, rider, from->poly, gabi::ea(pos));
+                return;
+            }
+            // A mode switch can leave a previously attached tip without a
+            // sample. Retain the ordinary first move, then track from here.
+            if (attachment && passengerMotion.remember(elm->m_actor_ptr, elm->m_actor_id, bgwp,
+                                                       rider, gabi::ea(polyInfo), gabi::ea(pos))) {
+                if (bgwp->m_move_flag & 1)
+                    apply();
                 return;
             }
         }
+        if (attachment && !t60::tick30())
+            return; // unsupported meshes have no rigid history
 #endif
         if ((bgwp->m_move_flag & 1) && (!polySafe || BgAPI_cBgS_ChkPolySafe(bgs, polyInfo))) {
 #if defined(GABI_GAME_BUILD) && GABI_T60
             // FORK: attached objects can follow a background once per original
             // frame without ever reporting a ride. Link's own per-step
             // ground offset passes no angle and needs no compatibility hold.
-            if (slot == &BgVtable::mTransPos && angle && elm->m_actor_ptr && t60::tick30())
-                passengerHistory.record(elm->m_actor_ptr, elm->m_actor_id, gabi::load<u32>(0x101FF558));
+            if (slot == &BgVtable::mTransPos && angle && elm->m_actor_ptr && t60::tick30()) {
+                // An initial native climb correction must not classify Link
+                // as a second passenger and keep the mesh whole indefinitely.
+                const u32 frame = gabi::load<u32>(0x101FF558);
+                if (hybrid && rider && gabi::ea(pos) == rider + 0x314 &&
+                    gabi::ea(polyInfo) == rider + 0xCE0 && gabi::load<s16>(rider + 0xE) == 0xA8 &&
+                    gabi::load<u32>(rider + 0x65F0) - 0x3Du <= 3 &&
+                    passengerMotion.rigid(elm->m_actor_ptr, bgwp))
+                    passengerHistory.board(elm->m_actor_ptr, elm->m_actor_id, rider, gabi::load<u32>(rider + 4), frame);
+                else
+                    passengerHistory.record(elm->m_actor_ptr, elm->m_actor_id, frame);
+            }
 #endif
             u32 fn = (gabi::at<BgVtable>(bgwp->__vtbl)->*slot).get();
             gabi::call_ptr(fn, bgwp, polyInfo, (u32)elm->m_actor_ptr, accept, pos, angle,

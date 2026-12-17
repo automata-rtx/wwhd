@@ -9,6 +9,8 @@
 #include "d/actor/d_a_bk_fight.h"
 #include "sead/ElementAt.h"
 #include "d/actor/d_a_bk_t60.h"
+#include "d/actor/d_a_bk_hybrid.h"
+#include "d/actor/fork_enemy_attack.h"
 #include <unordered_map>
 #include "d/actor/d_a_bk_turnend_t60.h" /* true60 */
 #include "d/actor/d_a_bk_athit_t60.h" /* true60 */
@@ -34,6 +36,14 @@ struct BkT60AtStart {
     u32 frame; /* 30 Hz frame tag */
     Vec3f pos; /* plain host values: a host cXyz would read / write guest memory at ea(host address) */
     Vec3f eye; /* eyePos on the first step: where the At sphere starts (StartCAt) */
+    fork60::enemy::Pose half;
+    bool heldOrigin;
+    unsigned owner;
+    int kind;
+    bool matches(bk_class* actor) const {
+        return frame == bk_t60_frame_tag() && (!fork60::enemy::pair() ||
+               (owner == actor->mBsPcId && kind == actor->mAttackKind));
+    }
 };
 std::unordered_map<u32, BkT60AtStart> s_bkT60AtStart;
 }  // namespace
@@ -48,11 +58,13 @@ static inline void bk_t60_at_frame_start(bk_class* i_this) {
     if (t60::first_step()) {
         BkT60AtStart& e = s_bkT60AtStart[gabi::ea(i_this)];
         e.frame = bk_t60_frame_tag();
+        e.owner = i_this->mBsPcId;
+        e.kind = i_this->mAttackKind;
         e.pos = i_this->mAtPos.get();
         e.eye = i_this->eyePos.get();
     } else if (t60::tick30()) {
         auto it = s_bkT60AtStart.find(gabi::ea(i_this));
-        if (it != s_bkT60AtStart.end() && it->second.frame == bk_t60_frame_tag())
+        if (it != s_bkT60AtStart.end() && it->second.matches(i_this))
             i_this->mAtPos = it->second.pos;
     }
 }
@@ -64,7 +76,7 @@ static inline void bk_t60_at_frame_start(bk_class* i_this) {
 static inline bool bk_t60_at_start_eye(bk_class* i_this, Vec3f* eye) {
     if (bk_t60_at_grid() && t60::tick30()) {
         auto it = s_bkT60AtStart.find(gabi::ea(i_this));
-        if (it != s_bkT60AtStart.end() && it->second.frame == bk_t60_frame_tag()) {
+        if (it != s_bkT60AtStart.end() && it->second.matches(i_this)) {
             *eye = it->second.eye;
             return true;
         }
@@ -276,6 +288,23 @@ void* shot_s_sub(void* param_1, void* unused) {
 static inline void fight_run_set(bk_class* i_this) {
     anm_init(i_this, dRes_INDEX_BK_BCK_BK_RUN_e, 10.0f, 2, l_bkHIO().mRunAnmSpeed,
              dRes_INDEX_BK_BAS_BK_RUN_e);
+}
+
+#if defined(GABI_GAME_BUILD) && GABI_T60
+extern "C" __attribute__((visibility("default"))) bool wwhd_fork_bk_pursuit_eye(
+    u32 actor, u32 owner, u32 frame, f32* eye);
+#endif
+static bool bk_pursuit_eye(bk_class* actor, Vec3f& saved) {
+#if defined(GABI_GAME_BUILD) && GABI_T60
+    f32 eye[3];
+    if (fork60::enemy::pair() && t60::tick30() &&
+        wwhd_fork_bk_pursuit_eye(gabi::ea(actor), actor->mBsPcId, bk_t60_frame_tag(), eye)) {
+        saved = actor->eyePos.get();
+        actor->eyePos = Vec3f{eye[0], eye[1], eye[2]};
+        return true;
+    }
+#endif
+    return false;
 }
 
 /* 020A0A98 */
@@ -539,7 +568,11 @@ void fight_run(bk_class* i_this) {
         }
         f32 dist = i_this->mPlayerDistance;
         f32 m030 = l_bkHIO().mFightDist;
-        if (t60Decide && dist < m030 + 62.5f && dist > m030 - 62.5f) {
+        const bool inRange = fork60::enemy::inBand(dist, m030);
+        const bool prior = fork60::enemy::earlier(i_this, i_this->dr,
+            static_cast<fopAc_ac_c*>(i_this->dr.mpLookTarget), fork60::enemy::Check::Attack,
+            fork60::enemy::midpoint() && inRange && fork60::enemy::ready(i_this->mTimers[4]));
+        if (t60Decide && (inRange || prior)) {
             if (i_this->mTimers[4] == 0) {
                 i_this->mTimers[4] = l_bkHIO().mAttackChanceWait;
                 if (cM_rndF(100.0f) < l_bkHIO().mAttackChance) {
@@ -603,6 +636,10 @@ void fight_run(bk_class* i_this) {
      * on the first step its push set the action there, the tick30 step was held and those decisions were lost (the
      * Moblin's case, pair frame 41). OSHI is no launch. The frame's last dispatch call: the tick30 step, or the
      * in-between step whose call changed the state before it (its tick30 step held; d_a_bk_t60.h bk_t60_last_call_once). */
+    // FORK: Link has advanced again. Use the midpoint eye saved before
+    // publication for both sight checks, then restore it for other readers.
+    Vec3f savedEye{};
+    const bool halfEye = bk_pursuit_eye(i_this, savedEye);
     if (bk_t60_last_call_once(&i_this->mOshiCount, bk_t60_ai_state(i_this) != t60Entry)) {
         if (i_this->mHoldWeapon != 0 && i_this->mPlayerDistance < l_bkHIO().mFightDist - 62.5f &&
             daBk_player_view_check(i_this, &i_this->dr.mpLookTarget->current.pos, i_this->mTargetAngleY,
@@ -620,7 +657,10 @@ void fight_run(bk_class* i_this) {
             i_this->mOshiCount = 0;
         }
     }
-    if (daBk_player_bg_check(i_this, &i_this->dr.mpLookTarget->current.pos)) {
+    const BOOL blocked = daBk_player_bg_check(i_this, &i_this->dr.mpLookTarget->current.pos);
+    if (halfEye)
+        i_this->eyePos = savedEye;
+    if (blocked) {
         i_this->dr.mAction = 0;
         i_this->dr.mMode = 0;
         path_check(i_this, 0);
@@ -673,6 +713,18 @@ void fight_run(bk_class* i_this) {
     }
 }
 
+// bk_t60_calc_restore rewinds dr.mJntPos before Bk_move, but leaves the
+// last calc's model matrices intact. d_a_bk.cpp joint_check[10] = 14,
+// nodeCallBack_P transforms (0,25,0) for that slot (BK_JNT_SIPPO3_e).
+static Vec3f bk_half_tip(bk_class* actor) {
+    if (actor->mAttackKind != 2) return actor->mWeaponTipPos.get();
+    J3DMtxBuffer_hd* buffer = actor->mpMorf->getModel()->mpMtxBuffer;
+    gabi::Local<cXyz> offset, tip;
+    *offset.get() = Vec3f{0, 25, 0};
+    PSMTXMultVec(gabi::at<Mtx34>(buffer->mpAnmMtx) + BK_JNT_SUNER2_e, offset.get(), tip.get());
+    return tip->get();
+}
+
 /* yari_hit_check (inline): the spear's attack sphere. true60: prev = mAttackFrame before this step's
  * add, frameEnd = the value the 30 Hz frame ends on (bk_t60_attack_advance) */
 static inline fopAc_ac_c* yari_hit_check(bk_class* i_this, f32 prev, f32 frameEnd) {
@@ -687,7 +739,15 @@ static inline fopAc_ac_c* yari_hit_check(bk_class* i_this, f32 prev, f32 frameEn
     } else {
         i_this->mAtPos.copy(i_this->mWeaponTipPos);
     }
+    const bool split = fork60::enemy::pair();
     bk_t60_at_frame_start(i_this);
+    if (split && t60::tick30()) {
+        auto& e = s_bkT60AtStart[gabi::ea(i_this)];
+        e.half = {i_this->mBsPcId, t60_step_counter(), i_this->mAttackKind, bk_half_tip(i_this)};
+        // A wait expiring on the next midpoint leaves a valid pose
+        // but no preceding Move. Never treat that pose as a hit result.
+        e.heldOrigin = i_this->mAtHitWait == 1;
+    }
 
     if (i_this->mAtHitWait != 0) {
         /* true60 (d_a_bk_athit_t60.h): the frame whose first step read the hit still sweeps */
@@ -709,16 +769,28 @@ static inline fopAc_ac_c* yari_hit_check(bk_class* i_this, f32 prev, f32 frameEn
     if (grid && !t60::first_step() && !t60::tick30()) {
         return nullptr;
     }
-    bool readStep = !grid || t60::first_step();
-    f32 frame = grid && t60::first_step() ? frameEnd : (f32)i_this->mAttackFrame;
+    fopAc_ac_c* contact = nullptr;
+    auto& at = i_this->mWeaponSph;
+    if (split && i_this->mAtStarted && fork60::enemy::previous(at, i_this->mBsPcId, i_this->mAttackKind) &&
+        at.ChkAtHit()) {
+        void* obj = dCcD_GObjInf_GetAtHitObj(&at);
+        contact = obj ? cCcD_Obj_GetAc(obj) : nullptr;
+        if (contact) {
+            fork60::enemy::attackWait(i_this->mAtHitWait, i_this->mBsPcId);
+            if (i_this->mAttackKind != 2 && fpcM_GetName(contact) == fpcNm_PLAYER_e &&
+                fork60::enemy::blocked(at)) return contact;
+        }
+    }
+    bool readStep = split ? prev < i_this->mAtStartFrame : !grid || t60::first_step();
+    f32 frame = !split && grid && t60::first_step() ? frameEnd : (f32)i_this->mAttackFrame;
     if (frame < i_this->mAtStartFrame || frame > i_this->mAtEndFrame) {
-        return nullptr;
+        return contact;
     }
 
     i_this->m11F0 = (u8)(i_this->m11F0 << 1);
     i_this->mWeaponSph.SetAtSpl(bk_at_kind[i_this->mAttackKind]);
     /* true60: the swing sound once, on the step whose attack frame entered the start frame (the animation crossing-check rule) */
-    if (readStep && gabi::ftoi(frame) == gabi::ftoi(i_this->mAtStartFrame) &&
+    if (readStep && (split || gabi::ftoi(frame) == gabi::ftoi(i_this->mAtStartFrame)) &&
         (grid || t60::dt() == 1.0f || gabi::ftoi(prev) != gabi::ftoi(i_this->mAtStartFrame) ||
          (prev == frame && t60::tick30()))) {
         s32 se = bk_attack_go_SE[i_this->mAttackKind];
@@ -727,6 +799,26 @@ static inline fopAc_ac_c* yari_hit_check(bk_class* i_this, f32 prev, f32 frameEn
         }
     }
 
+    if (split && t60::first_step()) {
+        if (contact && frameEnd <= i_this->mAtEndFrame)
+            t60bkah::noteRead(gabi::ea(&i_this->mAtHitWait), bk_t60_frame_tag());
+        auto& e = s_bkT60AtStart[gabi::ea(i_this)];
+        if (i_this->mAtStarted && !contact && e.half.fresh(i_this->mBsPcId, i_this->mAttackKind) &&
+            (e.heldOrigin || fork60::enemy::previous(at, i_this->mBsPcId, i_this->mAttackKind))) {
+            gabi::Local<cXyz> tip;
+            *tip.get() = e.half.pos;
+            const auto origin = at.mSph.mCenter.get();
+            fork60::enemy::publish(at, i_this->mBsPcId, i_this->mAttackKind,
+                                   [&] { dCcD_Sph_MoveCAt(&at, tip.get()); });
+            // StartCAt seeds at the eye. A wait holds the last center.
+            // Neither offset is half a frame of travel. Use the full
+            // impulse to the already calculated endpoint exactly once.
+            if (e.heldOrigin)
+                at.mGObjAt.mVec = Vec3f{e.pos.x - origin.x, e.pos.y - origin.y, e.pos.z - origin.z};
+            dComIfG_Ccsp_Set(&at);
+        }
+        return contact;
+    }
     if (grid) {
         if (t60::first_step()) {
             /* true60: the original's call registers the sweep here, before its read; a state change after it holds the
@@ -751,14 +843,19 @@ static inline fopAc_ac_c* yari_hit_check(bk_class* i_this, f32 prev, f32 frameEn
                 dCcD_Sph_StartCAt(&i_this->mWeaponSph, &i_this->eyePos);
             }
             i_this->mAtStarted = i_this->mAtStarted + 1;
+            if (split) s_bkT60AtStart[gabi::ea(i_this)].heldOrigin = true;
         } else {
-            dCcD_Sph_MoveCAt(&i_this->mWeaponSph, &i_this->mAtPos);
+            if (split)
+                fork60::enemy::publish(at, i_this->mBsPcId, i_this->mAttackKind,
+                                       [&] { dCcD_Sph_MoveCAt(&at, &i_this->mAtPos); });
+            else
+                dCcD_Sph_MoveCAt(&i_this->mWeaponSph, &i_this->mAtPos);
             dComIfG_Ccsp_Set(&i_this->mWeaponSph);
             if (i_this->mHasMachete != 0) {
                 dCcMassS_Mng_Set(gabi::at<u8>(dComIfGp_ea() + PLAY_CCMASS), &i_this->mWeaponSph, 3);
             }
         }
-        return nullptr;
+        return contact;
     }
 
     if (i_this->mAtStarted == 0) {
@@ -867,7 +964,9 @@ static inline void fight_attack(bk_class* i_this, fopAc_ac_c* player) {
     fopAc_ac_c* hitActor = yari_hit_check(i_this, attackPrev, attackEnd);
     if (hitActor != nullptr) {
         if (fpcM_GetName(hitActor) == fpcNm_PLAYER_e) {
-            if (daPy_checkPlayerGuard(player) && (i_this->mAttackKind == 0 || i_this->mAttackKind == 1)) {
+            const bool guarded = fork60::enemy::pair() && i_this->mAttackKind < 2
+                ? fork60::enemy::blocked(i_this->mWeaponSph) : daPy_checkPlayerGuard(player);
+            if (guarded && (i_this->mAttackKind == 0 || i_this->mAttackKind == 1)) {
                 i_this->mpMorf->setPlaySpeed(-1.0f);
                 if (i_this->mSmokeTimer != 0) {
                     i_this->mSmokeTimer = l_bkHIO().mSmokeTimerBase + 6;

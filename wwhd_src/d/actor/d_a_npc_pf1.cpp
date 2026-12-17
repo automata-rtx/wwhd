@@ -1150,8 +1150,13 @@ BOOL daNpc_Pf1_c::_execute() {
     t60w::Guard<daNpc_Pf1_c> t60g(this, t60npc::Logic<daNpc_Pf1_c>::kOps); /* true60: whole frame on tick30, end at every return */
     if (t60g.skip) {
         if (hybridNpc::midpoint() && !dComIfGp_event_runCheck() &&
-            mbHomeSet && !mbWaitForDemo && mStt == 3 && !mbTalk)
-            hybridNpc::advance(this);
+            mbHomeSet && !mbWaitForDemo && mStt == 3 && !mbTalk && mPathRun.mPath.get() &&
+            (Pf1_view<Pf1Path>(mPathRun.mPath.get())->mClosed & 1) &&
+            (endEvent_check() || !startEvent_check())) {
+            const auto& p = l_HIO.mPrm;
+            hybridNpc::follow(this, p.mWalkSpeed, p.mWalkAccel, p.mTurnScale,
+                              p.mTurnMaxStep, true, mTimer <= 1);
+        }
         return TRUE;
     }
     const auto* walk = hybridNpc::decide(this);

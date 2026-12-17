@@ -12,26 +12,29 @@ inline bool midpoint() { return t60::dt() == .5f && t60::first_step() && active(
 // owns one host record. Check both process IDs again before delivering a pair.
 #if defined(GABI_GAME_BUILD) && GABI_T60
 extern "C" __attribute__((visibility("default"))) void wwhd_fork_body(
-    unsigned kind, unsigned cyl, unsigned status, float x, float y, float z);
+    unsigned kind, unsigned cyl, unsigned status, float x, float y, float z, bool eligible = true);
 extern "C" __attribute__((visibility("default"))) void wwhd_fork_contact(
-    unsigned status, unsigned id, XZ* part);
+    unsigned status, unsigned id, XZ* part, float* whole);
 extern "C" __attribute__((visibility("default"))) void wwhd_fork_contact_clip(
     unsigned status, float dx, float dz);
 #endif
+// Publish identity even when an action forbids new midpoint probes.
+// A stale closing cylinder can still omit an already consumed installment.
 template<class C, class S, class V>
-inline void body(Kind kind, C* cyl, S* status, V* center) {
+inline void body(Kind kind, C* cyl, S* status, V* center, bool eligible = true) {
 #if defined(GABI_GAME_BUILD) && GABI_T60
-    wwhd_fork_body(kind, gabi::ea(cyl), gabi::ea(status), center->x, center->y, center->z);
+    wwhd_fork_body(kind, gabi::ea(cyl), gabi::ea(status), center->x, center->y, center->z, eligible);
 #endif
 }
-// First step records the outstanding half of the old push. On tick30
-// return only additional travel, in world units (no further dt scaling).
-inline XZ extra(unsigned status, float x, float z) {
+// The native closing push is already split by the actor. Midpoint pushes
+// span the next two executes, so either phase can receive extra travel.
+// DR reconstructs a whole frame on tick30 and needs both contributions.
+inline XZ extra(unsigned status, float x, float z, float* whole = nullptr) {
 #if defined(GABI_GAME_BUILD) && GABI_T60
     if (t60::dt() == .5f && active()) {
         XZ part{x, z};
-        wwhd_fork_contact(status, gabi::load<unsigned>(status + 0x10), &part); // m_apid
-        if (t60::tick30()) return part;
+        wwhd_fork_contact(status, gabi::load<unsigned>(status + 0x10), &part, whole); // m_apid
+        return part;
     }
 #endif
     return {};

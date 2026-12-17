@@ -384,20 +384,30 @@ WWHD_SIZE(TreeGameView, 0x5D80);
 WWHD_OFFSET(TreeGameView, mpParticle, 0x5AB0);
 WWHD_OFFSET(TreeGameView, mpTree, 0x5ABC);
 WWHD_OFFSET(TreeGameView, mpPlayer, 0x5B2C);
+struct TreeMassStatus {
+    cXyz move;
+    gptr<TreeActorView> actor;
+};
+WWHD_OFFSET(TreeMassStatus, actor, 0xC);
 struct TreeMassHitInfo {
     u8 padding0[0x4];
-    /* 0x004 */ gptr<void> mpHitObject;
-    u8 padding8[0xC];
+    /* 0x004 */ gptr<TreeAttackView> mpHitObject;
+    /* 0x008 */ gptr<TreeAttackView> mpCoObject;
+    u8 paddingC[0x8];
 };
 WWHD_SIZE(TreeMassHitInfo, 0x14);
 WWHD_OFFSET(TreeMassHitInfo, mpHitObject, 0x4);
+WWHD_OFFSET(TreeMassHitInfo, mpCoObject, 0x8);
 struct TreeAttackView {
     u8 padding0[0x10];
     /* 0x010 */ be<u32> mAttackType;
-    u8 padding14[0x68];
+    u8 padding14[0x30];
+    /* 0x044 */ gptr<TreeMassStatus> status;
+    u8 padding48[0x34];
     /* 0x07C */ cXyz mAttackVector;
 };
 WWHD_SIZE(TreeAttackView, 0x88);
+WWHD_OFFSET(TreeAttackView, status, 0x44);
 WWHD_OFFSET(TreeAttackView, mAttackType, 0x10);
 WWHD_OFFSET(TreeAttackView, mAttackVector, 0x7C);
 

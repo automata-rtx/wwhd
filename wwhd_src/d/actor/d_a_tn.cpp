@@ -8,6 +8,8 @@
  */
 #include "d/actor/d_a_tn.h"
 #include "d/actor/d_a_tn_t60.h"
+#include "d/actor/d_a_bk_hybrid.h"
+#include "d/actor/fork_enemy_attack.h"
 #include <cmath>
 #include <cstdlib>
 #include <unordered_map>
@@ -749,17 +751,19 @@ static void tn_moveReturnHome(tn_class* actor, f32 zero, f32 one, f32 rangeScale
         actor->mCountDownTimers[1] = static_cast<s16>(static_cast<s16>(gabi::ftoi(random + minimum)));
     }
     /* true60 (first-step input addendum): the spotting decision reads Link: on the tick30 step (d_a_tn_t60.h) */
-    if (static_cast<s16>(actor->mCountDownTimers[2]) == 0 && actor->mDamageReaction.mMode != 20 && tn_t60_xdecide()) {
+    if (static_cast<s16>(actor->mCountDownTimers[2]) == 0 && actor->mDamageReaction.mMode != 20 &&
+        (tn_t60_xdecide() || (fork60::enemy::midpoint() && fork60::enemy::ready(actor->mCountDownTimers[2])))) {
         const u8 range = actor->mRangeOrFrozenAnim;
         const f32 distance = static_cast<f32>(actor->mPlayerDistance);
         const f32 detectionRange = range == 0xFF ? 500.0f : static_cast<f32>(range) * rangeScale;
-        bool visible = false;
-        if (distance < detectionRange) {
+        const bool visible = fork60::enemy::notice(actor, actor->mDamageReaction, fork60::enemy::Check::Stand,
+                                                   tn_t60_xdecide(), [&] {
+            if (!(distance < detectionRange)) return false;
             const s16 viewLimit = get_view_H(actor);
             const u32 target = gabi::ea(static_cast<fopAc_ac_c*>(actor->mDamageReaction.mpLookTarget));
             const s16 heading = static_cast<s16>(actor->mTargetAngle);
-            visible = daTn_player_view_check(actor, gabi::at<cXyz>(target + 0x314u), heading, viewLimit) != 0;
-        }
+            return daTn_player_view_check(actor, gabi::at<cXyz>(target + 0x314u), heading, viewLimit) != 0;
+        });
         if (visible) {
             if (actor->mDamageReaction.mMode >= 50) {
                 actor->mCountDownTimers[1] = static_cast<s16>(0);
@@ -773,7 +777,7 @@ static void tn_moveReturnHome(tn_class* actor, f32 zero, f32 one, f32 rangeScale
                 if (base != 0) tn_playBombReactionSound(actor, 0x4885);
             }
         }
-        if (daTn_checkNearbyBomb(actor) != 0) {
+        if (tn_t60_xdecide() && daTn_checkNearbyBomb(actor) != 0) {
             actor->mDamageReaction.mAction = ACTION_B_NIGE;
             actor->mDamageReaction.mMode = 0;
         }
@@ -983,19 +987,21 @@ static void tn_movePatrol(tn_class* actor, f32 zero, f32 one, f32 blend, f32 acc
     const s8 encounter = static_cast<s8>(search_sp);
     const u32 reaction = contact + static_cast<u32>(static_cast<s32>(encounter));
     /* true60 (first-step input addendum): the notice decision reads Link (and the sound contact): tick30 step */
-    if ((pathDriven != 0 || actor->mWeponSearchGaveUp != 0) && tn_t60_xdecide()) {
-        bool notice = reaction != 0;
-        if (!notice) {
+    if (pathDriven != 0 || actor->mWeponSearchGaveUp != 0) {
+        const bool notice = (tn_t60_xdecide() && reaction != 0) ||
+            fork60::enemy::notice(actor, actor->mDamageReaction, fork60::enemy::Check::Patrol,
+                                  tn_t60_xdecide(), [&] {
             const f32 distance = static_cast<f32>(actor->mPlayerDistance);
             const f32 detectionRange = static_cast<f32>(l_tnHIO.mNoticeRange);
             if (distance < detectionRange) {
                 const s16 viewLimit = get_view_H(actor);
                 const u32 target = gabi::ea(static_cast<fopAc_ac_c*>(actor->mDamageReaction.mpLookTarget));
                 const s16 heading = static_cast<s16>(actor->mTargetAngle);
-                notice = daTn_player_view_check(actor, gabi::at<cXyz>(target + 0x314u), heading, viewLimit) != 0;
-                if (!notice) pathDriven = actor->mHasWepon;
+                if (daTn_player_view_check(actor, gabi::at<cXyz>(target + 0x314u), heading, viewLimit)) return true;
+                if (tn_t60_xdecide()) pathDriven = actor->mHasWepon;
             }
-        }
+            return false;
+        });
         if (notice) {
             actor->mDamageReaction.mAction = ACTION_FIGHT_RUN;
             actor->mDamageReaction.mMode = -10;
@@ -1132,6 +1138,16 @@ static void tn_beginCombatAttack(tn_class* actor) {
 
 // an attack has been selected and the rest of the combat action is skipped.
 static bool tn_combatRangeTransition(tn_class* actor, fopAc_ac_c* player) {
+    // Capture one complete geometry sample. Lost-target and charge transitions
+    // still take precedence at dispatch. Keep the original roll before the
+    // endpoint height test, including its cooldown on a high target.
+    const bool sample = fork60::enemy::midpoint() &&
+        fork60::enemy::ready(actor->mCountDownTimers[3]) &&
+        fork60::enemy::inBand(actor->mPlayerDistance, l_tnHIO.mAttackRange) &&
+        actor->mPlayerHeightDistance < REG_F(10, 3) + 250.0f &&
+        (!actor->mHasWepon || !tn_checkCutCharge(player));
+    const bool prior = fork60::enemy::earlier(actor, actor->mDamageReaction, player,
+                                             fork60::enemy::Check::Attack, sample);
     if (!tn_t60_xdecide()) return false; /* true60: reads Link: the tick30 step */
     const f32 closeRange = static_cast<f32>(l_tnHIO.mFightRange);
     const f32 lostTargetMargin = 75.0f;
@@ -1152,15 +1168,15 @@ static bool tn_combatRangeTransition(tn_class* actor, fopAc_ac_c* player) {
         const f32 attackRange = static_cast<f32>(l_tnHIO.mAttackRange);
         const f32 rangeMargin = 62.5f;
         distance = static_cast<f32>(actor->mPlayerDistance);
-        if (!(distance < attackRange + rangeMargin)) return false;
+        if (!prior && !(distance < attackRange + rangeMargin)) return false;
         const f32 reloadedMargin = 62.5f;
-        if (!(distance > attackRange - reloadedMargin)) return false;
+        if (!prior && !(distance > attackRange - reloadedMargin)) return false;
     } else {
         const f32 attackRange = static_cast<f32>(l_tnHIO.mAttackRange);
         const f32 rangeMargin = 62.5f;
-        if (!(distance < attackRange + rangeMargin)) return false;
+        if (!prior && !(distance < attackRange + rangeMargin)) return false;
         const f32 reloadedMargin = 62.5f;
-        if (!(distance > attackRange - reloadedMargin)) return false;
+        if (!prior && !(distance > attackRange - reloadedMargin)) return false;
     }
     if (static_cast<s16>(actor->mCountDownTimers[3]) != 0) return false;
     const s16 delay = static_cast<s16>(l_tnHIO.mAttackCheckDelay);
@@ -1170,7 +1186,7 @@ static bool tn_combatRangeTransition(tn_class* actor, fopAc_ac_c* player) {
     if (!(random < static_cast<f32>(l_tnHIO.mAttackChance))) return false;
     const f32 heightTuning = REG_F(10, 3);
     const f32 heightBase = 250.0f;
-    if (!(static_cast<f32>(actor->mPlayerHeightDistance) < heightTuning + heightBase)) return false;
+    if (!prior && !(static_cast<f32>(actor->mPlayerHeightDistance) < heightTuning + heightBase)) return false;
     tn_beginCombatAttack(actor);
     return true;
 }
@@ -1277,20 +1293,27 @@ static void tn_combatObstacles(tn_class* actor) {
 struct TnT60Tail {
     u32 frame;
     tn_combat_step phase;
+    u32 actorId;
+    s16 mode;
 };
 static std::unordered_map<u32, TnT60Tail> s_tnT60Tail;
 static inline void tn_t60_tail_note(tn_class* actor, tn_combat_step phase) {
     if (t60::dt() == 1.0f || t60::tick30()) return;
-    s_tnT60Tail[gabi::ea(actor)] = TnT60Tail{bk_t60_frame_tag(), phase};
+    s_tnT60Tail[gabi::ea(actor)] = TnT60Tail{bk_t60_frame_tag(), phase, actor->mBsPcId,
+                                            actor->mDamageReaction.mMode};
 }
 /* the held tick30 step: the tail of the frame's call, when an in-between step reached it */
 static void tn_t60_tail_held(tn_class* actor, fopAc_ac_c* player, f32 one, f32 blend) {
     if (t60::dt() == 1.0f || !t60::tick30()) return;
     auto it = s_tnT60Tail.find(gabi::ea(actor));
     if (it == s_tnT60Tail.end() || it->second.frame != bk_t60_frame_tag()) return;
-    const tn_combat_step phase = it->second.phase;
+    const TnT60Tail tail = it->second;
     s_tnT60Tail.erase(it);
-    if (phase == tn_combat_step::checkRange) {
+    // A fresh hit or a replaced process can cancel the deferred dispatch
+    // even when Link is still in range at the end of the pair.
+    if (fork60::enemy::pair() && (actor->mBsPcId != tail.actorId ||
+        actor->mDamageReaction.mAction != ACTION_FIGHT_RUN || actor->mDamageReaction.mMode != tail.mode)) return;
+    if (tail.phase == tn_combat_step::checkRange) {
         if (tn_combatRangeTransition(actor, player)) return;
         if (tn_combatDefensiveReaction(actor, player, one, blend)) return;
     }
@@ -1451,6 +1474,17 @@ static f32 tn_t60_turn_frame(tn_class* actor, const mDoExt_McaMorf* morf) {
     return out;
 }
 
+// Speed is assigned before the move. The frame reaching 12 (kick) or
+// 4 (jump) travels at full lunge speed, including its first half. The
+// collider and one-shot cues still use the actual animation sample.
+static f32 tn_lungeFrame(tn_class* actor, const mDoExt_McaMorf* body) {
+    const f32 frame = body->mFrameCtrl.mFrame;
+    if (!fork60::enemy::midpoint() || actor->mDemoMode) return frame;
+    if (bk_t60_pending(&actor->mpBodyMorf)) return 0.0f;
+    if (actor->mWeponTurnWait != 0) return frame; // executePrefix skipped playBody
+    return frame + static_cast<f32>(body->mFrameCtrl.mRate) * 0.5f;
+}
+
 static bool tn_attackAnimation(tn_class* actor, fopAc_ac_c* player, f32 zero,
                                f32 one, f32 blend, f32 acceleration) {
     const u32 base = gabi::ea(actor);
@@ -1458,7 +1492,7 @@ static bool tn_attackAnimation(tn_class* actor, fopAc_ac_c* player, f32 zero,
     u32 body = gabi::ea(static_cast<mDoExt_McaMorf*>(actor->mpBodyMorf));
     bool decay = true;
     if (type == 3) {
-        const f32 frame = static_cast<f32>(gabi::at<mDoExt_McaMorf>(body)->mFrameCtrl.mFrame);
+        const f32 frame = tn_lungeFrame(actor, gabi::at<mDoExt_McaMorf>(body));
         if (!(frame < 12.0f || frame > 30.0f)) {
             const bool jumping = static_cast<s8>(actor->mKickLunge) != 0;
             actor->speedF = static_cast<f32>(jumping
@@ -1467,7 +1501,7 @@ static bool tn_attackAnimation(tn_class* actor, fopAc_ac_c* player, f32 zero,
             decay = false;
         }
     } else if (type == 4) {
-        const f32 frame = static_cast<f32>(gabi::at<mDoExt_McaMorf>(body)->mFrameCtrl.mFrame);
+        const f32 frame = tn_lungeFrame(actor, gabi::at<mDoExt_McaMorf>(body));
         if (!(frame < 4.0f || frame > 21.0f)) {
             actor->speedF = static_cast<f32>(REG0_F(16) + 50.0f);
             body = gabi::ea(static_cast<mDoExt_McaMorf*>(actor->mpBodyMorf));
@@ -1535,14 +1569,21 @@ static bool tn_attackAnimation(tn_class* actor, fopAc_ac_c* player, f32 zero,
     actor->mBtNowFrame = static_cast<f32>(static_cast<f32>(gabi::at<mDoExt_McaMorf>(body)->mFrameCtrl.mFrame));
     fopAc_ac_c* hit = wepon_hit_check(actor);
     if (hit != nullptr && static_cast<s16>(hit->mProcName) == 0xA8) {
-        if (tn_checkPlayerGuard(player) != 0) {
+        const bool guarded = fork60::enemy::pair() && !actor->mDemoMode
+            ? fork60::enemy::blocked(actor->mWeponSph.ChkAtHit() ? actor->mWeponSph : actor->mWepon2Sph)
+            : tn_checkPlayerGuard(player) != 0;
+        if (guarded) {
             const s32 activeType = actor->mAttackType;
             if (activeType == 0 || activeType == 1) {
                 body = gabi::ea(static_cast<mDoExt_McaMorf*>(actor->mpBodyMorf));
                 gabi::at<mDoExt_McaMorf>(body)->mFrameCtrl.mRate = -1.0f;
                 actor->mAttackState = -1;
                 body = gabi::ea(static_cast<mDoExt_McaMorf*>(actor->mpBodyMorf));
+                // The deflection's extra reverse play is one event.
+                const bool whole = fork60::enemy::pair() && !actor->mDemoMode;
+                const f32 oldDt = whole ? t60_set_dt(1.0f) : t60::dt();
                 tn_abi::morfPlay(gabi::at<mDoExt_McaMorf>(body), &actor->eyePos, 0, 0);
+                if (whole) t60_set_dt(oldDt);
                 anm_init(actor, dRes_INDEX_TN_BCK_AHAJIKI1_e, REG0_F(4) + acceleration, J3DFrameCtrl::EMode_NONE, one, dRes_INDEX_TN_BAS_AHAJIKI1_e);
                 yoroi_anm_init(actor, dRes_INDEX_TN_BCK_YHAJIKI1_e, REG0_F(4) + acceleration, J3DFrameCtrl::EMode_NONE, one);
             }
@@ -1910,11 +1951,15 @@ PrefixResult executePrefix(tn_class* actor, PrefixState& state) {
      * before the hit reads they gate and the decisions they time (the Moblin form) */
     if (bk_t60_first()) {
         actor->mFrameCount = static_cast<u32>(static_cast<u32>(actor->mFrameCount) + 1);
+        fork60::enemy::beforeCount(actor->mCountDownTimers[3], actor->mMoveTargetTimer != 0);
+        fork60::enemy::beforeCount(actor->mCountDownTimers[2], actor->mMoveTargetTimer != 0);
         for (auto& timer : actor->mCountDownTimers) decrementShort(&timer);
-        for (be<s16>* timer : {&actor->mWeponRunTimer, &actor->mWeponSearchWait, &actor->mArmorShakeTimer,
-                               &actor->mDamageReaction.mHitStunTimer, &actor->mNoDamageTimer, &actor->mNoGuardTimer})
+        for (be<s16>* timer : {&actor->mWeponRunTimer, &actor->mWeponSearchWait, &actor->mArmorShakeTimer})
             decrementShort(timer);
     }
+    fork60::enemy::countHit(actor->mBsPcId, actor->mNoDamageTimer, bk_t60_first());
+    fork60::enemy::countHit(actor->mBsPcId, actor->mNoGuardTimer, bk_t60_first());
+    fork60::enemy::countHit(actor->mBsPcId, actor->mDamageReaction.mHitStunTimer, bk_t60_first());
     if (static_cast<s8>(actor->mWeponCarryPending) != 0) {
         const u32 weapon = findActor(actor->mBokoPcId);
         if (weapon != 0) {
@@ -3690,7 +3735,11 @@ void* shot_s_sub(fopAc_ac_c* i_this, void* context) {
 namespace {
 struct TnT60WeponMtx {
     u32 frame; /* 30 Hz frame tag */
+    unsigned owner;
     f32 m5[12], m23[12]; /* plain host values: a host Mtx34 would read / write guest memory at ea(host address) */
+    f32 half[12];
+    unsigned id, step;
+    int kind;
 };
 std::unordered_map<u32, TnT60WeponMtx> s_tnT60WeponMtx;
 }  // namespace
@@ -3698,6 +3747,7 @@ static inline void tn_t60_wepon_mtx_keep(tn_class* i_this) {
     Mtx34* matrices = gabi::at<Mtx34>(i_this->mpBodyMorf->getModel()->mpMtxBuffer->mpAnmMtx);
     TnT60WeponMtx& e = s_tnT60WeponMtx[gabi::ea(i_this)];
     e.frame = bk_t60_frame_tag();
+    e.owner = i_this->mBsPcId;
     for (int i = 0; i < 12; i++) {
         e.m5[i] = matrices[5].m[i / 4][i % 4];
         e.m23[i] = matrices[23].m[i / 4][i % 4];
@@ -3705,11 +3755,13 @@ static inline void tn_t60_wepon_mtx_keep(tn_class* i_this) {
 }
 /* the weapon matrix the tick30 step registers from (index 5 or 23); nullptr: the buffer's own */
 static inline const f32* tn_t60_wepon_mtx_kept(tn_class* i_this, int index) {
-    if (t60::dt() == 1.0f || !t60::tick30())
+    if (t60::dt() == 1.0f)
         return nullptr;
     auto it = s_tnT60WeponMtx.find(gabi::ea(i_this));
-    if (it == s_tnT60WeponMtx.end() || it->second.frame != bk_t60_frame_tag())
+    if (it == s_tnT60WeponMtx.end() || it->second.frame != bk_t60_frame_tag() ||
+        (fork60::enemy::pair() && it->second.owner != i_this->mBsPcId))
         return nullptr;
+    if (!t60::tick30()) return it->second.half;
     return index == 5 ? it->second.m5 : it->second.m23;
 }
 
@@ -3749,11 +3801,15 @@ fopAc_ac_c* wepon_hit_check(tn_class* i_this) {
         return nullptr;
     if (t60Grid && t60::first_step())
         tn_t60_wepon_mtx_keep(i_this);
-    const bool t60Read = t60Grid && t60::first_step();
+    // executePrefix plays before dispatch, updateDamageAnimation calculates
+    // afterwards. The intervening last-calc matrix was visible one close ago.
+    const s32 attackType = i_this->mAttackType;
+    const bool split = fork60::enemy::pair() && !i_this->mDemoMode &&
+                       attackType >= 0 && attackType <= 5;
+    const bool t60Read = !split && t60Grid && t60::first_step();
     const f32 animationFrame = t60Read ? static_cast<f32>(body->mFrameCtrl.mFrame) +
                                              static_cast<f32>(body->mFrameCtrl.mRate) * (1.0f - t60::dt())
                                        : static_cast<f32>(body->mFrameCtrl.mFrame);
-    const s32 attackType = i_this->mAttackType;
     const s32 frame = gabi::ftoi(animationFrame);
     int firstFrame = 0;
     int lastFrame = 0;
@@ -3787,8 +3843,34 @@ fopAc_ac_c* wepon_hit_check(tn_class* i_this) {
         lastFrame = 1000;
         break;
     }
+    fopAc_ac_c* contact = nullptr;
+    if (split && i_this->mAttackState >= 0) {
+        if (i_this->mWeponAtStarted) {
+            auto* at = fork60::enemy::result(i_this->mWeponSph, i_this->mWepon2Sph,
+                                            i_this->mBsPcId, attackType);
+            if (at) {
+                auto* hit = tn_GetAtHitObj(at);
+                if (hit && hit->mStts.get()) contact = hit->mStts->mp_actor;
+                // Only the ordinary cuts deflect. Palm, kick, jump and
+                // mode 21's loop continue through a guarded contact.
+                if (attackType <= 1 && contact && contact->mProcName == 0xa8 && fork60::enemy::blocked(*at))
+                    return contact;
+            }
+        }
+        auto& pose = s_tnT60WeponMtx[gabi::ea(i_this)];
+        if (t60::tick30()) {
+            Mtx34* matrices = gabi::at<Mtx34>(body->getModel()->mpMtxBuffer->mpAnmMtx);
+            const int joint = attackType == 3 ? 5 : 23;
+            for (int n = 0; n < 12; ++n) pose.half[n] = matrices[joint].m[n/4][n%4];
+            pose.step = t60_step_counter();
+            pose.id = i_this->mBsPcId;
+            pose.kind = attackType;
+        } else if (!i_this->mWeponAtStarted || pose.id != i_this->mBsPcId ||
+                   pose.kind != attackType || t60_step_counter() - pose.step != 1)
+            return contact;
+    }
     if (frame < firstFrame || frame > lastFrame || i_this->mAttackState < 0)
-        return nullptr;
+        return contact;
     if (t60Read) {
         if (i_this->mWeponAtStarted == 0 || (i_this->mWeponSph.ChkAtHit() == 0 && i_this->mWepon2Sph.ChkAtHit() == 0))
             return nullptr;
@@ -3844,8 +3926,15 @@ fopAc_ac_c* wepon_hit_check(tn_class* i_this) {
         return nullptr;
     }
     i_this->mWeponSph.SetR(l_weaponRadius + 60.0f);
-    tn_MoveCAt(&i_this->mWeponSph, &i_this->mWeponSphMove);
-    tn_MoveCAt(&i_this->mWepon2Sph, &i_this->mWepon2SphMove);
+    if (split) {
+        fork60::enemy::publish(i_this->mWeponSph, i_this->mBsPcId, attackType,
+                               [&] { tn_MoveCAt(&i_this->mWeponSph, &i_this->mWeponSphMove); });
+        fork60::enemy::publish(i_this->mWepon2Sph, i_this->mBsPcId, attackType,
+                               [&] { tn_MoveCAt(&i_this->mWepon2Sph, &i_this->mWepon2SphMove); });
+    } else {
+        tn_MoveCAt(&i_this->mWeponSph, &i_this->mWeponSphMove);
+        tn_MoveCAt(&i_this->mWepon2Sph, &i_this->mWepon2SphMove);
+    }
     i_this->mWepon2Sph.SetR(l_weapon2Radius + 40.0f);
     const s32 splAttack = i_this->mAttackType;
     if (splAttack <= 1 || splAttack == 4 || splAttack == 5) {
@@ -3861,7 +3950,7 @@ fopAc_ac_c* wepon_hit_check(tn_class* i_this) {
     play = reinterpret_cast<dComIfG_inf_c*>(dComIfGp_get());
     tn_SetCollision(&play->play.mCcS, &i_this->mWepon2Sph);
     if (t60Grid) /* true60: the tick30 step registers; the hit is read on the next frame's first step */
-        return nullptr;
+        return contact;
     if (i_this->mWeponSph.ChkAtHit() == 0 && i_this->mWepon2Sph.ChkAtHit() == 0)
         return nullptr;
     dCcD_GObjInf* hit = i_this->mWeponSph.ChkAtHit() != 0 ? tn_GetAtHitObj(&i_this->mWeponSph)
@@ -4929,6 +5018,8 @@ BOOL daTn_Execute(tn_class* i_this) {
     if (executePrefix(i_this, prefix) == PrefixResult::Finished) return TRUE;
     gabi::Local<DamageInfo> info;
     gabi::Local<u8[16]> outgoingLinkage;
+    auto hitWindow = fork60::enemy::HitWindow(i_this->mBsPcId, i_this->mNoDamageTimer,
+        i_this->mNoGuardTimer, i_this->mDamageReaction.mHitStunTimer); // FORK
     const auto damage = prepareDamage(i_this, info.get());
     bool bypassOrdinary = damage.defenceHit;
     int reaction = 0;
@@ -4943,6 +5034,7 @@ BOOL daTn_Execute(tn_class* i_this) {
     /* true60: the hit's knockback (and its cM_rnd draw) with the frame's hit read: the first step's, or a
      * later step's that read its predecessor's Move (prepareDamage, one hit per frame) */
     if (!bypassOrdinary && (bk_t60_first() || damage.hitPart != 0)) updateKnockback(i_this, info.get(), reaction);
+    hitWindow.finish();
     const u32 damagePower = bypassOrdinary ? 0 : info->power;
     Tn_move(i_this);
     updateDemoCameraAndSmoke(i_this);

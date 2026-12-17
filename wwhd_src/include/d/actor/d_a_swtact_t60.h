@@ -8,3 +8,13 @@
  * between its frame ends). dt 1: the original. Negative control: T60C_NEGCTRL. */
 #pragma once
 #include "d/t60_objw.h"
+#include "d/actor/fork_puzzle.h"
+
+namespace hybridPuzzle {
+// WAIT and PLAY can expose the same answer for many samples. Only offer
+// a song once during an uninterrupted in-range performance. The actor's
+// existing mTrigger owns delayed delivery even after the song disappears.
+struct Performance {
+    int song = -1;
+};
+}

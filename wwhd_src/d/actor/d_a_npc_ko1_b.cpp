@@ -10,6 +10,7 @@
 #define SAFESTRING_VTBL 0x1001C87C /* this TU's sead::SafeString vtable */
 #include "d/actor/d_a_npc_ko1_b.h"
 #include "d/t60_npc.h" /* true60: the NPC form, the whole frame on the tick30 step (the whole-frame form rule) */
+#include "d/actor/fork_npc.h"
 
 // HD: Part A owns TU-wide state. These are aliases, never duplicate definitions.
 static be<s32>& l_check_wrk = gabi::object_at<be<s32>>(0x104677B0);
@@ -154,8 +155,10 @@ void daNpc_Ko1_c::setMtx(u32 i_setEyePos) {
         if (balloonMorf != nullptr && fields.mSleepState < 2) {
             balloonMorf->mFrameCtrl.mFrame = (f32)(s16)gabi::ftoi(mpMorf->getFrame());
         }
-        fields.mPreviousGroundHit = (mObjAcch.m_flags >> 5) & 1;
-        mObjAcch.CrrPos(dComIfG_Bgsp());
+        const auto* walk = hybridNpc::pending(this, hybridNpc::Phase::Correction);
+        const u32 flags = walk ? walk->flags : (u32)mObjAcch.m_flags;
+        fields.mPreviousGroundHit = (flags >> 5) & 1;
+        hybridNpc::correct(this);
     }
     cBgS_PolyInfo* gndPoly = static_cast<cBgS_PolyInfo*>(&mObjAcch.m_gnd);
     tevStr.mRoomNo = dBgS_GetRoomId(dComIfG_Bgsp(), gndPoly);
@@ -350,7 +353,7 @@ void daNpc_Ko1_c::ko_clcMovSpd() {
     case 0xB:
     case 0x18:
         /* zigzag */
-        if (!cLib_calcTimer(&fields.mZigzagTimer)) {
+        if (hybridNpc::previewActor != this && !cLib_calcTimer(&fields.mZigzagTimer)) {
             fields.mZigzagDirection = fields.mZigzagDirection ^ 1;
             fields.mZigzagTimer = (s16)cLib_getRndValue(8, 0x14);
         }
@@ -685,8 +688,19 @@ BOOL daNpc_Ko1_c::_draw() {
 /* 022765B0 */
 BOOL daNpc_Ko1_c::_execute() {
     t60w::Guard<daNpc_Ko1_c> t60g(this, t60npc::Logic<daNpc_Ko1_c>::kOps); /* true60: whole frame on tick30, end at every return */
-    if (t60g.skip) /* true60: a step before the tick30 step: no logic (picture: frame interpolation) */
+    if (t60g.skip) {
+        if (hybridNpc::midpoint() && !dComIfGp_event_runCheck() && mbRanExecute) {
+            auto& f = Ko1B_fields(this);
+            // Keep the direction roll and its timer in the real route decision.
+            const bool zigzag = f.mStatus == 4 || f.mStatus == 0xB || f.mStatus == 0x18;
+            if (!f.mHidden && !f.mInDemo && !f.mTalking && !f.mSkipMovement && !f.mbMoveFinished &&
+                (f.mMoveMode == KO1_MOVE_WALK || f.mMoveMode == KO1_MOVE_RUN) &&
+                (!zigzag || f.mZigzagTimer > 1) && (f.mStatus != 4 || mSttTimer > 1))
+                hybridNpc::steer(this, [this] { ko_clcMovSpd(); });
+        }
         return TRUE;
+    }
+    const auto* walk = hybridNpc::decide(this);
     Ko1MovementFields& fields = Ko1B_fields(this);
     if (!mbRanExecute) {
         mInitialPos.copy(current.pos);
@@ -716,7 +730,7 @@ BOOL daNpc_Ko1_c::_execute() {
         }
         if (!fields.mSkipMovement) {
             ko_nMove();
-            fopAcM_posMoveF(this, &mStts.m_cc_move);
+            hybridNpc::prepare(this, walk);
         }
         void* pla = dBgS_GetTriPla(dComIfG_Bgsp(), static_cast<cBgS_PolyInfo*>(&mObjAcch.m_gnd));
         u8 keepShape = fields.mKeepShape;

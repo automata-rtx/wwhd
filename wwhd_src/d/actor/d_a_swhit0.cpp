@@ -86,6 +86,7 @@ void daSwhit0_c::decisionRtType() {
 
 /* 024A2068 */
 BOOL daSwhit0_c::CreateInit() {
+    hybridPuzzle::reset<hybridPuzzle::Crystal>(this);
     setDrawMtx();
     fopAcM_SetMtx(this, mpModel->getBaseTRMtx());
     decisionRtType();
@@ -163,8 +164,12 @@ cPhs_State daSwhit0_c::create() {
 
 /* 024A180C */
 s32 daSwhit0_c::checkHit() {
+    if (auto* clock = hybridPuzzle::clockFor(this)) {
+        if (mHitTimer && !clock->hitDue()) return FALSE;
+    }
     if (swhitCalcTimer(&mHitTimer) == 0 && mColSph.ChkTgHit() != 0) {
         mHitTimer = 8;
+        hybridPuzzle::struck(this);
         return TRUE;
     }
     return FALSE;
@@ -355,12 +360,15 @@ static s32 daSwhit0_Draw(daSwhit0_c *i_this) {
 /* 024A1E20 */
 // HD: execute() is inlined.
 static s32 daSwhit0_Execute(daSwhit0_c *i_this) {
+    if (!fork60::step()) return TRUE;
     t60w::Guard<daSwhit0_c> t60g(i_this, t60objw::Logic<daSwhit0_c>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
-    if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
-        return 1;
-    i_this->mAnm.play();
-    i_this->mTexAnm.play();
-    switch (i_this->mState) {
+    if (t60g.skip) {
+        if (!hybridPuzzle::clockFor(i_this)) return 1;
+    } else {
+        i_this->mAnm.play();
+        i_this->mTexAnm.play();
+    }
+    if (hybridPuzzle::actionDue(i_this)) switch (i_this->mState) {
     case OFF_WAIT:
         i_this->actionOffWait();
         break;
@@ -380,7 +388,8 @@ static s32 daSwhit0_Execute(daSwhit0_c *i_this) {
         i_this->actionOnTimer();
         break;
     }
-    if (i_this->checkFlag(COLLISION_CYLINDER)) {
+    // The body cylinder is independent of the sphere that receives hits.
+    if (!t60g.skip && i_this->checkFlag(COLLISION_CYLINDER)) {
         dComIfG_Ccsp_Set(&i_this->mColCyl);
     }
     dComIfG_Ccsp_Set(&i_this->mColSph);

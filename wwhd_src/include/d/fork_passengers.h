@@ -4,9 +4,32 @@
 
 #if defined(GABI_GAME_BUILD) && GABI_T60
 extern "C" __attribute__((visibility("default"))) unsigned wwhd_fork_passengers(unsigned actor, unsigned id);
+extern "C" __attribute__((visibility("default"))) void wwhd_fork_attach(unsigned poly, unsigned pos);
+extern "C" __attribute__((visibility("default"))) unsigned wwhd_fork_climb(unsigned poly, unsigned pos, unsigned op);
 #endif
 
 namespace fork60::passengers {
+// Link and the BG server live in different game units. Return the live
+// mesh identity on success, zero when the caller must keep the hold.
+// 0 query, 1 seed, 2 advance, 3 apply initial native move and seed, 4 release.
+inline unsigned climb(unsigned poly, unsigned pos, unsigned op) {
+#if defined(GABI_GAME_BUILD) && GABI_T60
+    if (mode() == 1) return wwhd_fork_climb(poly, pos, op);
+#else
+    (void)poly; (void)pos; (void)op;
+#endif
+    return 0;
+}
+// Capture the mesh at impact, before the next actor can move it.
+inline void attach(unsigned poly, unsigned pos) {
+#if defined(GABI_GAME_BUILD) && GABI_T60
+    if (mode() == 1)
+        wwhd_fork_attach(poly, pos);
+#else
+    (void)poly;
+    (void)pos;
+#endif
+}
 enum State : unsigned { Clear, Mixed, PlayerHeld };
 inline unsigned state(unsigned actor, unsigned id) {
 #if defined(GABI_GAME_BUILD) && GABI_T60

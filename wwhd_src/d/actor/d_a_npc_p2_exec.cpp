@@ -259,13 +259,30 @@ void daNpc_P2_c::lookBack() {
 BOOL daNpc_P2_c::_execute() {
     t60w::Guard<daNpc_P2_c> t60g(this, t60npc::Logic<daNpc_P2_c>::kOps); /* true60: whole frame on tick30, end at every return */
     if (t60g.skip) {
-        // Only established goal approaches (9/10 in p2_act). mbInEvent can
-        // outlive cutProc, so use the live event mode and route's look target.
+        // Mirror the live gates in goal_goalpos_to_talkpos and its reverse.
+        // Previous animation and look target alone can't authorize movement.
         if (hybridNpc::midpoint() && !p2_event_getMode() &&
             mType == TYPE_P2B_e && mAction.f == P2_intro_action && mActionStatus > 0 &&
-            !mbRopeHang && !mbTalk && !mOrder && mAnm == 4 && speedF == 0.0f &&
-            ((mMode == 9 && mLookPos.z == -2715.0f) || (mMode == 10 && mLookPos.z == -3380.0f)))
-            hybridNpc::advance(this, mMode == 9 ? -2915.0f : -3130.0f);
+            !mbRopeHang && !mbTalk && !mOrder && speedF == 0.0f && (mMode == 9 || mMode == 10)) {
+            auto* player = dComIfGp_getPlayer(0);
+            const bool toTalk = mMode == 9;
+            const f32 dy = current.pos.y - player->current.pos.y;
+            const bool reverse = toTalk ? dy < 300.0f :
+                dy > 300.0f && fopAcM_searchActorDistanceXZ(this, player) < p2_child(mType)->mGoalDist;
+            const f32 goal = toTalk ? -2915.0f : -3130.0f;
+            gabi::Local<cXyz> point;
+            point->x = current.pos.x;
+            point->y = 0.0f;
+            point->z = current.pos.z - goal;
+            if (!reverse && (toTalk || std_sqrtf(PSVECSquareMag(point.get())) >= 5.0f)) {
+                point->x = 0.0f;
+                point->y = -450.0f;
+                point->z = toTalk ? goal : -3380.0f;
+                // Stock compares the wide difference, even across the yaw seam.
+                const s32 diff = (s32)cLib_targetAngleY(&current.pos, point.get()) - (s32)current.angle.y;
+                if (diff > -5376 && diff < 5376) hybridNpc::advance(this, goal);
+            }
+        }
         return TRUE;
     }
     const auto* walk = hybridNpc::decide(this);

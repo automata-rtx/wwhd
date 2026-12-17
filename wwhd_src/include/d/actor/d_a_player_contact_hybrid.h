@@ -16,18 +16,32 @@ template<class L> static inline bool openCrawl(L* link) {
            (link->mAcch.m_flags & (obstruction | dBgS_Acch::GROUND_HIT)) == dBgS_Acch::GROUND_HIT;
 }
 
-template<class L> static inline bool freeKnockback(L* link) {
-    // After the launch, before the first impact. Mask 0x02 is the scripted
+template<class L> static inline bool straightCrawl(L* link) {
+    // AUTO_MOVE after the junction choice. Turns chase the centre by
+    // writing XZ themselves. A stop or timeout can replace the procedure.
+    using B = dBgS_Acch;
+    return link->mCurProc == 0x11 && !link->mDemo.mDemoType && link->mProcVar0 == -1 &&
+           link->m35A0 == 0 && link->mProcVar3 > 1 &&
+           (link->mAcch.m_flags & (obstruction | B::GROUND_HIT | B::GRND_NONE | B::WALL_NONE |
+                                   B::LINE_CHECK_NONE)) == B::GROUND_HIT;
+}
+
+template<class L> static inline bool physicalKnockback(L* link) {
+    // After launch, including the first wall or floor response. 0x02 is the scripted
     // jail throw with wall and line checks explicitly disabled.
-    return !link->mDemo.mDemoType && (link->mProcVar3 & 3) == 1 &&
-           !(link->mAcch.m_flags & (obstruction | dBgS_Acch::GROUND_HIT |
-                                   dBgS_Acch::LINE_CHECK_NONE | dBgS_Acch::WALL_NONE));
+    return link->mCurProc == 0x68 && link->mProcVar0 == 0 && !link->mDemo.mDemoType &&
+           (link->mProcVar3 & 3) == 1 &&
+           !(link->mAcch.m_flags & (dBgS_Acch::LINE_CHECK_NONE | dBgS_Acch::WALL_NONE |
+                                    dBgS_Acch::GRND_NONE | dBgS_Acch::WATER_IN));
 }
 
 // main_04 owns the pair, main_06 runs the body. The linker can localize
 // inline state, so use the runtime latch (tagged procCrawlMove address).
 constexpr uint32_t crawlStepKey = 0x8242C80Cu;
 constexpr uint32_t crawlHoldKey = 0x8242C80Du;
+// changeFrontWallTypeProc runs in main_04b. Only a fresh terrain
+// decision from main_04 may bypass its ground timer gate.
+constexpr uint32_t wallStepKey = 0x82418E00u;
 static inline bool crawlStep() {
     return split() && wwhd_t60_latch_pending(crawlStepKey, t60_step_counter());
 }

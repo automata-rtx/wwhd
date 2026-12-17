@@ -8,6 +8,7 @@
  */
 #include "d/actor/d_a_npc_kf1.h"
 #include "d/t60_npc.h" /* true60: the NPC form, the whole frame on the tick30 step (the whole-frame form rule) */
+#include "d/actor/fork_npc.h"
 
 enum : u32 { Kf1JudgeActorId = 0x025E1234 };
 static BOOL nodeCB_Head(J3DNode*, int);
@@ -1259,8 +1260,17 @@ void daNpc_Kf1_c::eventOrder() {
 /* 022642F4 */
 BOOL daNpc_Kf1_c::_execute() {
     t60w::Guard<daNpc_Kf1_c> t60g(this, t60npc::Logic<daNpc_Kf1_c>::kOps); /* true60: whole frame on tick30, end at every return */
-    if (t60g.skip) /* true60: a step before the tick30 step: no logic (picture: frame interpolation) */
+    if (t60g.skip) {
+        if (hybridNpc::midpoint() && !dComIfGp_event_runCheck() && mbHomeSet &&
+            !mbWaitForDemo && !mbForceEvent && !mbDemo && !mbTalk && mStt == 3 &&
+            mPathRun.mPath.get() && (Kf1_view<Kf1Path>(mPathRun.mPath.get())->mClosed & 1)) {
+            const auto& p = l_HIO.mPrm;
+            hybridNpc::follow(this, p.mWalkSpeed, p.mWalkAccel, p.mWalkTurnScale,
+                              p.mWalkTurnStep, true, mWalkTimer <= 1);
+        }
         return TRUE;
+    }
+    const auto* walk = hybridNpc::decide(this);
     if (!mbHomeSet) {
         mHomePos.copy(current.pos);
         mHomeAngle.x = current.angle.x;
@@ -1287,11 +1297,11 @@ BOOL daNpc_Kf1_c::_execute() {
             Kf1_callAction(this, &mCurrProcFunc, nullptr); /* (this->*mCurrProcFunc)(NULL) */
         }
         lookBack();
-        fopAcM_posMoveF(this, &mStts.m_cc_move); /* mStts.GetCCMoveP() */
-        u32 flags = mObjAcch.m_flags;
-        mbAcchFlag20 = (flags >> 5) & 1;
-        mbAcchFlag1000 = (flags >> 12) & 1;
-        mObjAcch.CrrPos(dComIfG_Bgsp());
+        hybridNpc::move(this, walk, [this, walk] {
+            const u32 flags = walk ? walk->flags : (u32)mObjAcch.m_flags;
+            mbAcchFlag20 = (flags >> 5) & 1;
+            mbAcchFlag1000 = (flags >> 12) & 1;
+        });
         play_animation();
     } else {
         mbWaitForDemo = 0;

@@ -1,5 +1,10 @@
 # The Legend of Zelda: The Wind Waker HD — verified decompilation
 
+**Fork guidance** for [Hybrid 60](docs/hybrid-ground-truth.md) requires the original uninterrupted
+trajectory, speed, timing and rules, with real updates on that path between 30 Hz ticks.
+A changed outcome requires proof that a more precise interaction caused it.
+The function comparisons below verify compatibility with the original build.
+
 A decompilation of the game code of *The Wind Waker HD* (Wii U, USA, version 0, `cking.rpx`),
 written function by function alongside the native port
 [ZeldaWWHDRecomp](https://github.com/ZeldaWWHDRecomp/ZeldaWWHDRecomp).
@@ -30,7 +35,7 @@ and constants, structured control flow and descriptive names (see
 | `wwhd_src/` | the decompiled source: 38,828 verified functions in 2,252 source files, plus 1,925 headers with the WWHD classes, structure layouts and bindings |
 | `tools/verify/` | the differential test harness (`verify.py`, `verify_all.py`, `mutate.py`, `src/`, `include/`), the readability checks (`readable_check.py`, `readable_lint.py`), the model-data extraction (`assets.py`, `assets.txt`), the mutation-testing tools (`mutate.py`, `cascade.py`, `triage.py`, `receipt_audit.py`, `nulltrap_compare.py`, caches), their self-tests (`*_test.py`, `*_equiv.py`) and the 3,486 unit specifications (`units/`: which source files form a unit, input steering, companion specs) |
 | `tools/decomp/` | the function-name matcher against zeldaret/tww (the same as in the port) |
-| `tools/true60/` | name-based surveys used by the port's 60 fps work (the same as in the port) |
+| `tools/true60/` | Actor surveys, legacy comparisons and separate Hybrid checks |
 | `docs/` | HD vs. GameCube differences, unit notes, review notes, matcher findings |
 
 The decompilation is a **hybrid with the static recompilation**: a decompiled function calls the

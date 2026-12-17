@@ -9,7 +9,7 @@
 #include "d/actor/d_a_npc_roten.h"
 #include "d/actor/d_a_npc_roten_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule NPC form) */
 #include "d/t60_npc.h"
-#include "d/actor/fork_npc.h"
+#include "d/actor/fork_npc_steering.h"
 
 // HD: the action tables use GHS eight-byte member pointers.
 
@@ -18,8 +18,18 @@ bool daNpcRoten_c::_execute() {
     const auto& ops = hybridNpc::pair() ? t60npc::Logic<daNpcRoten_c>::kOps : roten_t60::kOps;
     if (t60w::begin(this, ops)) {
         if (hybridNpc::midpoint() && !roten_dComIfGp_event_runCheck() &&
-            mExecuteMode == MODE_WALK && !mTalking)
-            hybridNpc::advance(this);
+            mExecuteMode == MODE_WALK && !mTalking && mWaitTimer != 1 && mPathRun.isPath())
+            hybridNpc::previewSteering(this, [](daNpcRoten_c* a) {
+                // Attention, route end and timer expiry all enter wait and
+                // draw a new random delay. lookBack turns only AFTER moving.
+                a->chkAttention();
+                auto& route = a->mPathRun;
+                if (a->mInAttention ||
+                    (roten_dNpc_PathRun_chkPointPass(&route, &a->current.pos, route.getDir()) &&
+                     !roten_dNpc_PathRun_nextIdxAuto(&route))) return false;
+                a->speedF = npc_dat(a->mNpcNo).mWalkSpeed;
+                return true;
+            }, false);
         return false;
     }
     const auto* walk = hybridNpc::decide(this);

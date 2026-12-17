@@ -16,6 +16,7 @@
 #pragma once
 #include "true60.h"
 #include "d/actor/d_a_player_contact_hybrid.h"
+#include "d/actor/d_a_player_terrain_hybrid.h"
 #include "d/d_bg_s.h"
 #include <stdlib.h>
 
@@ -128,6 +129,19 @@ static inline void begin(be<u32>& acch, be<u32>& c0, be<u32>& c1, be<u32>& c2, u
         }
     }
     v.on = true;
+}
+static hybridLink::Terrain midpoint{};
+
+// Only window 2 can take a completed check. Keep the live Acch, circle
+// polygons, angles and ground metadata together until the next move.
+static inline bool decisionBegin(daPy_lk_c* p, u32 tag) {
+    if (midpoint.take(p, tag)) {
+        if (midpoint.landing || midpoint.edge || midpoint.clip || midpoint.snap)
+            hybridLink::remainder.begin(p);
+        return true;
+    }
+    begin(p->mAcch.m_flags, p->mAcchCir[0].m_flags, p->mAcchCir[1].m_flags, p->mAcchCir[2].m_flags, tag);
+    return false;
 }
 /* after the decision part, before posMove */
 static inline void end(be<u32>& acch, be<u32>& c0, be<u32>& c1, be<u32>& c2) {

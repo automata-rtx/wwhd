@@ -60,7 +60,7 @@ s32 TagEvent_isSwitch(u32, s32, s32);
 void TagEvent_onSwitch(u32, s32, s32);
 s32 TagEvent_isEventBit(u32, u32);
 void TagEvent_onEventBit(u32, u32);
-void TagEvent_orderOtherEventId(daTag_Event_c*, s32, u32, u32, s32, s32);
+s32 TagEvent_orderOtherEventId(daTag_Event_c*, s32, u32, u32, s32, s32);
 s32 TagEvent_getEventIdx(u32, u32, u32);
 void TagEvent_subtract(const cXyz*, cXyz*, const cXyz*);
 f32 PSVECSquareMag(const cXyz*);

@@ -3,6 +3,7 @@
  */
 #include "d/actor/d_a_obj_ikada.h"
 #include "gc_api/gc_api.h"
+#include "d/actor/fork_deck.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
 
 const gc_tu_data gc_tu = {
@@ -149,11 +150,11 @@ void daObj_Ikada_c::_ride(fopAc_ac_c *actor) {
     if (mType != 1)
         return;
     auto* play = reinterpret_cast<dComIfG_inf_c*>(dComIfGp_get());
-    if (gabi::ea(actor) == (u32)play->play.mpPlayerPtr[0].v)
+    if ((actor || !fork60::enabled()) && gabi::ea(actor) == (u32)play->play.mpPlayerPtr[0].v)
         mbIsLinkRiding = 1;
     if (!actor || (s16)actor->mProcName != fpcNm_BOMB_e)
         return;
-    if (ikadaApi_daBomb_c_getBombRestTime(actor) > 1)
+    if (!fork60::deck::firstBomb(this, actor, ikadaApi_daBomb_c_getBombRestTime(actor)))
         return;
     mLinkRideRockAmpl = 300;
     modeProc(PROC_INIT_e, MODE_STOP_BOMB_TERRY_e);
@@ -175,6 +176,8 @@ f32 searchPlayerDistance(daObj_Ikada_c *actor) {
     }
     return distance;
 }
+#include "d/actor/fork_deck_raft.h"
+
 /* 023647D0 */
 void daObj_Ikada_c::setCollision() {
     if (mbIsLinkRiding)
@@ -546,16 +549,25 @@ void daObj_Ikada_c::setRopePos() {
 }
 /* 02360420 */
 void daObj_Ikada_c::setMtx() {
+    setDeckMtx(false);
+}
+
+void daObj_Ikada_c::setDeckMtx(bool midpoint) {
     Mtx34* matrix = mDoMtx_stack_c::get();
-    ikadaApi_dLib_waveRot(&current.pos, &mWave, 0.0f);
-    mLinkRideRockTimer = (s16)((s32)mLinkRideRockTimer + 1);
+    if (!midpoint) {
+        ikadaApi_dLib_waveRot(&current.pos, &mWave, 0.0f);
+        mLinkRideRockTimer = (s16)((s32)mLinkRideRockTimer + 1);
+    }
     s16 step = (s16)(REG_S(12, 4) + 5);
+    const s16 initialAmplitude = mLinkRideRockAmpl;
     cLib_addCalcAngleS2(&mLinkRideRockAmpl, 0, 10, step);
     s32 amplitude = mLinkRideRockAmpl;
     if (amplitude <= REG_S(12, 4) + 5) {
         amplitude = 0;
         mLinkRideRockAmpl = 0;
     }
+    if (midpoint)
+        amplitude = (amplitude + initialAmplitude) / 2;
     s32 product = (s32)((u32)amplitude * (u32)(REG_S(12, 5) + 3));
     u16 wavePhase = mWaveAnimTimer;
     f32 waveSine = cM_ssin(wavePhase);
@@ -563,10 +575,11 @@ void daObj_Ikada_c::setMtx() {
     s16 wavePitch = (s16)gabi::ftoi((f32)(REG_S(8, 5) + 200) * waveSine);
     s16 waveRoll = (s16)gabi::ftoi((f32)(REG_S(8, 6) + 60) * waveSine);
     s16 rockPitch = (s16)gabi::ftoi(
-        (f32)product * cM_ssin((u16)((s32)rockPhase * 0x900)));
+        (f32)product * cM_ssin((u16)((s32)rockPhase * 0x900 + (midpoint ? 0x480 : 0))));
     s16 rockRoll = (s16)gabi::ftoi(
-        (f32)product * cM_ssin((u16)((s32)rockPhase * 0x700)));
+        (f32)product * cM_ssin((u16)((s32)rockPhase * 0x700 + (midpoint ? 0x380 : 0))));
     if (!(u8)l_HIO.mbNoRotAnim) {
+        const s16 initialPitch = mHDPitch, initialRoll = mHDRoll;
         shape_angle.x = (s16)((s32)mWave.mRotX + rockPitch + wavePitch);
         shape_angle.z = (s16)((s32)mWave.mRotZ + rockRoll + waveRoll);
         if (mbIsLinkRiding) {
@@ -607,6 +620,10 @@ void daObj_Ikada_c::setMtx() {
             cLib_addCalcAngleS2(&mHDRoll, 0, 0x20, 0x80);
         }
         s16 pitch = mHDPitch, x = shape_angle.x, z = shape_angle.z, roll = mHDRoll;
+        if (midpoint) {
+            pitch = fork60::deck::turn(initialPitch, pitch);
+            roll = fork60::deck::turn(initialRoll, roll);
+        }
         shape_angle.x = (s16)((s32)x + pitch);
         shape_angle.z = (s16)((s32)z + roll);
     }
@@ -646,6 +663,8 @@ void daObj_Ikada_c::setMtx() {
         ikadaApi_transformVector(matrix, offset.get(), &mTrackPos);
     }
     ikadaApi_copyMatrix(matrix, &mMtx);
+    if (midpoint)
+        return;
     s32 type = mType;
     if (type == 3 || type == 1) {
         mLightRotY = (s16)((s32)mLightRotY + 0xD0);
@@ -1019,6 +1038,10 @@ void daObj_Ikada_c::epProc() {
 }
 /* 02362C54 */
 s32 daObj_Ikada_c::_execute() {
+    auto deck = fork60::deck::Step<daObj_Ikada_c>(this, fork60::deck::active() &&
+        !demoActorID && mpModel && mType >= 0 && mType <= 4);
+    if (deck.advance(this, [&] { fork60::deck::raftMidpoint(this, l_HIO); }))
+        return 1;
     t60w::Guard<daObj_Ikada_c> t60g(this, t60objw::Logic<daObj_Ikada_c>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
     if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
         return 1;

@@ -9,6 +9,7 @@
  */
 #include "d/actor/d_a_bk_move.h"
 #include "d/actor/d_a_bk_t60.h"
+#include "d/actor/d_a_bk_hybrid.h"
 #include <unordered_map>
 #include "d/actor/d_a_bk_turnfs_t60.h" /* true60 */
 #include "d/actor/d_a_bk_failhold_t60.h" /* true60 */
@@ -49,9 +50,12 @@ static inline void walk_set(bk_class* i_this) {
  * state step per frame), and the notice is a tick30 decision (first-step input addendum): the frame lost the notice A's call makes
  * right after its switch (A fight_run at 439, B a frame later). The held tick30 step runs it (Bk_move). */
 static inline void jyunkai_notice(bk_class* i_this, s32 r3) {
-    if (r3 != 0 || (i_this->mPlayerDistance < l_bkHIO().mNoticeDist &&
-                    daBk_player_view_check(i_this, &i_this->dr.mpLookTarget->current.pos, i_this->mTargetAngleY,
-                                           l_bkHIO().mViewAngle))) {
+    if ((bk_t60_end() && r3 != 0) ||
+        fork60::enemy::notice(i_this, i_this->dr, fork60::enemy::Check::Patrol, bk_t60_end(), [&] {
+            return i_this->mPlayerDistance < l_bkHIO().mNoticeDist &&
+                   daBk_player_view_check(i_this, &i_this->dr.mpLookTarget->current.pos,
+                                          i_this->mTargetAngleY, l_bkHIO().mViewAngle);
+        })) {
         i_this->dr.mAction = BK_ACTION_FIGHT_RUN;
         i_this->mTimers[1] = 0;
         i_this->dr.mMode = 0;
@@ -203,7 +207,7 @@ static inline void jyunkai(bk_class* i_this) {
      * (jyunkai_notice; a held tick30 step runs it too, Bk_move) */
     s32 r3 = fopAcM_otoCheck(i_actor, 1000.0f);
     r3 += search_sp();
-    if ((i_this->mHoldWeapon != 0 || i_this->mBareHanded != 0) && bk_t60_end()) {
+    if (i_this->mHoldWeapon != 0 || i_this->mBareHanded != 0) {
         jyunkai_notice(i_this, r3);
     } else if (i_this->mHoldWeapon == 0 && i_this->mBareHanded == 0 && i_this->dr.mMode == 2) {
         if ((morf_frame_is(i_this, 0xB) || morf_frame_is(i_this, 0x19)) && cM_rndF(1.0f) < 0.5f) {
@@ -233,9 +237,12 @@ static inline void stand_sight(bk_class* i_this) {
     }
 
     /* true60 (first-step input addendum): the sighting reads Link: tick30 step */
-    if (bk_t60_end() && i_this->mPlayerDistance < f1 &&
-        daBk_player_view_check(i_this, &i_this->dr.mpLookTarget->current.pos, i_this->mTargetAngleY,
-                               l_bkHIO().mViewAngle)) {
+    if (fork60::enemy::notice(i_this, i_this->dr, fork60::enemy::Check::Stand, bk_t60_end(), [&] {
+            return (bk_t60_end() || fork60::enemy::ready(i_this->mTimers[2])) &&
+                   i_this->mPlayerDistance < f1 &&
+                   daBk_player_view_check(i_this, &i_this->dr.mpLookTarget->current.pos,
+                                          i_this->mTargetAngleY, l_bkHIO().mViewAngle);
+        })) {
         if (i_this->dr.mMode >= 50) {
             i_this->dr.mAction = BK_ACTION_FIGHT_RUN;
             i_this->mTimers[1] = 0;

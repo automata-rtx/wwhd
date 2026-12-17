@@ -27,6 +27,7 @@
 #include "d/actor/d_a_player_footbg_t60.h"
 #include "d/actor/d_a_player_posadd_t60.h"
 #include "d/actor/d_a_player_hybrid.h" /* FORK */
+#include "d/actor/d_a_player_terrain_hybrid.h"
 #include "d/fork_contact.h"
 #include "d/actor/d_a_player_cohold_t60.h" /* true60 */
 #include "d/actor/d_a_player_swimrise_t60.h"
@@ -2933,7 +2934,9 @@ BOOL daPy_lk_c::changeAutoJumpProc() {
     f32 morf;
     if (len > (f64)0.001f) {
         s16 a = cM_atan2s(dx, dz);
-        f32 ny = current.pos.y - speed.y;
+        // The stock ledge probe backs out one full fall. A midpoint
+        // departure has only fallen half a step on the discrete arc.
+        f32 ny = hybridLink::departure.probeY(this);
         f32 cx = current.pos.x;
         f32 cz = current.pos.z;
         f32 sn = cM_ssin((u16)a);
@@ -3218,6 +3221,7 @@ BOOL daPy_lk_c::changeSwimProc() {
         pos->z = current.pos.z;
         LinkMotionApi::createWpillar(pos.get(), 1.0f, k, 0);
         seStartOnlyReverb(LinkMotionConstants::JA_SE_LK_INTO_WATER);
+        hybridLink::dive.enter(this);
         return procSwimWait_init(0);
     }
     return procSwimUp_init(0);
@@ -3646,13 +3650,55 @@ BOOL daPy_lk_c::procPolyDamage_init() {
 #define LK_cylGetTgHitGObj() LinkMotionApi::getTgHitGObj(&mCyl)
 #define LK_changePlayer() LinkActionApi::changePlayer(this, this)
 
+// FORK: changeDamageProc runs before the procedure on both halves. A new
+// recovery must see two eligible half-steps before its first decrement.
+// Keep the partial tick through DAMAGE holds. A replaced timer or Link
+// cannot inherit it. The procedure has many early returns.
+namespace {
+struct DamageRecovery {
+    struct Clock {
+        const void* field;
+        u32 id;
+        int expected;
+        bool half;
+    };
+    static inline Clock clock{};
+    be<s16>& timer;
+    u32 id;
+    bool split;
+    int expected;
+    DamageRecovery(be<s16>& field, u32 process)
+        : timer(field), id(process), split(hybridLink::split()), expected(field) {
+        if (!split || clock.field != &timer || clock.id != id || clock.expected != expected)
+            clock = {};
+    }
+    bool due() {
+        if (!clock.field) {
+            if (!lkT60_countStep()) return false;
+            --expected;
+            return true;
+        }
+        clock.half = !clock.half;
+        if (clock.half) return false;
+        --clock.expected;
+        --expected;
+        return true;
+    }
+    ~DamageRecovery() {
+        if (timer <= 0) clock = {};
+        else if (split && timer != expected) clock = {&timer, id, timer, false};
+    }
+};
+}
+
 /* 023FA578 */
 BOOL daPy_lk_c::changeDamageProc() {
 
     /* true60 (the 30 Hz timer rule; the first-step AI-timer rule for Link): the damage recovery wait (30 frames, read by the Gohma /
      * Armos / Phantom Ganon actors) counts 30 Hz frames: the count and its end (the upper animation reset) on the
      * frame's FIRST step; execute calls this before the procedure on every step (count before the decision: no hold) */
-    if (!(mModeFlg & LinkMotionConstants::ModeFlg_DAMAGE) && mDamageWaitTimer > 0 && lkT60_countStep()) {
+    auto recovery = DamageRecovery(mDamageWaitTimer, mBsPcId);
+    if (!(mModeFlg & LinkMotionConstants::ModeFlg_DAMAGE) && mDamageWaitTimer > 0 && recovery.due()) {
         s16 t = (s16)(mDamageWaitTimer - 1);
         mDamageWaitTimer = t;
         if (t == 0) {
@@ -4759,7 +4805,8 @@ void daPy_lk_c::posMoveFromFootPos() {
         v = lk_fmaddsD(step, r, v);
     }
     /* true60 (d_a_player_footga_t60.h): a later step's slope test reads the frame's first-step BG check */
-    lkT60_footGaBegin(mAcch.m_flags, *static_cast<cBgS_PolyInfo *>(&mAcch.m_gnd), mGroundCode);
+    if (!hybridLink::remainder.active(this))
+        lkT60_footGaBegin(mAcch.m_flags, *static_cast<cBgS_PolyInfo *>(&mAcch.m_gnd), mGroundCode);
     if ((mAcch.m_flags & dBgS_Acch::GROUND_HIT) &&
         LinkMotionApi::chkPolySafe(dComIfG_Bgsp(),
                                    gabi::ea(static_cast<cBgS_PolyInfo *>(&mAcch.m_gnd))) &&
@@ -4864,7 +4911,7 @@ void daPy_lk_c::posMoveFromFootPos() {
     const bool forkLaunch = dt != 1.0f && s_forkHopPlayer == this && s_forkHopStep == t60_step_counter() &&
                             mCurProc == LinkActionConstants::daPyProc_SIDE_STEP_e && oldY > 0.0f;
     if (s_forkHopPlayer == this) s_forkHopPlayer = nullptr;
-    const f32 verticalDt = forkLaunch ? 1.0f : dt;
+    const f32 verticalDt = forkLaunch && !hybridLink::remainder.active(this) ? 1.0f : dt;
     /* true60: gravity per step x dt (the fall-speed limit stays a speed) */
     const bool weighted = checkHeavyStateOn();
     if (weighted) {
@@ -4908,6 +4955,7 @@ void daPy_lk_c::posMoveFromFootPos() {
         double v[3] = {(double)(f32)(mv->x * dt),
                              lkT60_swimRiseAdd((double)(f32)(mv->y * verticalDt + dvy * (1.0f - verticalDt) * 0.5f), mv == &speed),
                              (double)(f32)(mv->z * dt)};
+        hybridLink::dive.advance(this, mv == &speed, sy, rise, v[1]);
         if (splitFlight) {
             f32 base = p[1];
             if (mv != &speed || rise != 0.0f || speed.y != sy) {
@@ -4920,7 +4968,9 @@ void daPy_lk_c::posMoveFromFootPos() {
         f32 q[3];
         /* true60 (d_a_player_posadd_t60.h): the step's speed as a whole frame's move, for the tick30 step */
         const double vf[3] = {(double)(f32)mv->x, 0.0, (double)(f32)mv->z};
-        lkT60_posAdd(p, v, vf, q);
+        if (!hybridLink::remainder.add(this, p, v, q))
+            lkT60_posAdd(p, v, vf, q);
+        if (hybridLink::dive.player == this) hybridLink::dive.y = q[1];
         current.pos.x = q[0];
         current.pos.y = q[1];
         current.pos.z = q[2];
@@ -5075,8 +5125,19 @@ BOOL daPy_lk_c::startRestartRoom(u32 mode, int eventInfoIdx, f32 damage, int poi
  * handed out as dt of it on each step; cleared on the frame's last step. Host memory, this unit, one Link; only at
  * dt < 1 (dt = 1: the original consumes m_cc_move as it is). */
 static f32 s_lkCcHold[3];
+static u32 s_lkCcStamp, s_lkCcOwner;
 template <class V>
 static inline void lk_ccMoveStep(V* cc, f32 dt) {
+    // FORK: a skipped writer or a replacement Link must not claim an old half.
+    if (fork60::contact::active()) {
+        const u32 process = gabi::load<u32>(gabi::ea(cc) + 0x10); // status.m_apid
+        if (t60::first_step()) {
+            s_lkCcStamp = t60_step_counter();
+            s_lkCcOwner = process;
+        } else if (t60_step_counter() - s_lkCcStamp != 1 || s_lkCcOwner != process) {
+            s_lkCcHold[0] = s_lkCcHold[1] = s_lkCcHold[2] = 0.f;
+        }
+    }
     const bool fresh = (f32)cc->x != 0.0f || (f32)cc->y != 0.0f || (f32)cc->z != 0.0f;
     const bool held = s_lkCcHold[0] != 0.0f || s_lkCcHold[1] != 0.0f || s_lkCcHold[2] != 0.0f;
     if (t60::first_step() || (fresh && !held && lkT60_ccLateFreshNc() && !fork60::contact::active())) {
@@ -5182,9 +5243,9 @@ void daPy_lk_c::posMove() {
         if (dt != 1.0f) {
             lk_ccMoveStep(&mStts.m_cc_move, dt);
             // FORK: ordinary wait, locomotion, targeting and turns only.
-            if (fork60::contact::midpoint() &&
-                ((mCurProc >= 4 && mCurProc <= 9) || mCurProc == 0x17 || mCurProc == 0x18))
-                fork60::contact::body(fork60::contact::Link, &mCyl, &mStts, &current.pos);
+            if (fork60::contact::midpoint())
+                fork60::contact::body(fork60::contact::Link, &mCyl, &mStts, &current.pos,
+                    (mCurProc >= 4 && mCurProc <= 9) || mCurProc == 0x17 || mCurProc == 0x18);
             const auto extra = fork60::contact::extra(gabi::ea(&mStts), mStts.m_cc_move.x, mStts.m_cc_move.z);
             if (extra.x || extra.z) {
                 mStts.m_cc_move.x = (f32)mStts.m_cc_move.x + extra.x;
@@ -5377,7 +5438,9 @@ void daPy_lk_c::autoGroundHit() {
         return;
     }
     /* true60 (d_a_player_stepdown_t60.h): an earlier step snaps only when the frame's end does */
-    const float t60Rest = lkT60_stepDownRest();
+    // A reachable tread is support even if the next half leaves it.
+    const float t60Rest = hybridLink::split() && hybridLink::walking(mCurProc) && hybridLink::ordinary(this)
+                              ? 0.0f : lkT60_stepDownRest();
     if (d < 0.0f && !(d < -30.1f) && was == 0 &&
         !(t60Rest > 0.0f &&
           lkT60_stepDownHold(t60Rest, current.pos.x, current.pos.y, current.pos.z, speed.x, speed.y, speed.z, gravity,

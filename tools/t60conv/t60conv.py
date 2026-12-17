@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""t60conv.py: the true60 conversion tool for simple actors (decomp build only; 2026-11-17).
+"""t60conv.py: the legacy True60 conversion tool for simple actors (decomp build only; 2026-11-17).
 
 Reads one actor source of the readable decomp, finds the per-frame sites of its execute path and rewrites the
 mechanical ones into the established step forms (dt = 1/N), using the shared helpers of
 wwhd_src/include/d/t60conv.h. Everything that needs judgement is left as it is and listed for review.
+
+T-01 checks original-binary equivalence at dt = 1. T-02 compares N candidate steps with one candidate step
+at dt = 1, including selected call counts. For Hybrid 60 experimental validation, see tools/verify/README.md.
 
   t60conv.py convert UNIT [--src PATH] [--dry]   rewrite the source, write <actor>_t60.h, the T-02 spec, report.json
   t60conv.py check UNIT [--n N] [--seeds 1,7]    T-01 (s1/s7) + T-02 (N 2/4 x s1/s7) + negative control, verdict
@@ -2787,7 +2790,7 @@ def whole_check(t02unit, n=2000, seed=1, shards=4):
     ncfail = any(not row_ok(r) for rr in res['nc'].values() for r in rr.values())
     ncran = all(res['nc'].get(N) for N in (2, 4))
     if not t02ok:
-        res['verdict'] = 'FAIL T-02 (the whole form differs from the one step, or a counted call is made on an earlier step)'
+        res['verdict'] = 'FAIL T-02 (see the whole-form comparison rows and run logs)'
     elif not ncran:
         # (an NC unit that does not build / run gives no rows; before, that read as 'the negative control passes')
         res['verdict'] = 'NC DID NOT RUN (no result rows: build or run error, see nc_n2.log / nc_n4.log)'
@@ -3072,7 +3075,7 @@ def draw_unit(unit, src=None, dry=False, n=10000, seeds=(1, 7), shards=4):
     else:
         res['verdict'] = 'no change' + (', REVIEW items open' if any(s.cls != 'auto' for s in sites) else '') if not dry else 'dry'
     json.dump(dict(rep=rep, res=res), open(os.path.join(od, 'draw.json'), 'w'), indent=1, default=str)
-    L = ['# t60conv draw pass: %s (%s)' % (unit, src), '', '**Verdict:** %s' % res['verdict'], '',
+    L = ['# Legacy True60 draw pass: %s (%s)' % (unit, src), '', '**Verdict:** %s' % res['verdict'], '',
          '| line | function | class | rule | note |', '|---:|---|---|---|---|']
     L += ['| %d | %s | %s | %s | %s |' % (s.ln + 1, s.func.split('::')[-1], s.cls, s.rule, s.reason) for s in sites]
     for s, rr in res['t01'].items():
@@ -3437,7 +3440,7 @@ def verdict(rep, res):
 
 def write_report(unit, rep, res):
     od = os.path.join(OUT, unit)
-    L = ['# t60conv report: %s (%s)' % (unit, rep['src']), '', '**Verdict:** %s  ' % res['verdict'],
+    L = ['# Legacy True60 conversion report: %s (%s)' % (unit, rep['src']), '', '**Verdict:** %s  ' % res['verdict'],
          'Check time: %s s. Logs: %s' % (res.get('seconds'), od), '',
          '## Functions (execute path)', '', '| function | addr | class | sites | open items |', '|---|---|---|---:|---|']
     for name, v in rep['functions'].items():
@@ -3461,7 +3464,8 @@ def write_report(unit, rep, res):
 
 
 def main():
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description='Legacy True60 conversion and compatibility checks.',
+                                 epilog='For Hybrid 60 experimental validation, see tools/verify/README.md.')
     ap.add_argument('cmd', choices=['convert', 'check', 'run', 'scan', 'batch', 'draw', 'marks', 'whole', 'wholecalls', 'drawwrites'])
     ap.add_argument('unit', nargs='+')
     ap.add_argument('--src')

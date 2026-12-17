@@ -2,6 +2,7 @@
 #include "d/actor/d_a_knob00.h"
 #include "bindings.h"
 #include "d/d_item.h"
+#include "d/fork_hybrid.h"
 #include "gc_api/d/d_com_inf_game.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
 BOOL knobCheckArea(daKnob00_c*, f32, f32, f32);
@@ -777,8 +778,40 @@ BOOL daKnob00_c::draw() {
 /* 021A393C */
 static BOOL daKnob00_Draw(daKnob00_c* a) { return a->draw(); }
 
+// FORK: an attached door is positioned by its ship. Refresh only the
+// interaction offer between script decisions. fopAc_Execute clears all
+// conditions on tick30, so explicitly retire the previous offer here.
+static void sampleShipDoor(daKnob00_c* door) {
+    if (door->getType2() != 1 || door->parentActorID == 0xFFFFFFFFu ||
+        door->eventInfo.mCommand == dEvtCmd_INDEMO_e ||
+        door->eventInfo.mCommand == dEvtCmd_INDOOR_e)
+        return;
+    gabi::Local<be<u32>> key;
+    *key = door->parentActorID;
+    KnobShip* ship = knobSearchByID(0x025E1234, key.get());
+    if (ship && (!knobIsActor(ship) || ship->mProcName != KNOB_PROCESS_SHIP))
+        return;
+    door->eventInfo.mCondition = u16(door->eventInfo.mCondition) & ~4u;
+    if (!ship || ship->mBsPcId != door->parentActorID || !ship->mDoorVisible ||
+        door->mHidden || (door->mFlags & daKnob00_c::FLAG_OPEN) ||
+        !door->mpBgW || door->mpBgW->m_id >= 256)
+        return;
+    switch (u8(door->mAction)) {
+    case daKnob00_c::ACTION_WAIT:
+    case daKnob00_c::ACTION_TALK_WAIT:
+    case daKnob00_c::ACTION_PASSWORD:
+        if (knobCheckExecute(door) == 2)
+            door->setEventPrm();
+        break;
+    }
+}
+
 /* 021A5008 */
 BOOL daKnob00_c::execute() {
+    if (!fork60::step())
+        return TRUE;
+    if (fork60::mode() == 1 && t60::steps() == 2 && !t60::tick30())
+        sampleShipDoor(this);
     t60w::Guard<daKnob00_c> t60g(this, t60objw::Logic<daKnob00_c>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
     if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
         return TRUE;

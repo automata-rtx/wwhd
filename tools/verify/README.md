@@ -65,7 +65,31 @@ Harness options:
 | `-noclobber` | mocked callees never modify memory |
 | `-strictnan` | compare NaN payloads bit for bit |
 
-## true60: step length (dt-1 check, N-step spec; 2026-11-14)
+## Hybrid 60 experimental validation
+
+The [Hybrid 60 policy](../../docs/hybrid-ground-truth.md) defines the ideal 1000 Hz reference by the original
+30 Hz rules. With the same initial state and timed inputs, uninterrupted trajectory, speed and timing must agree
+at common elapsed times. Check actual gameplay state at the intervening half-steps against an independent
+extension of the stock update. The [review register](../../docs/hybrid-review.md) gives a free-flight example.
+Reject drift beyond bounds derived from numerical and measurement precision. Never fit tolerances to observed
+drift. Convergence to a different path under finer integration of raw constants fails this check.
+
+Only a proven, more precise interaction can justify a changed outcome. Show the first crossing or input,
+verify eligibility and trace the response on both sides. Repeat without the interaction to expose unrelated drift.
+
+Check elapsed design durations, speeds, damage, safety and event delivery in the affected paths. Exercise both phases
+of the original tick interval, including short contacts and script crossings that must reach slower consumers. Use
+negative controls for missed triggers, dropped hits and duplicate effects even when final positions agree. Missing,
+aborted or unexercised cases leave coverage open.
+
+Run the port's `tools/fork/hybrid-check.ps1` for offline Hybrid coverage. It routes the carrier test in this directory
+through `tests/hybrid_passengers.ps1`. Ordinary `verify.py` builds omit `GABI_GAME_BUILD`, so
+`wwhd_src/include/d/fork_hybrid.h` `fork60::mode()` returns 0 throughout the harness, including at `-t60steps 2`.
+Use `verify_all.py` for original-binary equivalence and explicitly selected `_t60/` specs for legacy conversion
+compatibility. Keep `t60nocmp` and `t60tol` scoped to their legacy test purposes. Use aligned stock traces to check uninterrupted
+behavior. Historical pass counts cannot establish Hybrid coverage.
+
+## Legacy True60/120 conversion verification (dt-1 check, N-step spec; 2026-11-14)
 
 Converted sources (branch `true60`, board the conversion rules) read the length of the logic step they run in from
 `include/gabi_t60.h`: `t60::dt()` (g_dt, 1/N Wii U frames), `t60::tick30()` (g_tick30, the step that ends a 30 Hz frame)
@@ -87,8 +111,9 @@ and `t60::steps()` (N = 1, 2, 4 or 8). The dt = 1 path must be the original (rul
   a `t60tol` line; the return value exact (`t60ret FUNC|* skip` to waive). The first difference is the row's
   (`t60 N=2: r3+0x3C0 f32 at r3+0x3C0: one step 12, 2 steps 13 (|d| 1 > 0.0001)`). Recorded inputs and inputs that
   abort are not compared. Per function a stderr line `t60stat ADDR N=..: K inputs compared, ...; FIELD max |d| X` is the
-  evidence. Callees run as mocks unless listed `real`: list the helpers whose state the steps need (cLib_chaseF and the
-  like), so N steps see what they did.
+  evidence. For `t60calls` and `t60wcalls`, `src/harness.cpp` `t60_check` compares aggregate counts of selected targets
+  over the same interval. Those counts alone cannot establish contact time or correct event delivery. Callees run as
+  mocks unless listed `real`: list the helpers whose state the steps need (cLib_chaseF and the like), so N steps see what they did.
   Unit-file lines (only read by the harness):
   - `t60tol FUNC|* rN+OFF|ADDR TYPE[xK] MODE`: TYPE `f32 f64 s8 u8 s16 u16 s32 u32 a16` (a16: s16 angle, difference mod
     65536), xK = K consecutive elements; MODE `exact`, `skip`, `abs A`, `rel R`, `absrel A R`

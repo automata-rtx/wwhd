@@ -1,0 +1,119 @@
+// FORK: the archer owns one launch. Only completed travel reaches CC.
+#pragma once
+#include "d/actor/d_a_projectile_hybrid.h"
+#include "d/actor/fork_arrow_segment.h"
+#include "d/fork_projectile.h"
+
+namespace hybridArrow {
+// The capsule hit point is on the swept tip. Advancing the origin all
+// the way to it would spend the length of the shaft as extra travel.
+static inline void stopAt(daArrow_c* a, const cXyz& hit) {
+    a->current.pos.set(hit.x - .25f * a->speed.x, hit.y - .25f * a->speed.y,
+                       hit.z - .25f * a->speed.z);
+}
+
+// CC runs after execute. Remember the actual clipped sweep until the
+// next read, including a wall awaiting a possibly nearer actor hit.
+struct Flight {
+    daArrow_c* actor;
+    u32 id, step;
+    float x, y, z;
+    bool wall, waiting, removed, moving;
+    float tipX, tipY, tipZ;
+    s16 yaw, shapeYaw;
+    bool previous(daArrow_c* a) const {
+        const auto& p = a->current.pos;
+        return actor == a && id == a->mBsPcId && t60_step_counter() - step == 1 &&
+               p.x == x && p.y == y && p.z == z;
+    }
+    // Keep the moving mesh sample current while slow targets still own
+    // a test of the original, stationary capsule. MoveBgProc keys its
+    // history by &mImpactPos. Leave launch and facing intact for a shield.
+    void waitForSlow(daArrow_c* a, void* poly) {
+        step = t60_step_counter();
+        waiting = true;
+        removed = !cBgS_ChkPolySafe(dComIfG_Bgsp(), poly);
+        moving = !removed && dBgS_ChkMoveBG(dComIfG_Bgsp(), poly);
+        if (!moving) return;
+        gabi::Local<cXyz> launch;
+        launch->copy(a->mImpactPos);
+        a->mImpactPos.copy(a->mLinChk.mLin.mEnd);
+        const s16 angle = a->current.angle.y, shape = a->shape_angle.y;
+        dBgS_MoveBgTransPos(dComIfG_Bgsp(), poly, true, &a->mImpactPos,
+                            &a->current.angle, &a->shape_angle);
+        tipX = a->mImpactPos.x;
+        tipY = a->mImpactPos.y;
+        tipZ = a->mImpactPos.z;
+        yaw = a->current.angle.y;
+        shapeYaw = a->shape_angle.y;
+        a->mImpactPos.copy(*launch);
+        a->current.angle.y = angle;
+        a->shape_angle.y = shape;
+    }
+    void restoreTip(daArrow_c* a) const {
+        if (!moving) return;
+        a->mImpactPos.set(tipX, tipY, tipZ);
+        a->current.angle.y = yaw;
+        a->shape_angle.y = shapeYaw;
+    }
+};
+static Flight flights[32]; // five live shot numbers; allow overlapping deletions
+static inline Flight* find(daArrow_c* a) {
+    Flight* free = nullptr;
+    for (auto& f : flights) {
+        if (f.actor == a) return &f;
+        if (!free && (!f.actor || t60_step_counter() - f.step > 1)) free = &f;
+    }
+    return free;
+}
+
+static inline ArrowCapsuleGeometry* geometry(daArrow_c* a) {
+    return gabi::at<ArrowCapsuleGeometry>(gabi::ea(a->mAtCps.mCps));
+}
+// Move clears the generic hit flags. Reset the arrow callback's private
+// selection too, including any pass-through from the previous Move.
+static inline void resetTarget(daArrow_c* a) {
+    a->mbHitActor = false;
+    a->mpAtHitActor = 0;
+    a->mHitActorProcID = 0;
+    a->mNearestHitDist = 3.4028235e+38f;
+}
+static inline bool reached(daArrow_c* a) {
+    if (!a->mAtCps.ChkAtHit()) return false;
+    if (a->mbHitActor && (!a->mpAtHitActor ||
+        fopAcM_GetID(gabi::at<fopAc_ac_c>(a->mpAtHitActor)) != a->mHitActorProcID)) return false;
+    const auto& p = a->mbHitActor ? a->mAtHitPos : a->mAtCps.mGObjAt.mHitPos;
+    return onSegment(geometry(a)->mStart, geometry(a)->mEnd, p);
+}
+
+// procReturn accelerates before moving. Far flight accelerates after
+// moving. Use the respective half arcs and round the full move once
+// only when both position and velocity survived the first sweep.
+static inline void advance(daArrow_c* a, bool bounce, bool gravity) {
+    using hybridProjectile::held;
+    auto& pos = a->current.pos;
+    auto& speed = a->speed;
+    const float x = pos.x, z = pos.z, vy = speed.y, y = pos.y;
+    pos.x = x + speed.x * .5f;
+    pos.z = z + speed.z * .5f;
+    hybridProjectile::finish(a, x, z, pos, speed);
+    const int site = bounce ? 60 : 52;
+    const float start = held(a, site, y), launch = held(a, site + 1, vy);
+    if (t60::tick30() && held(a, site + 2, __builtin_nanf("")) == y &&
+        held(a, site + 3, __builtin_nanf("")) == vy) {
+        float end = gravity ? launch - 2.f : launch;
+        if (gravity && !bounce && end < -100.f) end = -100.f;
+        speed.y = end;
+        pos.y = start + (bounce ? end : launch);
+    } else {
+        float next = gravity ? vy - 1.f : vy;
+        if (gravity && !bounce && next < -100.f) next = -100.f;
+        speed.y = next;
+        pos.y = y + (.5f * vy + (bounce ? .75f : -.25f) * (next - vy));
+        if (t60::first_step()) {
+            held(a, site + 2, pos.y);
+            held(a, site + 3, next);
+        }
+    }
+}
+} // namespace hybridArrow

@@ -241,7 +241,7 @@ bool daNpcPhoto_c::_execute() {
     if (t60g.skip) {
         if (hybridNpc::midpoint() && !dComIfGp_event_runCheck() &&
             mExecuteMode == 2 && !mTalking)
-            hybridNpc::advance(this);
+            hybridNpc::accelerate(this, mTargetSpeed, mAnmIdx == 3 ? 0.1f : 0.5f);
         return false;
     }
     const auto* walk = hybridNpc::decide(this);

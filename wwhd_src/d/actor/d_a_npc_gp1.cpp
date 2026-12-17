@@ -8,6 +8,8 @@
  */
 #include "d/actor/d_a_npc_gp1.h"
 #include "d/actor/d_a_npc_gp1_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule NPC form) */
+#include "d/t60_npc.h"
+#include "d/actor/fork_npc.h"
 
 // HD: mapped objects are owned once by this translation unit.
 const gc_tu_data gc_tu = {.safeString = 0x1001A170};
@@ -182,7 +184,7 @@ void daNpc_Gp1_c::setMtx(u32 i_setEyePos) {
         }
         mPrevMorfFrame = mpMorf->getFrame();
         ctrl_WAITanm();
-        mObjAcch.CrrPos(dComIfG_Bgsp());
+        hybridNpc::correct(this);
     }
     tevStr.mRoomNo = Gp1_roomId(dComIfG_Bgsp(), static_cast<cBgS_PolyInfo*>(&mObjAcch.m_gnd));
     tevStr.mEnvrIdxOverride =
@@ -1219,9 +1221,20 @@ BOOL daNpc_Gp1_c::_draw() {
 
 /* 0223A3A0 */
 BOOL daNpc_Gp1_c::_execute() {
-    t60w::Guard<daNpc_Gp1_c> t60g(this, gp1_t60::kOps); /* true60: the whole frame on the tick30 step (end at every return) */
-    if (t60g.skip) /* a step before the tick30 step: the picture only */
+    const auto& ops = hybridNpc::pair() ? t60npc::Logic<daNpc_Gp1_c>::kOps : gp1_t60::kOps;
+    t60w::Guard<daNpc_Gp1_c> t60g(this, ops);
+    if (t60g.skip) {
+        if (hybridNpc::midpoint() && !dComIfGp_event_runCheck() && mbHomeSet &&
+            !mbHidden && !mbDemo && !mbNoMove && !mbTalk && mStt == GP1_WALK &&
+            mMoveState == 1 && !mbPathEnd && mPathRun.mPath.get()) {
+            const bool stop = !mWalkSpd || mWaitTimer2 <= 1 || chk_forceTlkArea();
+            if (!stop || gabi::ftoi(speedF))
+                hybridNpc::follow(this, mWalkSpd, mWalkAccel, l_HIO.mPrm.mTurnScale,
+                                  l_HIO.mPrm.mTurnMaxStep, false, stop);
+        }
         return TRUE;
+    }
+    const auto* walk = hybridNpc::decide(this);
     if (!mbHomeSet) {
         mHomeAngle.y = current.angle.y;
         mHomePos.copy(current.pos);
@@ -1250,7 +1263,7 @@ BOOL daNpc_Gp1_c::_execute() {
         }
         if (!mbNoMove) {
             gp_nMove();
-            fopAcM_posMoveF(this, &mStts.m_cc_move); /* mStts.GetCCMoveP() */
+            hybridNpc::prepare(this, walk);
         }
         if (!mbNoShapeAngle) {
             mAngle.x = current.angle.x;

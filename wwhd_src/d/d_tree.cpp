@@ -2,6 +2,7 @@
 #include "d/d_tree.h"
 #include "port_hooks.h"
 #include "d/d_tree_t60.h"
+#include "d/fork_mass_plants.h"
 #include "sead/ElementAt.h"
 #include "port_native_draw.h"
 #include <cmath>
@@ -16,6 +17,7 @@ static cXyz l_scale;
 static u32 l_particleOffsetReady;
 static u32 l_scaleReady;
 static u8 l_CutSoundFlag;
+static fork60::plants::Half treeSound, treeFall[72];
 #define l_sincosTable (gabi::at<TreeTrig>(0x104A44F8))
 static s8 l_stayRoom;
 static TreeCounter g_Counter;
@@ -661,6 +663,8 @@ void dTree_data_c::WorkAt(TreeActorView* actor, u32 flags, u32 room, TreeMassHit
     if ((mCut) || !tree_ensureAnm(a))
         return;
     mCut = 1;
+    if (fork60::plants::active())
+        treeFall[(u8)mAnimIdx].clear();
     u32 game = getGameInfo(),
         anm = (at<TreeGameView>(game)->mpTree.v) + (u32)(s32)(s8)(mAnimIdx) * 0x84;
     game = getGameInfo();
@@ -692,7 +696,18 @@ s32 dTree_data_c::hitCheck(u32 unused, u32 room) {
     u32 game = getGameInfo();
     u32 flags =
         checkMass(&at<TreeGameView>(game)->mMassSystem[0], at<void>(a + 4), actor.get(), &hit);
-    if (flags && actor.get()->get()) {
+    if (fork60::plants::active()) {
+        // Chk returns the last owner, which need not be the attacker.
+        auto owner = [](TreeAttackView* obj) -> TreeActorView* {
+            return obj && obj->status.get() ? obj->status->actor.get() : nullptr;
+        };
+        if ((flags & 2) && t60::tick30())
+            if (auto* body = owner(hit.mpCoObject.get()))
+                workCollision(at<void>(a), body, flags, room);
+        if ((flags & 1) && !mCut)
+            if (auto* attacker = owner(hit.mpHitObject.get()))
+                workAttack(at<void>(a), attacker, flags, room, &hit);
+    } else if (flags && actor.get()->get()) {
         if (flags & 2)
             workCollision(at<void>(a), at<void>(actor.get()->get()), flags, room);
         if (flags & 1)
@@ -710,11 +725,23 @@ void dTree_data_c::animation(u32 room) {
     // true60 (d_tree_t60.h): the earlier steps move the slot at dt; the tick30 step runs the original
     // frame at dt 1 from the frame's start (its chases through tree60_chase*: the full 30 Hz step)
     if (t60::dt() != 1.0f) {
-        if (!t60::tick30()) {
+        if (mCut && fork60::plants::active()) {
+            auto& half = treeFall[(u8)mAnimIdx];
+            auto& slot = g_tree60Slots[(u8)mAnimIdx];
+            if (!half.follows(anm) || !slot.valid || !tree60_same(anm, slot.last)) {
+                tree60_done((u8)mAnimIdx);
+                half.begin(anm);
+                tree60_animate_between(this, anm);
+                return;
+            }
+            half.clear();
+            tree60_write(anm, slot.start);
+        } else if (!t60::tick30()) {
             tree60_animate_between(this, anm);
             return;
+        } else {
+            tree60_restore((u8)mAnimIdx, anm);
         }
-        tree60_restore((u8)mAnimIdx, anm);
         tree60_done((u8)mAnimIdx);
     }
     f32 zero = treeZero, one = treeOne, threshold = swingStep;
@@ -1260,7 +1287,8 @@ void TreePacketState::calc() {
         return;
     // true60 (the one-sweep-per-frame attack rule): the sword angles, the mass set-up and the hit checks once per 30 Hz frame
     // (dt 1 / the tick30 step); the earlier steps only animate the trees that have their own slot
-    if (!tree60_frame_step()) {
+    const bool split = fork60::plants::active();
+    if (!tree60_frame_step() && !split) {
         for (u32 p = start; p != end; p += 4) {
             u32 data = at<be<u32>>(p)->get();
             if ((s8)(at<dTree_data_c>(data)->mAnimIdx) >= 8)
@@ -1287,17 +1315,22 @@ void TreePacketState::calc() {
     for (u32 i = 0; i < 3; i++)
         at<be<u32>>(ea(&mPlayerSwordTop))[i] = at<be<u32>>(ea(&sword))[i];
     at<TreePacketState>(base + -10908)->mPlayerSwordMoveAngY = angle;
-    l_CutSoundFlag = 0;
+    if (!split || !t60::tick30() || !treeSound.follows(a))
+        l_CutSoundFlag = 0;
+    if (fork60::plants::midpoint()) treeSound.begin(a);
+    else treeSound.clear();
     game = getGameInfo();
     setMassRadius(&at<TreeGameView>(game)->mMassCylinder[0], swingStep);
     setMassHeight(&at<TreeGameView>(game)->mMassCylinder[0], bombRange);
-    at<TreeGameView>(game)->mMassType = 19;
+    at<TreeGameView>(game)->mMassType = fork60::plants::flags();
     at<TreeGameView>(game)->mMassPriority = 1;
     for (u32 p = start; p != end; p += 4) {
         u32 data = at<be<u32>>(p)->get();
-        if (!((at<dTree_data_c>(data)->mState) & TreeState_Fallen)) {
+        auto* tree = at<dTree_data_c>(data);
+        if (!(tree->mState & TreeState_Fallen) &&
+            !(split && ((tree->mState & TreeState_NeedsGround) || (!t60::tick30() && tree->mCut)))) {
             // true60: the slot back at the frame's start before the hit check (d_tree_t60.h; dt 1: nothing)
-            if ((s8)(at<dTree_data_c>(data)->mAnimIdx) >= 8)
+            if ((s8)tree->mAnimIdx >= 8 && (!split || (t60::tick30() && !tree->mCut)))
                 tree60_restore((u8)(at<dTree_data_c>(data)->mAnimIdx),
                                (at<TreeGameView>(game)->mpTree.v) + 0x2A9C +
                                    (u32)(s32)(s8)(at<dTree_data_c>(data)->mAnimIdx) * 0x84);
@@ -1359,7 +1392,8 @@ void TreePacketState::update() {
         at<dTree_data_c>(data)->mState = state & 251;
         if ((state & 251) & 8) {
             PSMTXCopy(at<void>(data + 0x70), at<void>(data + 16));
-            chaseAlpha(at<void>(data + 3), 0, 8);
+            if (fork60::step())
+                chaseAlpha(at<void>(data + 3), 0, 8);
         } else {
             at<dTree_anm_c>(anim)->mTopMtx.a[3] =
                 fadds_ppc((at<dTree_data_c>(data)->mPos.x), (at<dTree_anm_c>(anim)->mTopOffsetX));

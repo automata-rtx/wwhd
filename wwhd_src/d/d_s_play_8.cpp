@@ -139,6 +139,17 @@ static void change_stage(dScnPly::dScnPly_ply_c *i_this) {
     set_scene_name();
 }
 
+#if defined(GABI_GAME_BUILD) && GABI_T60
+// FORK: Move dispatches gameplay callbacks (including itemGetCallBack)
+// inside a held draw. End the exception before any other scene work.
+extern "C" __attribute__((visibility("default"))) void wwhd_fork_collision_audio(int enter);
+struct CollisionAudioScope {
+    const bool midpoint = fork60::mode() == 1 && t60::steps() == 2 && !t60::tick30();
+    CollisionAudioScope() { if (midpoint) wwhd_fork_collision_audio(1); }
+    ~CollisionAudioScope() { if (midpoint) wwhd_fork_collision_audio(0); }
+};
+#endif
+
 /* 025AF8A0 */
 static BOOL dScnPly_Draw(dScnPly::dScnPly_ply_c *i_this) {
     {
@@ -159,7 +170,14 @@ static BOOL dScnPly_Draw(dScnPly::dScnPly_ply_c *i_this) {
      * pairs again (hit marks and sounds twice) or clear their results before their execute reads them. */
     const bool simulate = fork60::step(); // FORK: keep contacts until the next physical step
     if (simulate) {
-        dScnPlyAPI_moveCollision(gabi::ea(&dScnPly_gameInfo()->play.mCcS)); /* dComIfG_Ccsp()->Move() */
+        const u32 collision = gabi::ea(&dScnPly_gameInfo()->play.mCcS);
+        {
+#if defined(GABI_GAME_BUILD) && GABI_T60
+            // Braces keep this host guard out of autoglue's unconstructed guest locals.
+            CollisionAudioScope audio{};
+#endif
+            dScnPlyAPI_moveCollision(collision); /* dComIfG_Ccsp()->Move() */
+        }
         dScnPlyAPI_clearBackgroundMoveFlags(
             gabi::ea(&dScnPly_gameInfo()->play)); /* dComIfG_Bgsp()->ClrMoveFlag() */
     }
@@ -184,28 +202,33 @@ static BOOL dScnPly_Draw(dScnPly::dScnPly_ply_c *i_this) {
             dScnPlyAPI_calculateMagma(gabi::ea(&dScnPly_gameInfo()->play));
             t60_set_dt(prevDt);
         }
-        if (t60::tick30() && t60_world_runs(kT60W_MassUsers) &&
+        if (fork60::step() && (t60::tick30() || (fork60::enabled() && t60::steps() == 2 &&
+                              (dScnPly_gameInfo()->play.mpGrassPacket != 0 ||
+                               dScnPly_gameInfo()->play.mpTreePacket != 0 ||
+                               dScnPly_gameInfo()->play.mpWoodPacket != 0 ||
+                               dScnPly_gameInfo()->play.mpFlowerPacket != 0))) &&
+            t60_world_runs(kT60W_MassUsers) &&
             (dScnPly_gameInfo()->play.mpGrassPacket != 0 ||
              dScnPly_gameInfo()->play.mpTreePacket != 0 ||
              dScnPly_gameInfo()->play.mpWoodPacket != 0 ||
              dScnPly_gameInfo()->play.mpFlowerPacket != 0 || dScnPlyAPI_checkPoisonCollision()))
             dScnPlyAPI_prepareMassCollision(gabi::ea(&reinterpret_cast<dScnPly_CollisionSystem*>(&dScnPly_gameInfo()->play.mCcS)->mMassManager)); /* dCcMassS_Mng::Prepare */
-        if (t60_world_runs(kT60W_Grass)) {
+        if (fork60::step() && t60_world_runs(kT60W_Grass)) {
             f32 prevDt = t60_set_dt(t60_world_dt(kT60W_Grass));
             dScnPlyAPI_calculateGrass(gabi::ea(&dScnPly_gameInfo()->play));
             t60_set_dt(prevDt);
         }
-        if (t60_world_runs(kT60W_Tree)) {
+        if (simulate && t60_world_runs(kT60W_Tree)) {
             f32 prevDt = t60_set_dt(t60_world_dt(kT60W_Tree));
             dScnPlyAPI_calculateTree(gabi::ea(&dScnPly_gameInfo()->play));
             t60_set_dt(prevDt);
         }
-        if (t60_world_runs(kT60W_Wood)) {
+        if (simulate && t60_world_runs(kT60W_Wood)) {
             f32 prevDt = t60_set_dt(t60_world_dt(kT60W_Wood));
             dScnPlyAPI_calculateWood(gabi::ea(&dScnPly_gameInfo()->play));
             t60_set_dt(prevDt);
         }
-        if (t60_world_runs(kT60W_Flower)) {
+        if (fork60::step() && t60_world_runs(kT60W_Flower)) {
             f32 prevDt = t60_set_dt(t60_world_dt(kT60W_Flower));
             dScnPlyAPI_calculateFlower(gabi::ea(&dScnPly_gameInfo()->play));
             t60_set_dt(prevDt);
