@@ -398,13 +398,22 @@ BOOL daPy_lk_c::procCrouchDefense_init() {
     return TRUE;
 }
 
-/* FORK: lkT60_posAdd gives a tick30 launch the whole horizontal move. Give
- * gravity and height the same interval on this one step, before CrrPos. */
+// FORK: check the outgoing procedure before commonProcInit. A dodge from
+// locomotion keeps the checked approach and spends only the remaining half.
+static inline void forkDodgeRemainder(const daPy_lk_c* player) {
+    if (hybridLink::split() && !t60::first_step() && hybridLink::walking(player->mCurProc) &&
+        hybridLink::ordinary(player))
+        hybridLink::remainder.begin(player);
+}
+
+/* Outside the split path lkT60_posAdd gives a tick30 launch the whole
+ * horizontal move. Give gravity and height the same interval there. */
 static const daPy_lk_c* s_forkHopPlayer;
 static uint32_t s_forkHopStep;
 static inline void forkNoteHop(const daPy_lk_c* player) {
     s_forkHopPlayer = nullptr;
-    if (t60::dt() == 1.0f || !t60::tick30() || lkT60_move6c3Off() || !lkT60_forkLiftOffJump())
+    if (t60::dt() == 1.0f || !t60::tick30() || hybridLink::remainder.active(player) ||
+        lkT60_move6c3Off() || !lkT60_forkLiftOffJump())
         return;
     static const bool enabled = [] {
         const char* e = getenv("WWHD_FORK_HOP_ARC");
@@ -419,6 +428,7 @@ static inline void forkNoteHop(const daPy_lk_c* player) {
 /* 023EE5B0 */
 BOOL daPy_lk_c::procSideStep_init(int dir) {
 
+    forkDodgeRemainder(this);
     commonProcInit(LinkActionConstants::daPyProc_SIDE_STEP_e);
     mDirection = dir;
     int anm;
@@ -445,6 +455,7 @@ BOOL daPy_lk_c::procBackJump_init() {
     if (mCurProc == LinkActionConstants::daPyProc_BACK_JUMP_e) {
         return FALSE;
     }
+    forkDodgeRemainder(this);
     commonProcInit(0x22);
     if (checkHeavyStateOn()) {
         mNormalSpeed = 11.25f;
@@ -463,6 +474,7 @@ BOOL daPy_lk_c::procBackJump_init() {
 /* 023EE86C */
 BOOL daPy_lk_c::procFrontRoll_init(f32 morf) {
 
+    forkDodgeRemainder(this);
     commonProcInit(LinkActionConstants::daPyProc_FRONT_ROLL_e);
     setSingleMoveAnime(LinkActionConstants::ANM_ROLLF, 1.1f, morf, 0x13, 2.0f);
     mNormalSpeed = gabi::fmadds(speedF, 1.53f, 20.0f);
@@ -5006,7 +5018,21 @@ void daPy_lk_c::posMoveFromFootPos() {
         current.pos.z = q[2];
     } else {
         lkT60_posAddReset(); /* true60: the residual never crosses a dt-1 add */
+        // FORK: finish the held half of a cut before spending the next
+        // impulse. Keep the final velocity for the next step and hooks
+        // that read it after movement. Vertical travel is unchanged.
+        const bool splitCut = hybridLink::cut::impulse.splitMove(this);
+        const float cutX = splitCut ? (float)speed.x : 0.f;
+        const float cutZ = splitCut ? (float)speed.z : 0.f;
+        if (splitCut) {
+            speed.x = (mOldSpeed.x + cutX) * .5f;
+            speed.z = (mOldSpeed.z + cutZ) * .5f;
+        }
         LinkMotionApi::addVector(&current.pos, PORT_LINK_MOVE(&speed) /* the port's movement mods (port_hooks.h) */, &current.pos);
+        if (splitCut) {
+            speed.x = cutX;
+            speed.z = cutZ;
+        }
     }
     if (part) {
         speed.x = (mOldSpeed.x + endX) * .5f;

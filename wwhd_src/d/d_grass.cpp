@@ -1136,13 +1136,16 @@ void GrassHD::dGrass_packet_c::update() {
     at<Clipper>(clipper)->mFar = gabi::fmuls_ppc(scale, (f32)(*at<be<f32>>(Data::farScale)));
     GrassHD::SDK::J3DUClipper__calcViewFrustum(clipper);
     float radius = (f32)(*at<be<f32>>(Data::clipRadius));
+    // FORK: calc reads both the height and the clip bit on the next step.
+    // Extra pictures may refresh matrices but must leave eligibility alone.
+    const bool simulate = fork60::step();
     u32 corrected = 0;
     for (u32 i = 0; i < 1500; ++i) {
         u32 data = gabi::ea(&mGrassData[0]) + i * 0x44;
         u32 state = (u8)(at<dGrass_data_c>(data)->mState);
         if (!state)
             continue;
-        if (state == 1 && corrected < 30) {
+        if (simulate && state == 1 && corrected < 30) {
             float height = GrassHD::SDK::checkGroundY(data + 4);
             at<dGrass_data_c>(data)->mPos.y = height;
             ++corrected;
@@ -1151,8 +1154,9 @@ void GrassHD::dGrass_packet_c::update() {
         gabi::Local<Vector> position;
         for (u32 j = 0; j < 3; ++j)
             at<FloatVectorWords>(position.a)->mWords[j] = (u32)at<dGrass_data_c>(data)->mPosWords[j];
-        u32 clipped = GrassHD::SDK::J3DUClipper__clip(clipper, Data::viewMatrix, position.get(), radius);
         u32 flags = (u8)(at<dGrass_data_c>(data)->mInitFlags);
+        u32 clipped = simulate ? GrassHD::SDK::J3DUClipper__clip(clipper, Data::viewMatrix, position.get(), radius)
+                               : (flags & 2);
         if (clipped) {
             at<dGrass_data_c>(data)->mInitFlags = flags | 2;
             continue;

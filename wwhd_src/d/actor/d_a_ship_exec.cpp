@@ -310,29 +310,6 @@ static inline void ship_sightLaunch(daShip_c* s) {
     sight.mAngle.x = ax;
 }
 
-// FORK: measure turn recovery in pairs of active steps from the water
-// contact. Landing is after the decrement site and can occur on either half.
-struct ShipWaterTimer {
-    const daShip_c* owner;
-    u32 process;
-    bool half;
-
-    void advance(daShip_c* ship) {
-        if (owner != ship || process != ship->mBsPcId || !ship->mLandTimer)
-            reset(ship);
-        if (ship->mLandTimer > 0) {
-            half = !half;
-            if (!half) ship->mLandTimer--;
-        }
-    }
-    void reset(daShip_c* ship) {
-        owner = ship;
-        process = ship->mBsPcId;
-        half = false;
-    }
-};
-static ShipWaterTimer shipWaterTimer;
-
 /* 02477A24 */
 BOOL daShip_c::execute() {
     // HD: in the Tower of the Gods the boat waits at a fixed place
@@ -426,7 +403,7 @@ BOOL daShip_c::execute() {
     }
     const bool waterStep = fork60::mode() == 1 && t60::steps() == 2 && t60::dt() == .5f;
     if (waterStep) {
-        shipWaterTimer.advance(this);
+        sailing::shipWaterTimer.advance(this);
     } else if (mLandTimer > 0 && ship60_first() && fork60::step()) { /* true60: as mCrashTimer (setYPos sets it after this) */
         mLandTimer--;
     }
@@ -751,15 +728,17 @@ BOOL daShip_c::execute() {
                  * setWaveAngle), the step's heading and the frame's held speedF; the frame's move exact (t60c::moveBegin /
                  * moveEnd: the tick30 step lands on the frame start + the frame-end velocity, A's single add) when there is
                  * no collision push. dt 1 / NEGCTRL: the original per step */
-                const s16 t60pitch =
-                    t60ff ? (s16)ship60_start(s_ship60MovePitch, this, ship_exec_counter, (s16)mWaveAngleX) : (s16)mWaveAngleX;
+                auto* const helm = sailing::sample(this);
+                const auto* prior = helm ? sailing::previous(*helm) : nullptr;
+                const s16 t60pitch = prior && prior->moved && !prior->airborne ? prior->pitch :
+                    !helm && t60ff ? (s16)ship60_start(s_ship60MovePitch, this, ship_exec_counter, (s16)mWaveAngleX) : (s16)mWaveAngleX;
                 speed.x = (speedF * cM_ssin(current.angle.y)) * cM_scos(t60pitch);
                 speed.y = -(speedF * cM_ssin(t60pitch));
                 speed.z = (speedF * cM_scos(current.angle.y)) * cM_scos(t60pitch);
                 const bool t60mv = t60ff && (f32)mStts.m_cc_move.x == 0.0f && (f32)mStts.m_cc_move.y == 0.0f &&
                                    (f32)mStts.m_cc_move.z == 0.0f;
-                auto* helm = sailing::sample(this);
                 const f32 fromX = current.pos.x, fromZ = current.pos.z;
+                const f32 fromY = current.pos.y;
                 if (t60mv) {
                     if (!helm) t60c::moveBegin(&current.pos.x, &current.pos.z, 0xA50);
                     t60c::moveBegin(&current.pos.y, &current.pos.y, 0xA51); /* (y on its own key) */
@@ -768,7 +747,7 @@ BOOL daShip_c::execute() {
                 if (helm) sailing::travel(this, *helm, fromX, fromZ, t60pitch, false);
                 if (t60mv) {
                     if (helm) {
-                        const f32 rise = sailing::pitchTravel(this, *helm, t60pitch);
+                        const f32 rise = sailing::pitchTravel(this, *helm, t60pitch, fromY);
                         t60c::moveEnd(&current.pos.y, &current.pos.y, &rise, &rise, 0xA51);
                     } else {
                         t60c::moveEnd(&current.pos.x, &current.pos.z, &speed.x, &speed.z, 0xA50);
@@ -853,7 +832,7 @@ BOOL daShip_c::execute() {
     const bool airborne = waterStep && checkStateFlg(daSFLG_FLY_e);
     setYPos();
     if (airborne && !checkStateFlg(daSFLG_FLY_e))
-        shipWaterTimer.reset(this);
+        sailing::shipWaterTimer.reset(this);
 
     f32 diff = mWaterY - current.pos.y;
     gabi::at<ShipExecTrack>(gabi::ea(mTrack))->mBaseY = mWaterY; /* mTrack.setWaterY */
@@ -1264,6 +1243,11 @@ BOOL daShip_c::execute() {
             // A clipped move instead reports its measured displacement below.
             xz3->x = speed.x;
             xz3->z = speed.z;
+            fwdDt = 1.0f;
+        } else if (helm && helm->paired) {
+            // A contact-aligned pair can close on the scene's opening step.
+            xz3->x = (f32)current.pos.x - helm->x0;
+            xz3->z = (f32)current.pos.z - helm->z0;
             fwdDt = 1.0f;
         } else if (t60::first_step() && s_ship60FwdPred.valid && s_ship60FwdPred.stamp == t60_step_counter()) {
             xz3->x = s_ship60FwdPred.dx;

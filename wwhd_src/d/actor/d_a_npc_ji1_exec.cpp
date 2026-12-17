@@ -9,6 +9,7 @@
  * and verified against the WWHD code (cking.rpx).
  */
 #include "d/actor/d_a_npc_ji1_exec.h"
+#include "d/fork_blade.h" // FORK
 #include "d/t60_npc.h" /* true60: the NPC form, the whole frame on the tick30 step (the whole-frame form rule) */
 
 static daNpc_Ji1_HIO_c l_hio;
@@ -440,8 +441,17 @@ static inline void daNpc_Ji1_setHairAngle(daNpc_Ji1_c *i_this) {
 /* 0224B268 */
 BOOL daNpc_Ji1_c::_execute() {
   t60w::Guard<daNpc_Ji1_c> t60g(this, t60npc::Logic<daNpc_Ji1_c>::kOps); /* true60: whole frame on tick30, end at every return */
-  if (t60g.skip) /* true60: a step before the tick30 step: no logic (picture: frame interpolation) */
+  if (t60g.skip) {
+    // FORK: the attack can end before our next execute. The guard is
+    // stationary until then. The usual callback captures the cut type
+    // now and teachAction reads the hit before the closing Move.
+    if (fork60::blade::active() && !t60::tick30() && ptmf_eq(mAction, ACT_teachAction) &&
+        mActionPhase > 0 && mSubActionPhase != 1) {
+      fork60::blade::lessonGuard(mGuardCyl, mBsPcId,
+                                [](dCcD_Cyl* c) { dComIfG_Ccsp_Set(c); });
+    }
     return true;
+  }
 
   dComIfGp_get(); /* daPy_getPlayerActorClass(), unused */
   // HD: retain the unused play-object access before decrementing the hit

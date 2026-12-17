@@ -266,8 +266,23 @@ static void himo_cut_control(mflft_class *i_this, cXyz *arg1, u8 *arg2, u8 arg3)
     dBgS_GndChk_dt(gndChk.get());
 }
 
+static inline int mflftCuts(mflft_class* a) {
+    return !!a->mRopeCut[0] | (!!a->mRopeCut[1] << 1) | (!!a->mRopeCut[2] << 2);
+}
+
+static inline void mflftCountCut(mflft_class* a, int cuts) {
+    if (cuts == 7 || a->mCutCountTimer == 0) return;
+    s8 v = (s8)(a->mCutCountTimer - 1);
+    a->mCutCountTimer = v;
+    if (v == 0 && cuts != 0) {
+        u8 eventReg = dSv_event_getEventReg(dComIfGs_getEvent(), 0xA507);
+        if (eventReg < 6)
+            dSv_event_setEventReg(dComIfGs_getEvent(), 0xA507, eventReg + 1);
+    }
+}
+
 /* inlined into daMflft_Execute */
-static inline void mflft_move(mflft_class *i_this, bool newCut) {
+static inline void mflft_move(mflft_class *i_this, bool physicalHits) {
     i_this->mFrameCounter = i_this->mFrameCounter + 1;
     switch ((u16)i_this->mMode) {
     case 0: {
@@ -304,17 +319,7 @@ static inline void mflft_move(mflft_class *i_this, bool newCut) {
             }
             dBgS_GndChk_dt(gndChk.get());
         } else {
-            if (!newCut && i_this->mCutCountTimer != 0) {
-                s8 v = (s8)(i_this->mCutCountTimer - 1);
-                i_this->mCutCountTimer = v;
-                if ((v == 0) && (uVar6 != 0)) {
-                    u8 eventReg = dSv_event_getEventReg(dComIfGs_getEvent(), 0xA507);
-                    if (eventReg < 6) {
-                        eventReg++;
-                        dSv_event_setEventReg(dComIfGs_getEvent(), 0xA507, eventReg);
-                    }
-                }
-            }
+            if (!physicalHits) mflftCountCut(i_this, uVar6);
 
             cLib_addCalcAngleS2(&i_this->mTiltX, target, 4, 0x2000);
             cLib_addCalcAngleS2(&i_this->mTiltAngleY, sVar2, 2, 0x2000);
@@ -444,6 +449,10 @@ static inline void mflftHit(mflft_class* i_this, int i, bool physical) {
         i_this->mWobbleAmpX = 2000.0f;
         soundId = JA_SE_LK_CUT_SBRIDGE_ROPE; /* JA_SE_LK_CUT_SBRIDGE_ROPE */
         i_this->mCutCountTimer = 0x14;
+        if (auto* clock = fork60::rope::cutClock(i_this->pm_bgw)) {
+            if (physical && mflftCuts(i_this) != 7) clock->start(i_this);
+            else *clock = {};
+        }
     } else {
         soundId = JA_SE_LK_HIT_SBRIDGE_ROPE; /* JA_SE_LK_HIT_SBRIDGE_ROPE */
     }
@@ -661,24 +670,34 @@ static inline void mflftHalf(mflft_class* a, fork60::rope::Envelope e, int cuts)
 /* 021C2748 */
 static BOOL daMflft_Execute(mflft_class *i_this) {
     if (!fork60::step()) return TRUE;
-    const bool live = fork60::enabled() && i_this->pm_bgw && i_this->pm_bgw->ChkUsed();
+    bool live = fork60::enabled() && i_this->pm_bgw && i_this->pm_bgw->ChkUsed();
     unsigned fresh = 0;
-    bool newCut = false;
-    if (live && fork60::rope::paired()) {
+    const bool physicalHits = live && fork60::rope::paired();
+    if (physicalHits) {
         // Resolve the last Move before choosing a tilt or registering any
         // fresh targets. Break effects see the cylinder that was struck.
         const float dt = t60_set_dt(1.f);
+        // Stock movement counts down before himo_move can replace the timer.
+        // Keep that order even when this hit lands exactly at expiry.
+        if (i_this->mMode == 0 && i_this->mCutCountTimer != 0) {
+            const int priorCuts = mflftCuts(i_this);
+            auto* clock = fork60::rope::cutClock(i_this->pm_bgw);
+            if (priorCuts != 7 && clock && clock->count(i_this, dt))
+                mflftCountCut(i_this, priorCuts);
+        }
         for (int i = 0; i < 3; ++i) {
             mflftHit(i_this, i, true);
-            if (mflftWindow[u32(i_this->pm_bgw->m_id)][i].justHit(i_this)) {
-                fresh |= 1u << i;
-                if (i_this->mRopeCut[i]) newCut = true;
+            // Hit callbacks can release the mesh. Do not index a retired slot.
+            if (!i_this->pm_bgw || !i_this->pm_bgw->ChkUsed()) {
+                live = false;
+                break;
             }
+            if (mflftWindow[u32(i_this->pm_bgw->m_id)][i].justHit(i_this))
+                fresh |= 1u << i;
         }
         t60_set_dt(dt);
     }
-    const int cuts = live ? (!!i_this->mRopeCut[0] | (!!i_this->mRopeCut[1] << 1) |
-                             (!!i_this->mRopeCut[2] << 2)) : 0;
+    const int cuts = live ? mflftCuts(i_this) : 0;
     // The last cut owns a lava query, switch and event, with no motion.
     fork60::surface::Step physical{i_this, live && (i_this->mMode == 1 || cuts != 7)};
 #if defined(GABI_GAME_BUILD) && GABI_T60
@@ -730,7 +749,7 @@ static BOOL daMflft_Execute(mflft_class *i_this) {
     wy = cM_atan2s(wv->x, wv->z);
     wp = mflftWindPower();
     dComIfGp_get(); /* HD: an unused accessor call */
-    mflft_move(i_this, newCut);
+    mflft_move(i_this, physicalHits);
 
     mflftMatrix(i_this, i_this->mTiltAngleY, i_this->mTiltX);
 
@@ -764,7 +783,7 @@ static BOOL daMflft_Execute(mflft_class *i_this) {
     }
     MtxScale(1.0f, y, 1.0f, 1);
     PSMTXCopy(calc_mtx(), &i_this->mBgMtx);
-    dBgW_Move(i_this->pm_bgw);
+    if (i_this->pm_bgw) dBgW_Move(i_this->pm_bgw);
     himo_move(i_this);
     t60g.model = true; /* true60: the frame reached its model step */
     return TRUE;

@@ -4,6 +4,10 @@
 #include "d/fork_hit_clock.h"
 
 namespace hybridLink::cut {
+inline bool fullStep() {
+    return t60::steps() == 1 && t60::dt() == 1.f && fork60::mode() == 1;
+}
+
 template<class L> inline bool active(const L* p) {
     if (!split() || p->mDemo.mDemoType || p->mEquipItem != 0x103) return false;
     const int proc = p->mCurProc;
@@ -43,15 +47,35 @@ struct Impulse {
     const void* player;
     uint32_t id, stamp;
     int proc;
+    float frame, rate;
+    bool straddled;
+
+    template<class L> bool matches(const L* p) const {
+        return player == p && id == p->mBsPcId && proc == p->mCurProc;
+    }
+
+    // A single live update after hit stop can span the second half of
+    // one impulse and the first half of the next. Frozen steps don't play.
+    template<class L> bool resume(const L* p) const {
+        if (!fullStep() || !matches(p) || p->mDemo.mDemoType || p->mEquipItem != 0x103 ||
+            fork60::hit_clock::stamp() - stamp != 1) return false;
+        const auto& fc = p->mFrameCtrlUnder[0];
+        return rate == fc.mRate && frame + rate == fc.mFrame;
+    }
 
     template<class L> bool due(const L* p) {
         const auto now = fork60::hit_clock::stamp();
-        if (player == p && id == p->mBsPcId && proc == p->mCurProc && now - stamp == 1)
-            return false;
-        *this = {p, p->mBsPcId, now, p->mCurProc};
+        const bool full = fullStep();
+        if (!full && matches(p) && now - stamp == 1) return false;
+        const auto& fc = p->mFrameCtrlUnder[0];
+        *this = {p, p->mBsPcId, now, p->mCurProc, fc.mFrame, fc.mRate, full};
         return true;
     }
+    template<class L> bool splitMove(const L* p) const {
+        return straddled && fullStep() && matches(p) && stamp == fork60::hit_clock::stamp();
+    }
 };
+inline Impulse impulse{};
 
 // J3D adds from the start of each pair. Ten uninterrupted half plays
 // from 4 at 1.2 can finish at 9.999999 or 10 depending on entry phase.
@@ -64,10 +88,12 @@ struct Window {
 
     template<class L> bool open(const L* p, float frame, float speed, float end) {
         const auto now = fork60::hit_clock::stamp();
+        const bool full = fullStep();
         if (player != p || id != p->mBsPcId || proc != p->mCurProc ||
             speed != rate || now - stamp != 1 ||
-            (frame != last + speed * .5f && (t60::first_step() || frame != base + speed))) {
-            if (frame != 4.f + speed * .5f) {
+            (full ? frame != last + speed :
+             (frame != last + speed * .5f && (t60::first_step() || frame != base + speed)))) {
+            if (full || frame != 4.f + speed * .5f) {
                 player = nullptr;
                 return frame < end;
             }
@@ -76,7 +102,7 @@ struct Window {
         base = last;
         last = frame;
         stamp = now;
-        ++plays;
+        plays += full ? 2 : 1;
         return frame < end && 4.f + rate * (.5f * plays) != end;
     }
 };

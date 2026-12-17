@@ -1471,12 +1471,18 @@ void ue_move(st_class *i_this) {
         state = 1;
         if (!parts::prepared(i_this)) parts::launch(i_this, 0);
         break;
-    case 1:
-        if (i_this->mAcch.m_flags & 0x20) {
+    case 1: {
+        // A closing landing occurs after ue_move. The next midpoint's
+        // strict floor check can clear it at equality before this read.
+        // Consume the contact once without rewriting current support.
+        const auto* motion = hybrid::closing(i_this);
+        if ((i_this->mAcch.m_flags & dBgS_Acch::GROUND_HIT) ||
+            (motion && motion->grounded && !motion->vy && i_this->speed.y == motion->midVy)) {
             anm_init(i_this, dRes_INDEX_ST_BCK_UE_JUMP2_e, 2.0f, 0, 1.0f, -1);
             state = 2;
         }
         break;
+    }
     case 2:
         if (animation_stopped(i_this)) {
             anm_init(i_this, dRes_INDEX_ST_BCK_UE_WALK_e, 5.0f, 2, 1.2f, -1);
@@ -1722,16 +1728,19 @@ void damage_check(st_class *i_this) {
             if (index == 0 && i_this->mHeadState) {
                 s8 remaining = i_this->stealItemLeft;
                 i_this->stealItemLeft = 0;
-                cc_at_check(i_this, &atInfo);
+                const auto* strike = contact && contact->source == player ? contact : nullptr;
+                hybrid::classify(atInfo, player, strike, i_this);
                 i_this->stealItemLeft = remaining;
-                if (atInfo.mResultingAttackType == 1 && stPlayer(player).mStrongJumpCut)
+                if (atInfo.mResultingAttackType == 1 &&
+                    (strike ? strike->strong : u8(stPlayer(player).mStrongJumpCut)))
                     i_this->mNoHitTimer = 2;
                 auto *head = &i_this->mParts[15];
                 if (i_this->health <= 0 || atInfo.mResultingAttackType == 9 ||
                     atInfo.mResultingAttackType == 2) {
                     head_anm_init(i_this, dRes_INDEX_ST_BCK_HEADB_DEAD_e, 1.0f, 0, 1.0f, -1);
                     head->mPartState = 8;
-                    if (atInfo.mResultingAttackType == 9 && stPlayer(player).mCutType != 0x11) {
+                    const u8 cut = strike ? strike->cut : u8(stPlayer(player).mCutType);
+                    if (atInfo.mResultingAttackType == 9 && cut != 0x11) {
                         head->mPartVelocity.x = 0.0f;
                         head->mPartVelocity.y = -5.0f;
                         head->mPartVelocity.z = 0.0f;
@@ -1741,7 +1750,7 @@ void damage_check(st_class *i_this) {
                         head->mPartRotAdd.z = gabi::ftoi(random_signed(9000.0f));
                         mDoMtx_YrotS(stCalcMatrix().get(), (s16)stPlayer(player).shape_angle.y);
                         gabi::Local<VectorLocal> direction;
-                        if (stPlayer(player).mCutType == 0x11) {
+                        if (cut == 0x11) {
                             direction->value.x = REG8_F(4) - 100.0f;
                             direction->value.y = 30.0f;
                             direction->value.z = 0.0f;

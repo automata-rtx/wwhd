@@ -28,6 +28,8 @@ inline bool receiver(unsigned profile) {
 // damage spheres. A Stalfos also has detachable parts and a weapon.
 inline bool splitTarget(Id id, unsigned profile, cCcD_Obj* obj, bool sword) {
     const unsigned offset = gabi::ea(obj) - id.actor;
+    if (profile == 0x13e && offset == 0xa08) // daNpc_Ji1_c::mGuardCyl
+        return sword && lessonSubmitted(gabi::ea(obj), id.process);
     if (profile == 0x5b && gabi::ea(obj->mStts.get()) == id.actor + 0x43c)
         return rope::submitted(id.actor, id.process, offset);
     if (profile == 0xd7 && offset == 0x98c)
@@ -37,6 +39,13 @@ inline bool splitTarget(Id id, unsigned profile, cCcD_Obj* obj, bool sword) {
                (sword || (gabi::ea(obj->mStts.get()) == id.actor + stalfos::status &&
                           stalfos::projectile(id.actor, id.process)));
     return false;
+}
+
+inline bool extraLessonGuard(cCcD_Obj* obj) {
+    if (!active() || t60::tick30()) return false;
+    const auto id = owner(obj);
+    return id.actor && gabi::ea(obj) == id.actor + 0xa08 &&
+           gabi::load<short>(id.actor + 14) == 0x13e && lessonSubmitted(gabi::ea(obj), id.process);
 }
 
 struct History {

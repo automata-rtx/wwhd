@@ -120,25 +120,31 @@ inline bool mayRead(st_class* a) {
 // fields during the synchronous attack classifier. Its other consumers
 // must continue to see the player's current procedure and attack.
 inline const fork60::stalfos::Hit* received(st_class* a, unsigned sphere, unsigned object) {
-    if (!fork60::stalfos::pair() || a->bodyForm || a->mHeadState) return nullptr;
+    if (!fork60::stalfos::pair() || !object) return nullptr;
     auto* h = fork60::stalfos::slot(sphere, false);
     if (!h || h->at != object || h->process != a->mBsPcId) return nullptr;
     auto* s = at<dCcD_GObjInf>(object)->mStts.get();
     return s && s->m_apid == h->id && gabi::ea(s->mp_actor.get()) == h->source &&
            stActor(h->source).mBsPcId == h->id ? h : nullptr;
 }
-inline void classify(AttackInfo& info, unsigned player, const fork60::stalfos::Hit* h) {
-    if (!h || h->source != player) {
-        at_power_check(&info);
-        return;
-    }
+// The loose head uses cc_at_check, which also reads Link's cut *after*
+// at_power_check to apply the strong spin bonus. Cover that whole call.
+inline void classify(AttackInfo& info, unsigned player, const fork60::stalfos::Hit* h,
+                     st_class* head = nullptr) {
+    const auto check = [&] {
+        if (head) cc_at_check(head, &info);
+        else at_power_check(&info);
+    };
+    if (!h || h->source != player) return check();
     auto& p = stPlayer(player);
-    const u8 cut = p.mCutType, count = p.mCutCount;
+    const u8 cut = p.mCutType, count = p.mCutCount, strong = p.mStrongJumpCut;
     p.mCutType = h->cut;
     p.mCutCount = h->count;
-    at_power_check(&info);
+    p.mStrongJumpCut = h->strong;
+    check();
     p.mCutType = cut;
     p.mCutCount = count;
+    p.mStrongJumpCut = strong;
 }
 
 // A second Move clears unread hits. Leave the whole set alone then,

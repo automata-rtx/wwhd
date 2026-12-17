@@ -12,13 +12,65 @@ static inline void stopAt(daArrow_c* a, const cXyz& hit) {
                        hit.z - .25f * a->speed.z);
 }
 
+enum class Surface { None, Wall, Water };
+
+// setItemWaterEffect also emits the splash. Probe the same surface without
+// effects until Move has delivered the part of the shot above the water.
+// A dry origin can still have a submerged tip. Clip the attack in that
+// case, but never pull the origin ahead to a water hit beyond this move.
+static inline Surface firstSurface(daArrow_c* a, cXyz* end, bool blocked) {
+    const auto& from = a->old.pos;
+    auto& pos = a->current.pos;
+    const bool shortWall = blocked && onSegment(from, pos, *end);
+    const cXyz* to = shortWall ? end : &pos;
+    gabi::Local<be<f32>> level;
+    bool enter = true;
+    if (!fopAcM_getWaterY(to, level) || *level < to->y) {
+        if (shortWall || !fopAcM_getWaterY(end, level) || *level < end->y)
+            return blocked ? Surface::Wall : Surface::None;
+        to = end;
+        enter = false;
+    }
+
+    const float x = from.x, y = from.y, z = from.z;
+    const float dx = to->x - x, dy = to->y - y, dz = to->z - z;
+    gabi::Local<be<f32>> startLevel;
+    const bool hasStart = fopAcM_getWaterY(&from, startLevel);
+    if (hasStart && y <= *startLevel) {
+        end->copy(from);
+    } else if (hasStart && *startLevel == *level) {
+        const float t = (*level - y) / dy;
+        end->set(x + t * dx, *level, z + t * dz);
+    } else {
+        // Shoreline or varying wave height. Keep a known wet endpoint
+        // instead of projecting the far bank's height onto dry ground.
+        gabi::Local<cXyz> sample;
+        if (to != end) end->copy(*to);
+        float dry = 0.f, wet = 1.f;
+        for (int i = 0; i < 16; ++i) {
+            const float t = (dry + wet) * .5f;
+            sample->set(x + t * dx, y + t * dy, z + t * dz);
+            if (fopAcM_getWaterY(sample, level) && sample->y <= *level) {
+                wet = t;
+                end->copy(*sample);
+            } else {
+                dry = t;
+            }
+        }
+    }
+    if (!enter) return Surface::None;
+    pos.copy(*end);
+    return Surface::Water;
+}
+
 // CC runs after execute. Remember the actual clipped sweep until the
-// next read, including a wall awaiting a possibly nearer actor hit.
+// next read, including terrain or water awaiting a nearer actor hit.
 struct Flight {
     daArrow_c* actor;
     u32 id, step;
     float x, y, z;
-    bool wall, waiting, removed, moving;
+    Surface surface;
+    bool waiting, removed, moving;
     float tipX, tipY, tipZ;
     s16 yaw, shapeYaw;
     bool previous(daArrow_c* a) const {
@@ -32,6 +84,7 @@ struct Flight {
     void waitForSlow(daArrow_c* a, void* poly) {
         step = t60_step_counter();
         waiting = true;
+        if (surface != Surface::Wall) return;
         removed = !cBgS_ChkPolySafe(dComIfG_Bgsp(), poly);
         moving = !removed && dBgS_ChkMoveBG(dComIfG_Bgsp(), poly);
         if (!moving) return;

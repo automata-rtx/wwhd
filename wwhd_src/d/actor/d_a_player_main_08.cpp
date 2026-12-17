@@ -409,7 +409,7 @@ static inline void lk_cutKick(daPy_lk_c* self, J3DFrameCtrl* frameCtrl, f32 pass
 /* the attack window: the swing sound once, onResetFlg0(daPyRFlg0_UNK2) */
 static inline void lk_cutAt(daPy_lk_c* self, J3DFrameCtrl* frameCtrl, f32 start, f32 end) {
     static hybridLink::cut::Window window{};
-    const bool beforeEnd = hybridLink::cut::active(self)
+    const bool beforeEnd = hybridLink::cut::active(self) || hybridLink::cut::fullStep()
         ? window.open(self, frameCtrl->getFrame(), frameCtrl->getRate(), end)
         : frameCtrl->getFrame() < end;
     if (frameCtrl->getFrame() >= start && beforeEnd) {
@@ -431,8 +431,7 @@ static inline BOOL lk_cutExit(daPy_lk_c* self, int noStick, bool live) {
 
 static inline void lk_cutImpulse(daPy_lk_c* self, J3DFrameCtrl* fc, f32 calcMax,
                                  f32 passFrame = 0, f32 kickAdd = 0) {
-    static hybridLink::cut::Impulse impulse{};
-    if (!impulse.due(self)) return;
+    if (!hybridLink::cut::impulse.due(self)) return;
     // checkPass looks one native play ahead of the completed play. Only
     // the movement impulse uses that lookahead, never attack or recovery.
     const f32 rate = fc->getRate();
@@ -452,7 +451,7 @@ static inline BOOL lk_procCutCommon(daPy_lk_c* self, J3DFrameCtrl* frameCtrl, u8
                                     u8 nextCut, f32 endFrame, f32 passFrame, f32 kickAdd,
                                     f32 atStart, f32 atEnd, f32 calcMax, u16 reverseAnm) {
     self->mCutComboTimer = 2;
-    const bool live = hybridLink::cut::active(self);
+    const bool live = hybridLink::cut::active(self) || hybridLink::cut::impulse.resume(self);
     if ((live ? frameCtrl->getRate() : lkT60_endRate(frameCtrl)) < 0.01f) {
         self->mNormalSpeed = 0.0f;
         self->mDirection = direction;
@@ -595,7 +594,7 @@ BOOL daPy_lk_c::procCutEB() {
 static inline BOOL lk_procCutExA(daPy_lk_c* self, J3DFrameCtrl* frameCtrl, s16 mCutComboTimer, f32 endFrame,
                                  f32 passFrame, u8 nextCut, f32 atStart, f32 atEnd) {
     self->mCutComboTimer = mCutComboTimer;
-    const bool live = hybridLink::cut::active(self);
+    const bool live = hybridLink::cut::active(self) || hybridLink::cut::impulse.resume(self);
     if ((live ? frameCtrl->getRate() : lkT60_endRate(frameCtrl)) < 0.01f) {
         self->mNormalSpeed = 0.0f;
         lk_cutExit(self, 0, live);

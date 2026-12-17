@@ -11,7 +11,7 @@
 #include "d/actor/d_a_ship_t60.h"
 #include "d/actor/fork_sailing.h"
 #if defined(GABI_GAME_BUILD) && GABI_T60
-extern "C" __attribute__((visibility("default"))) float wwhd_fork_sail_wind(unsigned axis, float sample);
+extern "C" __attribute__((visibility("default"))) float wwhd_fork_sail_wind(unsigned axis, float sample, bool shifted);
 #endif
 #include "d/fork_hybrid.h"
 
@@ -1119,8 +1119,9 @@ BOOL daShip_c::checkOutRange() {
 
 /* 02474F4C */
 void daShip_c::firstDecrementShipSpeed(f32 decrementSpeed) {
+    const auto* helm = sailing::sample(this);
     if (sailing::accelerate(this, decrementSpeed, 5.0f, 1.0f) < 3.0f &&
-        !(sailing::sample(this) && t60::first_step())) {
+        !(helm && helm->first)) {
         mTargetSpeed = 10000.0f;
     }
 }
@@ -2422,10 +2423,13 @@ void daShip_c::setMoveAngle(s16 moveAngle) {
         } else if (turnRate < 0.1f) {
             turnRate = 0.1f;
         }
-        if (mLandTimer >= 0xF) {
+        // Native steering follows the decrement. Split that turn across
+        // both halves without making the public countdown expire early.
+        const int remaining = mLandTimer - (helm && helm->first && mLandTimer > 0 ? 1 : 0);
+        if (remaining >= 0xF) {
             turnRate = 3.6f;
         } else {
-            turnRate += ((3.6f - turnRate) * mLandTimer) / 15.0f;
+            turnRate += ((3.6f - turnRate) * remaining) / 15.0f;
         }
         s16 temp = (s16)gabi::ftoi(-(turnRate * (f32)(moveAngle >> 6)));
         shape_angle.y += (s16)ship60_share(s_ship60Turn, this, temp); /* true60 (the per-step movement rule): the turn per frame, dt of it a step */
@@ -2585,7 +2589,8 @@ void daShip_c::setSailAngle() {
     bool decide = true;
     if (t60::dt() != 1.0f) {
         decide = ship60_decide(s_ship60Sail, this, ship_counter);
-        if (decide && t60::first_step()) {
+        const auto* helm = sailing::sample(this);
+        if (decide && (helm ? helm->first : t60::first_step())) {
             sVar1 = (s16)(sVar1 - ship60_shareRestPeek(s_ship60Turn, this, s_ship60TurnAmount, (int)t60::steps() - 1));
         }
     }
@@ -3106,7 +3111,15 @@ BOOL daShip_c::procSteerMove() {
     auto* helm = sailing::begin(this);
     if (helm) {
         sailing::tiller(this, *helm, (s16)gabi::ftoi(-((8192.0f * mStickMVal) * cM_ssin(mStickMAng))));
-        if (checkStateFlg(daSFLG_FLY_e)) sailing::finishLaunch(this, *helm);
+        if (checkStateFlg(daSFLG_FLY_e)) {
+            sailing::finishLaunch(this, *helm);
+            // Only the unfinished launch turn can change the commanded
+            // sector in flight. Don't replay the sail raise or speed chase.
+            if (mSwiftSailActive && sailing::windSector(helm->yaw0) != sailing::windSector(helm->yaw) &&
+                shipTail::swiftSailEnabled(dComIfGp_ea())) {
+                dKyw_tact_wind_set(0, sailing::windSector(helm->yaw));
+            }
+        }
     } else ship60_tillerChase(s_ship60SteerTiller, this, [&] { /* true60 (frame form): once a frame */
         cLib_addCalcAngleS(&mTillerAngle, (s16)gabi::ftoi(-((8192.0f * mStickMVal) * cM_ssin(mStickMAng))), 4, 700, 0x100);
     });
@@ -3127,7 +3140,7 @@ BOOL daShip_c::procSteerMove() {
         /* true60 (d_a_ship_t60.h): the flag as the frame's first step saw it */
         const u8 swift = shipTail::swiftSailEnabled(dComIfGp_ea());
         if ((helm ? swift : ship60_swiftFlag(swift)) != 0) {
-            dKyw_tact_wind_set(0, (s16)((0x5000 - shape_angle.y) & ~0x1FFF));
+            dKyw_tact_wind_set(0, sailing::windSector(shape_angle.y));
             if (mSwiftSailActive == 0) {
                 mSwiftSailActive = 1;
                 seStart(shipTail::SAIL_POWER_UP, &mSailPos);
@@ -3159,14 +3172,14 @@ BOOL daShip_c::procSteerMove() {
         f32 wx = windVec->x, wz = windVec->z;
 #if defined(GABI_GAME_BUILD) && GABI_T60
         if (helm) {
-            wx = wwhd_fork_sail_wind(0, wx);
-            wz = wwhd_fork_sail_wind(2, wz);
-            windStrength = wwhd_fork_sail_wind(3, windStrength);
+            wx = wwhd_fork_sail_wind(0, wx, helm->shifted);
+            wz = wwhd_fork_sail_wind(2, wz, helm->shifted);
+            windStrength = wwhd_fork_sail_wind(3, windStrength, helm->shifted);
         }
 #endif
         f32 windPower = windStrength + windStrength;
         s16 windAngle = cM_atan2s(wx, wz) - shape_angle.y;
-        if (ship60_frameForm() && t60::first_step()) {
+        if (ship60_frameForm() && (helm ? helm->first : t60::first_step())) {
             windAngle = (s16)(windAngle - (s16)ship60_shareRestPeek(s_ship60Turn, this, s_ship60TurnAmount, t60::steps() - 1));
         }
         int angleDiff = windAngle < 0 ? -windAngle : windAngle;

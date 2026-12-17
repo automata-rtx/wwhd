@@ -55,6 +55,9 @@ void cCcSState::ClrTgHitInf() {
     for (s32 i = 0; i < end; ++i) {
         cCcD_Obj *obj = mpObjTg[i].get();
         if (obj != NULL) {
+            // FORK: the midpoint lesson probe only registers a clear
+            // guard. Its effect timer and status still age at the close.
+            if (fork60::blade::extraLessonGuard(obj)) continue;
             cCcD_GObjInf *info = getGObjInf(obj, obj->__vtbl.get());
             call_ptr<void>(info->__vtbl->ClrTgHit, info);
             obj = mpObjTg[i].get();

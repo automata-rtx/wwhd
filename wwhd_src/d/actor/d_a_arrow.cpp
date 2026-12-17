@@ -423,14 +423,29 @@ void daArrow_c::ShieldReflect() {
 /* 020532B8 */
 bool daArrow_c::check_water_in() {
     u8 prev_field_0x699 = mWaterEffect;
-    u8 now = daPy_lk_c_setItemWaterEffect(this, prev_field_0x699, 1);
-    mWaterEffect = now;
-    if (prev_field_0x699 != 0 || now == 0) { /* HD: any non-zero result */
-        return FALSE;
-    }
-
+    auto* flight = hybridProjectile::split() ? hybridArrow::find(this) : nullptr;
+    const bool entered = flight && flight->surface == hybridArrow::Surface::Water && flight->previous(this);
     gabi::Local<be<f32>> waterY;
-    fopAcM_getWaterY(&current.pos, waterY);
+    if (entered) {
+        // The ripple belongs on the live wave. Give the item effect
+        // helper that height only for its call. The arrow and elemental
+        // effect keep the crossing captured before collision dispatch.
+        const f32 hitY = current.pos.y;
+        if (fopAcM_getWaterY(&current.pos, waterY)) {
+            current.pos.y = (f32)*waterY;
+            daPy_lk_c_setItemWaterEffect(this, 0, 1);
+            current.pos.y = hitY;
+        }
+        mWaterEffect = 1;
+        *waterY = hitY;
+    } else {
+        u8 now = daPy_lk_c_setItemWaterEffect(this, prev_field_0x699, 1);
+        mWaterEffect = now;
+        if (prev_field_0x699 != 0 || now == 0) { /* HD: any non-zero result */
+            return FALSE;
+        }
+        fopAcM_getWaterY(&current.pos, waterY);
+    }
 
     f32 curY = current.pos.y;
     f32 deltaY = std::fabs(old.pos.y - curY);
@@ -756,8 +771,11 @@ BOOL daArrow_c::procMove() {
     bool falling = false;
     auto* flight = physical ? hybridArrow::find(this) : nullptr;
     const bool previous = flight && flight->previous(this);
-    const bool wall = previous && flight->wall;
-    const bool deferred = wall && flight->waiting;
+    using hybridArrow::Surface;
+    const bool wall = previous && flight->surface == Surface::Wall;
+    const bool water = previous && flight->surface == Surface::Water;
+    const bool stopped = wall || water;
+    const bool deferred = stopped && flight->waiting;
     bool reflected = false;
     auto fly = [&] {
         // The first range crossing changes speed at the end of that move.
@@ -938,15 +956,17 @@ BOOL daArrow_c::procMove() {
         }
     }
 
-    if (physical && bg_check && (!wall || reflected)) {
+    if (physical && bg_check && (!stopped || reflected)) {
         fly();
         line();
         const bool blocked = cBgS_LineCross(dComIfG_Bgsp(), &mLinChk);
-        if (blocked) hybridArrow::stopAt(this, *crossP);
+        const Surface surface = flight && !mWaterEffect ? hybridArrow::firstSurface(this, crossP, blocked)
+                                                        : (blocked ? Surface::Wall : Surface::None);
+        if (surface == Surface::Wall) hybridArrow::stopAt(this, *crossP);
         const bool paired = previous && !reflected && t60::tick30();
         gabi::Local<cXyz> start;
         start->copy(paired ? hybridArrow::geometry(this)->mStart : old.pos);
-        if (!blocked && check_water_in()) {
+        if (!blocked && (!flight || mWaterEffect) && check_water_in()) {
             set_model_mtx(this);
             return TRUE;
         }
@@ -959,34 +979,40 @@ BOOL daArrow_c::procMove() {
             flight->x = current.pos.x;
             flight->y = current.pos.y;
             flight->z = current.pos.z;
-            flight->wall = blocked;
+            flight->surface = surface;
         }
-        if (blocked && flight) {
-            if (cBgS_ChkPolySafe(dComIfG_Bgsp(), poly) && dBgS_ChkMoveBG(dComIfG_Bgsp(), poly))
+        if (surface != Surface::None && flight) {
+            if (surface == Surface::Wall && cBgS_ChkPolySafe(dComIfG_Bgsp(), poly) && dBgS_ChkMoveBG(dComIfG_Bgsp(), poly))
                 fork60::passengers::attach(gabi::ea(poly), gabi::ea(&mImpactPos));
-            // Position stops now. Resolve the first actor vs. wall once
+            // Position stops now. Resolve the first actor vs. surface once
             // Move has seen the segment ending at this exact obstruction.
             set_model_mtx(this);
             return TRUE;
         }
-        bg_check = blocked;
+        bg_check = surface == Surface::Wall;
+    }
+    if (bg_check && stopped && !reflected) {
+        if (!deferred && t60::tick30()) {
+            // Midpoint Move saw only fast receivers. Submit exactly
+            // the clipped segment to the closing Move, with no new
+            // flight, then read its result before any surface effects.
+            flight->waitForSlow(this, poly);
+            hybridArrow::resetTarget(this);
+            fork60::projectile::mark(gabi::ea(&mAtCps), fork60::projectile::Stopped);
+            dComIfG_Ccsp_Set(&mAtCps);
+            dCcMassS_Mng_Set(&mAtCps, 1);
+            set_model_mtx(this);
+            return TRUE;
+        }
+        if (water) {
+            check_water_in();
+            bg_check = false;
+        }
     }
     if (bg_check) {
         if (physical || cBgS_LineCross(dComIfG_Bgsp(), &mLinChk)) {
             // FORK: a mesh can disappear while the collision server
             // resolves a competing actor hit. Never use the recycled slot.
-            if (wall && !deferred && t60::tick30()) {
-                // Midpoint Move saw only fast receivers. Submit exactly
-                // the clipped segment to the closing Move, with no new
-                // flight, then read its result before any wall effects.
-                flight->waitForSlow(this, poly);
-                hybridArrow::resetTarget(this);
-                fork60::projectile::mark(gabi::ea(&mAtCps), fork60::projectile::Stopped);
-                dComIfG_Ccsp_Set(&mAtCps);
-                dCcMassS_Mng_Set(&mAtCps, 1);
-                set_model_mtx(this);
-                return TRUE;
-            }
             if (wall && (flight->removed || !cBgS_ChkPolySafe(dComIfG_Bgsp(), poly))) {
                 t60c::mark(56, this);
                 fopAcM_delete(this);
@@ -999,7 +1025,9 @@ BOOL daArrow_c::procMove() {
             cXyz_mi(crossP, pos, back);
             current.pos.copy(*pos);
 
-            if (!check_water_in()) {
+            // A rising wave during the CC wait cannot preempt an earlier
+            // dry wall. A rebound samples the new water on its own path.
+            if (wall || !check_water_in()) {
                 u8 type = mArrowType;
                 if (type >= 1 && type <= 3 && !mFlewFar) {
                     /* switch (mArrowType): FIRE 0, ICE 1, LIGHT 2, default -1 */
@@ -1077,10 +1105,11 @@ BOOL daArrow_c::procMove() {
         }
     }
 
-    // A deferred wall belongs to the preceding interval. Start this
-    // interval in its resolved procedure so the latch doesn't swallow
-    // the first two halves of a rebound or delay the next shake tick.
-    if (deferred && !reflected && t60::first_step()) {
+    // Both halves finish arbitration at closing Move. A return resolved
+    // on the next execute already owes this half of motion. Likewise the
+    // water timer must be able to run at the next closing execute.
+    if (previous && !reflected && t60::first_step() &&
+        (deferred || proc_is(this, A_procReturn) || proc_is(this, A_procWater))) {
         t60c::procBegin(1, this, t60c::procWord(mCurrProcFunc));
         if (proc_is(this, A_procReturn)) {
             old.pos.copy(current.pos);

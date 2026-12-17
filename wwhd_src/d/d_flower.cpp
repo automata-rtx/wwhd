@@ -891,6 +891,8 @@ void dFlower_packet_c::update() {
         flowerMatrixCopy(&flowerMatrixStack, &animation->mMtx);
     }
     f32 radius = cullRadius;
+    // FORK: placement and the clip flag both gate the next physical cut.
+    const bool simulate = fork60::step();
     int groundUpdates = 0;
     Local<cXyz> clipPosition;
     for (u32 i = 0; i < 200; ++i) {
@@ -901,9 +903,9 @@ void dFlower_packet_c::update() {
         if (fork60::flowerCut::active() && data->mParticleTimer) {
             if (fork60::flowerCut::contact(ea(this), ea(data)).particle.count(ea(data)))
                 flowerCLib_calcTimer(&data->mParticleTimer);
-        } else if (!fork60::enabled() || (fork60::step() && t60::tick30()))
+        } else if (!fork60::enabled() || (simulate && t60::tick30()))
             flowerCLib_calcTimer(&data->mParticleTimer);
-        if ((data->mFlags & dFlower_data_c::FLAG_GROUND_PENDING) && groundUpdates < 8) {
+        if (simulate && (data->mFlags & dFlower_data_c::FLAG_GROUND_PENDING) && groundUpdates < 8) {
             f32 y = checkGroundY(&data->mPosition);
             u8 flags = data->mFlags;
             data->mPosition.y = y;
@@ -915,9 +917,9 @@ void dFlower_packet_c::update() {
         clipPosition->x = x;
         clipPosition->y = y;
         clipPosition->z = z;
-        s32 clipped =
-            flowerFrustumCheck(&flowerFrustum, &flowerViewMatrix, clipPosition.get(), radius);
         u8 flags = data->mFlags;
+        s32 clipped = simulate ? flowerFrustumCheck(&flowerFrustum, &flowerViewMatrix, clipPosition.get(), radius)
+                               : (flags & dFlower_data_c::FLAG_CULLED);
         if (clipped) {
             data->mFlags = flags | dFlower_data_c::FLAG_CULLED;
             continue;

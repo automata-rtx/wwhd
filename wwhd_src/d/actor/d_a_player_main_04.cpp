@@ -4946,11 +4946,11 @@ BOOL daPy_lk_c::execute() {
         lkT60RootMode_held(mRootMoveMode); /* true60: the held body's root mode */
         lkT60ShipRide_held(this); /* true60: a held ship body still rides the ship */
         mResetFlg0 = mResetFlg0 | lkT60AtHold::held(lkT60_frameTag(), mCurProc); /* true60 */
-        // FORK: a fresh sword command still gets the normal button checks
-        // on entry to locomotion. Don't repeat its movement or turn.
+        // FORK: let the normal button handler resolve fresh A and B edges
+        // in priority order without repeating the held movement or turn.
         if (hybridLink::split() && hybridLink::walking(mCurProc) && hybridLink::ordinary(this) &&
             (mEquipItem == 0x100 || mEquipItem == LinkItemConstants::daPyItem_SWORD_e) &&
-            (mItemTrigger & 2) && !dComIfGp_event_runCheck()) {
+            (mItemTrigger & 3) && !dComIfGp_event_runCheck()) {
             checkNextActionFromButton();
         }
     }

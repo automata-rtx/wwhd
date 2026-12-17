@@ -2680,6 +2680,7 @@ void dKankyo_snow_Packet::renderParticles(u32 count, u32 blendStart) {
 struct ForkWindSegment {
     u32 addr, stamp;
     float target, damping, limit, minimum, start, middle, end;
+    bool completed;
 };
 static inline ForkWindSegment& forkWindAxis(unsigned axis) {
     static ForkWindSegment segments[4]{};
@@ -2690,10 +2691,28 @@ static inline ForkWindSegment& forkWindAxis(unsigned axis) {
 // from the same boundary as the original order. If wind runs first, the
 // ship chases this interval's end. If it runs last, use the starting wind.
 // External writes and new commands remain visible at the next sample.
-extern "C" __attribute__((visibility("default"))) float wwhd_fork_sail_wind(unsigned axis, float sample) {
+extern "C" __attribute__((visibility("default"))) float wwhd_fork_sail_wind(unsigned axis, float sample, bool shifted = false) {
     const auto& s = forkWindAxis(axis);
     const bool first = t60::first_step();
-    if (!s.addr || sample != s.middle || t60_step_counter() - s.stamp != (first ? 0u : 1u))
+    if (!s.addr) return sample;
+    const u32 age = t60_step_counter() - s.stamp;
+    if (shifted) {
+        // An opening landing pairs two weather midpoints. At a midpoint
+        // the live value is already right. At the intervening boundary
+        // use the preceding midpoint if the ship runs first, or preview
+        // the next half chase if weather ran first. Only an uninterrupted
+        // command can supply either value.
+        if (!s.completed || sample != s.end) return sample;
+        if (first) return age == 2 ? s.middle : sample;
+        if (age != 1 || sample == s.target) return sample;
+        auto& value = *gabi::at<be<f32>>(s.addr);
+        if (value != sample) return sample;
+        weatherAddCalc(s.addr, s.target, s.damping, s.limit, s.minimum);
+        const float next = value;
+        value = sample;
+        return next;
+    }
+    if (s.completed || sample != s.middle || age != (first ? 0u : 1u))
         return sample;
     return first ? s.end : s.start;
 }
@@ -2714,15 +2733,17 @@ static inline void forkWindChase(unsigned axis, u32 addr, float target, float da
         const float end = value;
         value = start;
         weatherAddCalc(addr, target, damping, limit, minimum);
-        s = {addr, t60_step_counter(), target, damping, limit, minimum, start, value, end};
+        s = {addr, t60_step_counter(), target, damping, limit, minimum, start, value, end, false};
         return;
     }
     if (s.addr == addr && t60_step_counter() - s.stamp == 1u && start == s.middle &&
-        s.target == target && s.damping == damping && s.limit == limit && s.minimum == minimum)
+        s.target == target && s.damping == damping && s.limit == limit && s.minimum == minimum) {
         value = s.end;
-    else
+        s.completed = true;
+    } else {
         weatherAddCalc(addr, target, damping, limit, minimum);
-    s.addr = 0;
+        s.addr = 0;
+    }
 }
 
 /* 0257D398 */

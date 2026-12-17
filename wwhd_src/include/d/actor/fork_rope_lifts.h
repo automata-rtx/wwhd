@@ -29,6 +29,35 @@ struct Support {
         rate = *gain.get();
     }
 };
+// One delay belongs to the lift, shared by all three ropes. Count active
+// executes, so a pause spends no time and a whole step preserves any half.
+struct CutClock {
+    u32 actor, process, mesh, stamp;
+    bool half;
+    template<class A> void start(A* a) {
+        *this = {gabi::ea(a), a->mBsPcId, gabi::ea(a->pm_bgw), t60_step_counter(), false};
+    }
+    template<class A> bool count(A* a, float dt) {
+        if (actor != gabi::ea(a) || process != a->mBsPcId || mesh != gabi::ea(a->pm_bgw)) {
+            // A timer inherited from whole-frame play starts on the native grid.
+            start(a);
+            half = dt != 1.f && !t60::tick30();
+            return !half;
+        }
+        if (stamp == t60_step_counter()) return false;
+        stamp = t60_step_counter();
+        if (dt == 1.f) return true;
+        half = !half;
+        return !half;
+    }
+};
+inline CutClock* cutClock(dBgW* bg) {
+    static CutClock clocks[256]{};
+    if (!bg) return nullptr;
+    const u32 slot = bg->m_id;
+    return slot < 256 ? &clocks[slot] : nullptr;
+}
+
 // Collision Move follows actor execution. Read the registered cylinder
 // on the next physical execute, before Move can replace its result.
 // The original timer 15 first accepts another hit at 9 (six intervals).
