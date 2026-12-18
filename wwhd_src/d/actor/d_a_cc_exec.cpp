@@ -184,6 +184,17 @@ static inline bool cc_t60_co_masked(cc_class* i) {
     auto it = s_ccT60AtMasked.find(gabi::ea(i));
     return it != s_ccT60AtMasked.end() && (it->second & 2) != 0;
 }
+// Keep the frame-start cylinder for attack/target checks. Only paired
+// walkers may supply a second, post-BG position for body separation.
+static inline void cc_publish_walk(cc_class* i) {
+    if (!fork60::contact::active() || t60::dt() != .5f) return;
+    const bool closing = t60::tick30();
+    const bool walking = i->mCurrAction == CC_ACTION_NORMAL && !i->mElectricState && !i->mStoneState;
+    if (closing && (!walking || !(i->mCyl.mObjCo.mSPrm & 1) || (i->mCyl.mObjAt.mSPrm & 1))) return;
+    if (!closing && !t60::first_step()) return;
+    fork60::contact::body(fork60::contact::Chu, &i->mCyl, &i->mStts, &i->actor.current.pos,
+        closing || (walking && cc_t60_co_masked(i) && !(s_ccT60AtMasked[gabi::ea(i)] & 1)));
+}
 static inline void cc_t60_at_restore(cc_class* i) {
     auto pose = jumpPoses.find(i);
     if (pose != jumpPoses.end() && pose->second.fresh(i->actor.mBsPcId, 1))
@@ -1618,10 +1629,7 @@ static BOOL daCC_Execute(cc_class* i_this) {
         fork60::contact::wwhd_fork_contact_clip(gabi::ea(&i_this->mStts),
             a_this->current.pos.x - priorX, a_this->current.pos.z - priorZ);
 #endif
-    if (fork60::contact::midpoint())
-        fork60::contact::body(fork60::contact::Chu, &i_this->mCyl, &i_this->mStts, &a_this->current.pos,
-            i_this->mCurrAction == CC_ACTION_NORMAL && !i_this->mElectricState && !i_this->mStoneState &&
-            cc_t60_co_masked(i_this) && !(s_ccT60AtMasked[gabi::ea(i_this)] & 1));
+    cc_publish_walk(i_this);
     draw_SUB(i_this);
     /* true60: a state entered on an in-between step (the dispatch, BG_check's water / abyss checks)
      * holds the dispatch for the rest of the frame */

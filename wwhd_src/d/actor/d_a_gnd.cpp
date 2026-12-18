@@ -7,6 +7,8 @@
  * GameCube names are kept where the function map matched them.
  */
 #include "d/actor/d_a_gnd_main.h"
+#include "d/actor/d_a_gnd_hybrid.h"
+#include "d/actor/d_a_gnd_step.h"
 #include "d/t60_draw.h"
 
 static gndInitRecord l_tevInit;
@@ -348,8 +350,69 @@ void ke_move(gnd_class* i_this) {
     }
 }
 
+struct Travel {
+    kingStep::Owner owner;
+    kingStep::Arc arc;
+    f32 x, z, dx, dz, mx, mz, speed, blend, targetX, targetZ, rest;
+    s16 yaw, middle, limit;
+    bool turn;
+};
+static Travel kingTravel{};
+
 /* 02154C34 */
 void pos_move(gnd_class* i_this, s8 noTurn) {
+    // The same guest function handles both halves, including defence and
+    // damage movement. Quick cuts and finish states issue no root command.
+    auto& t = kingTravel;
+    auto& p = i_this->current.pos;
+    auto& angle = i_this->current.angle.y;
+    auto* state = mainFields(i_this);
+    if (kingStep::end()) {
+        if (!t.owner.adjacent(i_this)) return;
+        t.owner = {};
+        // A landing may zero velocity at the first CrrPos. The free
+        // apex correction would otherwise lift him off that surface.
+        const bool landed = i_this->speed.y == 0.f && t.arc.g < 0.f &&
+            ((i_this->mAcch.m_flags & 0x20) || p.y == i_this->mAcch.m_ground_h);
+        if (!landed) p.y = t.arc.finish(p.y, i_this->speed.y);
+        i_this->speed.y = t.arc.finalSpeed(i_this->speed.y);
+        i_this->gravity = -5.f;
+        i_this->speedF = t.speed;
+        state->mTurnBlend = t.blend;
+        bool changed = t.turn && (state->mTargetPos.x != t.targetX || state->mTargetPos.z != t.targetZ ||
+                                  p.x != t.mx || p.z != t.mz);
+        if (changed) {
+            // The second steering sample spends only its remaining turn.
+            s16 goal = cM_atan2s(state->mTargetPos.x - p.x, state->mTargetPos.z - p.z);
+            cLib_addCalcAngleS2(&angle, goal, 10, t.limit / 2);
+            gabi::Local<cXyz> v, out;
+            v->set(0.f, 0.f, t.speed);
+            mDoMtx_YrotS(calc_mtx(), angle);
+            MtxPosition(v, out);
+            t.dx = out->x;
+            t.dz = out->z;
+        } else if (angle == t.middle) {
+            angle = t.yaw;
+        }
+        i_this->speed.x = t.dx;
+        i_this->speed.z = t.dz;
+        // Preserve motion already spent. A push or wall does not grant
+        // a second acceleration increment or erase the first correction.
+        if (!changed && p.x == t.mx && p.z == t.mz) {
+            p.x = t.x + t.dx;
+            p.z = t.z + t.dz;
+        } else {
+            gabi::Local<cXyz> v, out;
+            v->set(0.f, 0.f, t.rest);
+            mDoMtx_YrotS(calc_mtx(), changed ? (s16)angle : t.yaw);
+            MtxPosition(v, out);
+            p.x = p.x + out->x;
+            p.z = p.z + out->z;
+        }
+        return;
+    }
+    const s16 from = angle;
+    const f32 speed = i_this->speedF, blend = state->mTurnBlend;
     if (noTurn == 0) {
         gabi::Local<cXyz> d;
         cXyz_mi(&mainFields(i_this)->mTargetPos, d, &i_this->current.pos);
@@ -357,6 +420,7 @@ void pos_move(gnd_class* i_this, s8 noTurn) {
         f32 dz = d->z;
         s16 target = cM_atan2s(dx, dz);
         f32 step = (f32)mainFields(i_this)->mTurnStep * (f32)mainFields(i_this)->mTurnBlend;
+        if (kingStep::begin()) t.limit = (s16)gabi::ftoi(step);
         cLib_addCalcAngleS2(&i_this->current.angle.y, target, 5, (s16)gabi::ftoi(step));
         cLib_addCalc2(&mainFields(i_this)->mTurnBlend, 1.0f, 1.0f, 0.05f);
     }
@@ -370,6 +434,41 @@ void pos_move(gnd_class* i_this, s8 noTurn) {
     MtxPosition(v, out);
     i_this->speed.x = out->x;
     i_this->speed.z = out->z;
+    if (kingStep::begin()) {
+        t.owner.start(i_this);
+        t.turn = !noTurn;
+        t.targetX = state->mTargetPos.x;
+        t.targetZ = state->mTargetPos.z;
+        t.yaw = angle;
+        t.middle = kingStep::halfTurn(from, t.yaw);
+        // The caller also steers shape_angle from the full command.
+        t.speed = i_this->speedF;
+        t.blend = state->mTurnBlend;
+        i_this->speedF = (speed + t.speed) * .5f;
+        state->mTurnBlend = (blend + t.blend) * .5f;
+        t.x = p.x; t.z = p.z;
+        t.dx = out->x; t.dz = out->z;
+        // Velocity-first horizontal travel. Integrate the acceleration
+        // correction in the commanded direction (also from rest).
+        const f32 correction = (t.speed - speed) * .125f;
+        v->z = t.speed * .5f - correction;
+        t.rest = t.speed * .5f + correction;
+        MtxPosition(v, out);
+        t.mx = t.x + out->x;
+        t.mz = t.z + out->z;
+        p.x = t.mx; p.z = t.mz;
+        v->z = i_this->speedF;
+        t.arc.start(p.y, i_this->speed.y, i_this->gravity);
+        // Grounded rest is constrained. Only a free apex can rise
+        // between equal heights. Keep the native downward velocity.
+        if (t.arc.v == 0.f && t.arc.g < 0.f &&
+            ((i_this->mAcch.m_flags & 0x20) || p.y == i_this->mAcch.m_ground_h))
+            t.arc.mid = p.y;
+        MtxPosition(v, &i_this->speed);
+        p.y = t.arc.mid;
+        i_this->speed.y = t.arc.speed;
+        return;
+    }
     PSVECAdd(&i_this->current.pos, &i_this->speed, &i_this->current.pos);
     f32 sy = i_this->speed.y;
     f32 py = i_this->current.pos.y;
@@ -396,7 +495,9 @@ void attack_last(gnd_class* i_this) {
     s32 frame = gabi::ftoi(i_this->mpMorf->mFrameCtrl.mFrame);
     mainFields(i_this)->mSwordRadiusRight = REG0_F(13) + 110.0f;
     mainFields(i_this)->mGuard.value = 0;
-    switch ((u32)(s32)mode) {
+    // Link can take type 4 on either physical pass. On the second pass
+    // consume the flag without restarting the swing or advancing its mode.
+    if (!kingStep::end()) switch ((u32)(s32)mode) {
     case 0:
         anm_init(i_this, 0x52, 5.0f, 0, 1.0f, -1);
         gnd_monsSeStart(i_this, 0x494D, 0);
@@ -427,7 +528,7 @@ void attack_last(gnd_class* i_this) {
         }
         break;
     }
-    if (mainPlayer(player)->mNoResetFlg1 & 0x20000000) {
+    if (!kingStep::begin() && (mainPlayer(player)->mNoResetFlg1 & 0x20000000)) {
         gabi::at<dComIfG_inf_c>(dComIfGp_ea())->play.mItemLifeCount = 0.0f;
         mainFields(i_this)->mGuard.value = 0;
         mainFields(i_this)->mAction = 0x1E;
@@ -783,9 +884,45 @@ void damage(gnd_class* i_this) {
     mainFields(i_this)->mTargetSpeed = 0.0f;
 }
 
+// Damage and recoil begin on the consuming half. The branch that chooses
+// the next script and the flash RNG run on the closing turn only.
+struct KingReaction {
+    kingStep::Owner owner;
+    bool flash, phase, guard;
+};
+static KingReaction kingReaction{};
+
+static inline void kingFlashOffsets(gnd_class* a) {
+    for (int k = 0; k < 15; k++) {
+        cXyz* p = &mainFields(a)->mFlashOffsets[k];
+        p->x = cM_rndFX(30.0f);
+        p->y = cM_rndFX(30.0f);
+        p->z = cM_rndFX(30.0f);
+    }
+}
+
+static inline void kingGuardAnimation(gnd_class* a) {
+    int anm = cM_rndF(1.0f) < .5f ? 0x2E : 0x2F;
+    anm_init(a, anm, 2.0f, 0, 1.0f, -1);
+}
+
 /* 021594B0 */
 void damage_check(gnd_class* i_this) {
     fopAc_ac_c* player = dComIfGp_getPlayer(0);
+    // A stop can consume the closing scheduler slot. Complete an
+    // accepted result on the next live pass even if it is an opening.
+    if (kingStep::pair() && kingReaction.owner.follows(i_this)) {
+        if (kingReaction.flash) kingFlashOffsets(i_this);
+        if (kingReaction.phase && mainFields(i_this)->mBattlePhase.signedValue == 1) {
+            mainFields(i_this)->mBattlePhase.signedValue = 2;
+            mainFields(i_this)->mDamageRequest = 2;
+        }
+        if (kingReaction.guard && mainFields(i_this)->mAction == 10) kingGuardAnimation(i_this);
+    }
+    if (kingStep::pair()) {
+        kingReaction = {};
+        if (kingStep::begin()) kingReaction.owner.start(i_this);
+    }
     i_this->mStts.Move();
     /* the sword: parried (Tg) or hitting (At) */
     for (int i = 0; i < 2; i++) {
@@ -904,10 +1041,8 @@ void damage_check(gnd_class* i_this) {
             dComIfGp_particle_set(0xC, hitPos, &i_this->shape_angle, scale);
             dComIfGp_particle_set(0x8380, hitPos, &i_this->shape_angle);
             gnd_monsSeStart(i_this, 0x494E, 0);
-            int anm = 0x2F;
-            if (cM_rndF(1.0f) < 0.5f)
-                anm = 0x2E;
-            anm_init(i_this, anm, 2.0f, 0, 1.0f, -1);
+            if (kingStep::begin()) kingReaction.guard = true;
+            else kingGuardAnimation(i_this);
             mainFields(i_this)->mActionTimer = 0x14;
             mainFields(i_this)->mMode = 10;
             return;
@@ -949,12 +1084,8 @@ void damage_check(gnd_class* i_this) {
         dComIfGp_particle_set(0x8383, gabi::at<cXyz>(info->pParticlePos), &ac2->current.angle);
         mainFields(i_this)->mFlashFrame = 1;
         mainFields(i_this)->mEffectTimer = REG_S(8, 4) + 0x1E;
-        for (int k = 0; k < 15; k++) {
-            cXyz* p = &mainFields(i_this)->mFlashOffsets[k];
-            p->x = cM_rndFX(30.0f);
-            p->y = cM_rndFX(30.0f);
-            p->z = cM_rndFX(30.0f);
-        }
+        if (kingStep::begin()) kingReaction.flash = true;
+        else kingFlashOffsets(i_this);
         mainFields(i_this)->mCameraShake = REG0_F(19) + 20.0f;
     } else {
         u8 t = mainPlayer(player)->mCutType;
@@ -986,8 +1117,12 @@ void damage_check(gnd_class* i_this) {
     } else {
         if (mainFields(i_this)->mBattlePhase.signedValue == 1) {
             i_this->health = 0x19;
-            mainFields(i_this)->mBattlePhase.signedValue = 2;
-            mainFields(i_this)->mDamageRequest = 2;
+            if (kingStep::begin()) {
+                kingReaction.phase = true;
+            } else {
+                mainFields(i_this)->mBattlePhase.signedValue = 2;
+                mainFields(i_this)->mDamageRequest = 2;
+            }
         } else if (h < 0) {
             i_this->health = 0;
         }
@@ -1000,6 +1135,22 @@ void damage_check(gnd_class* i_this) {
         mainFields(i_this)->mMode = head ? 5 : 0;
         mainFields(i_this)->mGuard.value = 0;
     }
+    if (kingStep::pair() && !kingReaction.phase && !mainFields(i_this)->mDamageRequest) {
+        // Enter the flinch immediately, without a second root move, AI
+        // tick or countdown. Re-hits retain the existing recovery budget.
+        auto* f = mainFields(i_this);
+        if (f->mMode == 0x14) {
+            anm_init(i_this, 0x3C, 3.f, 0, 1.f, -1);
+            gnd_monsSeStart(i_this, 0x4950, 0);
+            f->mMode = 10;
+        } else {
+            anm_init(i_this, head ? 0x3A : 0x38, 2.f, 0, 1.f, -1);
+            gnd_monsSeStart(i_this, head ? 0x4951 : 0x4952, 0);
+            f->mMode = head ? 6 : 1;
+            f->mActionTimer = mainHIO()->mDamageWait;
+        }
+        f->mTargetSpeed = 0.f;
+    }
     gnd_monsSeStart_noActorCheck(i_this, 0x4809);
 }
 
@@ -1009,7 +1160,9 @@ void* shot_s_sub(void* a, void*) {
     if (a != nullptr) {
         s16 name = fpcM_GetName(a);
         if ((actor && name == 0x1BE) || name == 0x1B0 || name == 0xA9 || name == 0x1D8) {
-            if (!(((fopAc_ac_c*)a)->speedF < 10.0f)) {
+            // FORK: filter before the first-match search stops. A grapple
+            // launching at midpoint must not hide an already flying arrow.
+            if (!(gndHybrid::Shot(static_cast<fopAc_ac_c*>(a)).speed < 10.0f)) {
                 return a;
             }
         }

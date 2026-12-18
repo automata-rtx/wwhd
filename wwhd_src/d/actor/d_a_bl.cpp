@@ -1,6 +1,7 @@
 /* Bubble enemy. Verified HD implementation.
  * HD: the GameCube body is not reconstructed; state names describe the audited HD layout. */
 #include "d/actor/d_a_bl.h"
+#include "d/actor/d_a_bl_boss.h"
 #include "d/actor/d_a_bl_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule addendum) */
 
 const gc_tu_data gc_tu = {
@@ -85,6 +86,7 @@ void draw_SUB(bl_class* actor) {
     bl_MtxTrans(1, 0.0f, y, 0.0f);
     mtx_copy(&m->baseMatrix, matrixStack());
     bl_mDoExt_McaMorf_calc((u8*)actor->morph);
+    if (fork60::mode()==1 && t60::dt()==.5f && !t60::tick30()) return;
     bl_enemy_fire(reinterpret_cast<u8*>(&actor->fireHelper));
     dScnKy_env_light_c* environment = bl_getEnvLight();
     bl_dScnKy_env_light_c_settingTevStruct(reinterpret_cast<u8*>(environment), 0, &actor->current.pos,
@@ -1805,8 +1807,52 @@ void action_normal_skull(bl_class* a) {
     a->modelYOffset = 24;
     skull_atari_check(a);
 }
+// FORK: physical opening turn for skulls pulled or flung by Jalhalla.
+// The closing action still owns random commands, drops, flash and smoke.
+static void blSkullHalf(bl_class* a, fork60::skull::Travel& path) {
+    const unsigned now=fork60::hit_clock::stamp();
+    const bool prior=path.next(a->mBsPcId,now-1);
+    const auto p=a->current.pos.get();
+    const float x=path.x, y=path.y, z=path.z;
+    path.id=a->mBsPcId;
+    path.stamp=now;
+    path.x=p.x; path.y=p.y; path.z=p.z;
+    if (a->actionStep==100) a->gravity=-3.f;
+    if (bl_dCcD_GObjInf_ChkTgHit(reinterpret_cast<u8*>(&a->bodyCollider))) {
+        skull_atari_check(a);
+        bl_dCcD_GObjInf_ClrTgHit(reinterpret_cast<u8*>(&a->bodyCollider));
+    }
+    bl_mDoMtx_YrotS(reinterpret_cast<u8*>(matrixStack()), (s16)a->current.angle.y);
+    gabi::Local<cXyz> forward, direction;
+    forward->set(0,0,a->speedF);
+    bl_MtxPosition(forward.get(),direction.get());
+    const float v=a->speed.y;
+    path.launch(v,a->gravity);
+    a->speed.set(direction->x,path.halfV,direction->z);
+    bl_fopAcM_posMove(a,nullptr);
+    a->current.pos.y=(float)a->current.pos.y+path.offset(v,path.halfV);
+    BG_check(a);
+    gabi::Local<cXyz> center;
+    if (prior) center->set(x,y+20.f,z);
+    else center->set(p.x,p.y+20.f,p.z);
+    a->eyePos.set(center->x,center->y+20.f,center->z);
+    a->attention_info.position.set(center->x,center->y+60.f,center->z);
+    bl_cM3dGSph_SetC(reinterpret_cast<u8*>(&a->bodyCollider.sphere),center.get());
+    bl_cM3dGSph_SetR(reinterpret_cast<u8*>(&a->bodyCollider.sphere),a->collisionRadius);
+    bl_cCcS_Set(reinterpret_cast<u8*>(&gabi::object_at<dComIfG_inf_c>(bl_getGameInfo()).play.mCcS),
+                reinterpret_cast<u8*>(&a->bodyCollider));
+    bl_mDoExt_McaMorf_play((u8*)a->morph,reinterpret_cast<u8*>(&a->eyePos),0,
+                           bl_dComIfGp_getReverb((s8)a->current.roomNo));
+    draw_SUB(a);
+}
 /* 020AB020 */
 BOOL daBL_Execute(bl_class* a) {
+    if (!fork60::step()) return TRUE;
+    if (auto* open=fork60::skull::open(a)) {
+        blSkullHalf(a,*open);
+        return TRUE;
+    }
+    auto* split=fork60::skull::close(a);
     t60w::Guard<bl_class> t60g(a, bl_t60::ops()); /* true60: the whole frame on the tick30 step (end at every return) */
     if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
         return TRUE;
@@ -1879,7 +1925,9 @@ BOOL daBL_Execute(bl_class* a) {
                                      reinterpret_cast<u8*>(&a->groundCollision.groundPolygon));
         }
         s32 reverb = bl_dComIfGp_getReverb((s8)a->current.roomNo);
+        if (split) t60_set_dt(.5f);
         bl_mDoExt_McaMorf_play((u8*)a->morph, reinterpret_cast<u8*>(&a->eyePos), material, reverb);
+        if (split) t60_set_dt(1.f);
     }
     bl_mDoMtx_YrotS(reinterpret_cast<u8*>(matrixStack()), (s16)a->current.angle.y);
     gabi::Local<cXyz> forward, direction;
@@ -1889,7 +1937,8 @@ BOOL daBL_Execute(bl_class* a) {
     bl_MtxPosition(forward.get(), direction.get());
     f32 velocity = a->speed.y, dx = direction->x, gravity = a->gravity;
     a->speed.x = dx;
-    velocity = velocity + gravity;
+    const float initial=velocity;
+    velocity = split ? split->velocity(initial,gravity) : velocity + gravity;
     a->speed.z = direction->z;
     if (velocity < -55.0f)
         velocity = -55.0f;
@@ -1903,14 +1952,24 @@ BOOL daBL_Execute(bl_class* a) {
     center->y = a->current.pos.y;
     center->z = a->current.pos.z;
     center->y = (f32)center->y + 20;
+    if (split) {
+        center->set(split->x,split->y+20.f,split->z);
+        split->x=a->current.pos.x; split->y=a->current.pos.y; split->z=a->current.pos.z;
+    }
     bl_cM3dGSph_SetC(reinterpret_cast<u8*>(&a->bodyCollider.sphere), center.get());
     bl_cM3dGSph_SetR(reinterpret_cast<u8*>(&a->bodyCollider.sphere), (f32)a->collisionRadius);
     u32 play = bl_getGameInfo();
     bl_cCcS_Set(reinterpret_cast<u8*>(&gabi::object_at<dComIfG_inf_c>(play).play.mCcS),
                 reinterpret_cast<u8*>(&a->bodyCollider));
+    if (split) {
+        a->speed.x=dx*.5f;
+        a->speed.y=velocity*.5f+split->offset(initial,velocity);
+        a->speed.z=(float)direction->z*.5f;
+    }
     bl_fopAcM_posMove(a, ((u32)a->bodyCollider.correctionFlags & 1)
                              ? reinterpret_cast<u8*>(&a->bodyCollisionStatus)
                              : nullptr);
+    if (split) a->speed.set(dx,velocity,direction->z);
     BG_check(a);
     if (!(a->flying && (f32)a->gravity == 0.0f) && (f32)a->groundCollision.groundHeight != -1000000000.0f) {
         play = bl_getGameInfo();
@@ -1937,6 +1996,7 @@ BOOL daBL_Execute(bl_class* a) {
 BOOL daBL_IsDelete(bl_class* actor) { return TRUE; }
 /* 020AD59C */
 BOOL daBL_Delete(bl_class* actor) {
+    fork60::skull::paths.erase(gabi::ea(actor));
     for (u8* callback :
          {reinterpret_cast<u8*>(&actor->appearanceCallback), reinterpret_cast<u8*>(&actor->fireCallback),
           reinterpret_cast<u8*>(&actor->smokeCallback)}) {

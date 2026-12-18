@@ -978,7 +978,10 @@ u32 daBomb_c::procWait() {
   u32 self = gabi::ea(this);
   if ((u32)actor_status & 0x2000)
     return bomb_daBomb_c_procCarry_init(this);
-  posMoveF();
+  if (auto* path=bomb_t60::continuation(this); path && !mNoHit)
+    path->advance(this,false);
+  else
+    posMoveF();
   f32 yspeed = speed.y;
   bgCrrPos();
   if (checkExplodeBg())
@@ -1024,7 +1027,42 @@ void daBomb_c::waitState_bomtyu() {
 
 /* 020C4D84 */
 BOOL daBomb_c::execute() {
-  if (bomb_t60::head(this)) /* true60: an earlier step shows this frame's own motion (t60cs) */
+  if (bomb_t60::incoming(this)) {
+    auto native = fork60::tower::Native{};
+    // Fuse and terminal contacts precede motion in procWait. Preserve
+    // the unconsumed result for the one-shot closing dispatch.
+    if (mRestTime==1) return TRUE;
+    if (mSph.ChkTgHit()) {
+      auto* hit=static_cast<dCcD_GObjInf*>(mSph.GetTgHitObj());
+      if (hit && ((hit->mAtType & 0x20) || !(hit->mAtType & 0x200000))) return TRUE;
+    }
+    if (mFunc.f==bomb_t60::kProcCarry) {
+      if (speedF>0) mThrown=1;
+      procWait_init();
+    }
+    set_wind_vec();
+    if (mSph.ChkTgHit()) mSph.ClrTgHit();
+    auto& path=bomb_t60::startThrow(this);
+    path.advance(this,true);
+    float vy=speed.y;
+    bgCrrPos();
+    path.impact=(u32(mAcch.m_flags)&0x90)!=0;
+    if (path.impact) bound(vy);
+    eyePos.set(current.pos.x,current.pos.y+50,current.pos.z);
+    attention_info.position.copy(eyePos);
+    if (!chk_attrState(this,daBomb_c::ATTR_STATE_20)) {
+      set_mtx();
+      gabi::Local<cXyz> center;
+      center->set(current.pos.x,current.pos.y+30,current.pos.z);
+      mSph.SetC(center.get());
+      mSph.SetR(scale.x*30);
+      bomb_cCcS_Set(play_bomb()+0x26A4,&mSph);
+    }
+    return TRUE;
+  }
+  const bool second=bomb_t60::continuation(this)!=nullptr;
+  const float step=second ? t60_set_dt(1.f) : 1.f;
+  if (!second && bomb_t60::head(this)) /* true60: an earlier step shows this frame's own motion (t60cs) */
     return TRUE;
   bool t60model = false; /* true60: the frame reached its model step (host flag) */
   if (!(u32)l_fuseOffset.mGuard) {
@@ -1040,7 +1078,7 @@ BOOL daBomb_c::execute() {
     mFireEffectSet = 1;
     makeFireEffect(position.get(), &shape_angle);
   }
-  set_wind_vec();
+  if (!second || mSph.ChkTgHit()) set_wind_vec();
   u32 self = gabi::ea(this);
   if ((s16)mFunc.i != 0)
     (this->*mFunc)();
@@ -1094,7 +1132,8 @@ BOOL daBomb_c::execute() {
   }
   if (mExplodeCcSet)
     mExplodeFrame = (u32)mExplodeFrame + 1;
-  bomb_t60::tail(this, t60model); /* true60: the tick30 run's end (t60cs; NC: the whole form's end) */
+  if (second) t60_set_dt(step);
+  else bomb_t60::tail(this, t60model); /* true60: the tick30 run's end (t60cs; NC: the whole form's end) */
   return TRUE;
 }
 

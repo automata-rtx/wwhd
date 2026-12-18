@@ -93,10 +93,13 @@ s32 EventControl::order(u32 eventType, u32 priority, u32 flag, u32 hindFlag, u32
             return 0;
     }
     s32 cnt = static_cast<s8>(mOrderCount);
-    if (cnt >= 8)
+    // A Hybrid repeat already owns a slot, even if a different actor
+    // has since filled the last one.
+    if (cnt >= 8 && !(cnt == 8 && fork60::mode() == 1 && t60::steps() == 2))
         return 0;
     if (T60EVO_REPEAT(i_this, cnt, eventType, priority, flag, hindFlag, ac1, ac2, eventIdx, info))
         return 1; /* the frame's request, queued on an earlier step (d_event_order_t60.h) */
+    if (cnt >= 8) return 0;
     u32 o = i_this + cnt * 0x18;
     EventOrder* entry = gabi::at<EventOrder>(o);
     entry->mEventType = static_cast<u16>((u16)eventType);
@@ -132,7 +135,7 @@ s32 EventControl::order(u32 eventType, u32 priority, u32 flag, u32 hindFlag, u32
             gabi::at<EventOrder>(q)->mNextOrderIdx = static_cast<u8>(static_cast<u8>(mOrderCount));
         }
     }
-    T60EVO_QUEUED(static_cast<s8>(mOrderCount));
+    T60EVO_QUEUED(static_cast<s8>(mOrderCount), entry);
     mOrderCount = static_cast<u8>((u8)(static_cast<u8>(mOrderCount) + 1));
     return 1;
 }
@@ -528,6 +531,7 @@ BOOL EventControl::checkStart() {
         u32 o = i_this + idx * 0x18;
         EventOrder* entry = gabi::at<EventOrder>(o);
         u16 t = static_cast<u16>(entry->mEventType);
+        const s32 slot = idx;
         idx = static_cast<s8>(entry->mNextOrderIdx);
         switch (t) {
         case dEvtType_TALK_e:
@@ -535,7 +539,7 @@ BOOL EventControl::checkStart() {
                 return TRUE;
             break;
         case dEvtType_OTHER_e:
-            if (demoCheck(o))
+            if (T60EVO_VALID(slot, entry) && demoCheck(o))
                 return TRUE;
             break;
         case dEvtType_DOOR_e:

@@ -1,5 +1,7 @@
 // Molgera execute sequence.
 #include "d/actor/d_a_bwd_execute.h"
+#include "d/actor/d_a_bwd_hybrid.h"
+#include "d/actor/d_a_bwd_bpw_step.h"
 #include "d/actor/d_a_bwd_t60.h" /* true60 (*): the whole frame on the tick30 step (the whole-frame form rule) */
 
 static Mtx34 executeMatrix;
@@ -112,21 +114,21 @@ static void control1(bwd_class* i_this, dBgS_GndChk* sharedGround) {
             if (i_this->mTongueHitShakeTimer != 0) {
                 dVar9 = i_this->mTongueHitShakeTimer * (REG0_F(3) + 4.5f);
                 local_110->x =
-                    dVar9 * cM_ssin(i_this->mFrameCounter * (REG0_S(5) + 0x1fa4) - i * (REG0_S(6) + 0xa28));
-                local_110->y = (dVar9 * cM_scos(i_this->mFrameCounter * (REG0_S(5) + 0x2198) -
+                    dVar9 * cM_ssin(sandStep::phase(i_this->mFrameCounter,REG0_S(5) + 0x1fa4) - i * (REG0_S(6) + 0xa28));
+                local_110->y = (dVar9 * cM_scos(sandStep::phase(i_this->mFrameCounter,REG0_S(5) + 0x2198) -
                                                 i * (REG0_S(6) + 0x898)));
                 local_110->z =
-                    dVar9 * cM_scos(i_this->mFrameCounter * (REG0_S(5) + 0x206c) - i * (REG0_S(6) + 0x960));
+                    dVar9 * cM_scos(sandStep::phase(i_this->mFrameCounter,REG0_S(5) + 0x206c) - i * (REG0_S(6) + 0x960));
             } else {
                 local_110->x =
-                    dVar9 * cM_ssin(i_this->mFrameCounter * (REG0_S(5) + 0x44c) - i * (REG0_S(6) + 2000));
+                    dVar9 * cM_ssin(sandStep::phase(i_this->mFrameCounter,REG0_S(5) + 0x44c) - i * (REG0_S(6) + 2000));
                 if (i_this->mTonguePulledTimer != 0) {
                     local_110->y = -5.0f;
                 } else {
                     local_110->y = REG0_F(5) + 5.0f;
                 }
                 local_110->z =
-                    dVar9 * cM_scos(i_this->mFrameCounter * (REG0_S(7) + 900) - i * (REG0_S(8) + 2000));
+                    dVar9 * cM_scos(sandStep::phase(i_this->mFrameCounter,REG0_S(7) + 900) - i * (REG0_S(8) + 2000));
             }
             MtxPosition(local_110.get(), local_128.get());
         }
@@ -207,13 +209,11 @@ static void sita_move(bwd_class* i_this, fopAc_ac_c* player) {
     gabi::Local<cXyz> local_f8;
     gabi::Local<dBgS_GndChk> sharedGround;
 
-    if (i_this->mTongueHitShakeTimer != 0) {
-        i_this->mTongueHitShakeTimer--;
-    }
-    local_c8->x = (REG0_F(13) + 100.0f) * cM_ssin(i_this->mFrameCounter * (REG0_S(5) + 0x44c));
-    local_c8->y = gabi::fmadds(cM_ssin(i_this->mFrameCounter * (REG0_S(4) + 700)), REG0_F(14) + 50.0f,
+    const bool half=sandStep::middle();
+    local_c8->x = (REG0_F(13) + 100.0f) * cM_ssin(sandStep::phase(i_this->mFrameCounter,REG0_S(5) + 0x44c));
+    local_c8->y = gabi::fmadds(cM_ssin(sandStep::phase(i_this->mFrameCounter,REG0_S(4) + 700)), REG0_F(14) + 50.0f,
                                REG0_F(0) + 600.0f);
-    local_c8->z = (REG0_F(13) + 100.0f) * cM_ssin(i_this->mFrameCounter * (REG0_S(7) + 900));
+    local_c8->z = (REG0_F(13) + 100.0f) * cM_ssin(sandStep::phase(i_this->mFrameCounter,REG0_S(7) + 900));
     bwdExecVectorAdd(&i_this->mTongueSegments[0].mPos, local_f8.get(), local_c8.get());
     if (i_this->mTongueTipPos.y < i_this->mSandSurfacePos.y) {
         actor->attention_info.flags = 0;
@@ -223,22 +223,24 @@ static void sita_move(bwd_class* i_this, fopAc_ac_c* player) {
     if (i_this->mTongueHooked != 0) {
         pfVar2 = fopAcM_SearchByID(i_this->mHitOwnerId);
         if ((pfVar2 == NULL) || (!hookshotReturnCheck(player))) {
-            i_this->mTongueHooked = 0;
+            if (!half) i_this->mTongueHooked = 0;
         } else {
-            i_this->mTongueNoHitTimer = 5;
+            if (!half) i_this->mTongueNoHitTimer = 5;
             local_f8->copy(pfVar2->current.pos);
             dVar8 = 1.0f;
             dVar9 = 200.0f;
-            if (i_this->mTongueSegLength > REG0_F(2) + 50.0f) {
+            if (!half && i_this->mTongueSegLength > REG0_F(2) + 50.0f) {
                 i_this->mTongueHooked = 0;
             }
         }
-        i_this->mTongueTipStepScale = 0.0f;
-        i_this->mTonguePulledTimer = (s8)l_HIO.mTonguePulledTime;
-        i_this->mTonguePulledPos.copy(i_this->mTongueTipPos);
+        if (!half) {
+            i_this->mTongueTipStepScale = 0.0f;
+            i_this->mTonguePulledTimer = (s8)l_HIO.mTonguePulledTime;
+            i_this->mTonguePulledPos.copy(i_this->mTongueTipPos);
+        }
     } else {
         if (i_this->mTonguePulledTimer != 0) {
-            i_this->mTonguePulledTimer--;
+            if (!half) i_this->mTonguePulledTimer--;
             f32 dx = actor->current.pos.x - i_this->mTonguePulledPos.x;
             f32 dz = actor->current.pos.z - i_this->mTonguePulledPos.z;
             f32 reach = std_sqrtf(gabi::fmadds(dx, dx, dz * dz));
@@ -263,9 +265,9 @@ static void sita_move(bwd_class* i_this, fopAc_ac_c* player) {
             }
             if (i_this->mTongueHitShakeTimer != 0) {
                 f32 f1 = i_this->mTongueHitShakeTimer * (REG0_F(3) + 3.0f);
-                local_d4->x = (f1 * cM_ssin(i_this->mFrameCounter * (REG0_S(5) + 0x1fa4)));
-                local_d4->y = (f1 * cM_ssin(i_this->mFrameCounter * (REG0_S(5) + 0x2260)));
-                local_d4->z = (f1 * cM_ssin(i_this->mFrameCounter * (REG0_S(5) + 0x206c)));
+                local_d4->x = (f1 * cM_ssin(sandStep::phase(i_this->mFrameCounter,REG0_S(5) + 0x1fa4)));
+                local_d4->y = (f1 * cM_ssin(sandStep::phase(i_this->mFrameCounter,REG0_S(5) + 0x2260)));
+                local_d4->z = (f1 * cM_ssin(sandStep::phase(i_this->mFrameCounter,REG0_S(5) + 0x206c)));
                 dVar8 = 1.0f;
                 dVar9 = f1;
                 bwdExecVectorAdd(&i_this->mTonguePulledPos, local_f8.get(), local_d4.get());
@@ -277,11 +279,11 @@ static void sita_move(bwd_class* i_this, fopAc_ac_c* player) {
             cLib_addCalc2(&i_this->mTongueTipStepScale, 1.0f, 1.0f, 0.01f);
         }
         if (i_this->mTongueThrashTimer != 0) {
-            i_this->mTongueThrashTimer--;
-            local_c8->x = (REG0_F(17) + 400.0f) * cM_ssin((int)i_this->mFrameCounter * (REG0_S(5) + 0xc1c));
+            if (!half) i_this->mTongueThrashTimer--;
+            local_c8->x = (REG0_F(17) + 400.0f) * cM_ssin(sandStep::phase(i_this->mFrameCounter,REG0_S(5) + 0xc1c));
             local_c8->y = 400.0f;
             local_c8->z =
-                (REG0_F(17) + 400.0f) * cM_ssin((int)i_this->mFrameCounter * (REG0_S(7) + 0x1324));
+                (REG0_F(17) + 400.0f) * cM_ssin(sandStep::phase(i_this->mFrameCounter,REG0_S(7) + 0x1324));
             bwdExecVectorAdd(&i_this->mTongueSegments[0].mPos, local_f8.get(), local_c8.get());
             dVar8 = 1.0f;
             dVar9 = 200.0f;
@@ -313,7 +315,7 @@ static void sita_move(bwd_class* i_this, fopAc_ac_c* player) {
     for (int i = 0; i < 30; i++, ++sita_i) {
         MtxTrans(sita_i->mPos.x, sita_i->mPos.y, sita_i->mPos.z, false);
         fVar10 =
-            gabi::fmadds(cM_scos((int)i_this->mFrameCounter * (REG0_S(7) + 1000) + i * (REG0_S(8) + 2000)),
+            gabi::fmadds(cM_scos(sandStep::phase(i_this->mFrameCounter,REG0_S(7) + 1000) + i * (REG0_S(8) + 2000)),
                          (0.2f + REG0_F(9)), (1.0f + REG0_F(9)));
         MtxScale(fVar10, fVar10, fVar10, true);
         J3DModel_setBaseTRMtx(sita_i->mpModel, calc_mtx());
@@ -323,7 +325,8 @@ static void sita_move(bwd_class* i_this, fopAc_ac_c* player) {
             actor->attention_info.position.y += 20.0f;
             i_this->mTongueSph.SetC(&sita_i->mPos);
             i_this->mTongueSph.SetR(REG10_F(15) + 100.0f);
-            bwdExecRegisterCollider(dComIfG_Ccsp(), &i_this->mTongueSph);
+            if (!half || !sandStep::pending(i_this->mTongueSph))
+                bwdExecRegisterCollider(dComIfG_Ccsp(), &i_this->mTongueSph);
         } else if ((((i == 0) || (i == 6)) || (i == 12)) || (i == 18 || (i == 24))) {
             int r0 = i / 6;
             i_this->mTongueCoSph[r0].SetC(&sita_i->mPos);
@@ -370,14 +373,261 @@ static void bwd_kankyo(bwd_class* i_this) {
     }
 }
 
+static void molgeraPose(bwd_class* i_this,fopAc_ac_c* player) {
+    fopAc_ac_c* actor=i_this;
+    J3DModel* model;
+    f32 fVar26;
+    gabi::Local<cXyz> local_128;
+    gabi::Local<cXyz> cStack_11c;
+    actor->shape_angle.x = actor->current.angle.x;
+    actor->shape_angle.y = actor->current.angle.y;
+    actor->shape_angle.z = actor->current.angle.z;
+    model = i_this->mpHeadMorf->getModel();
+    mDoMtx_stack_c::transS(actor->current.pos.x, actor->current.pos.y, actor->current.pos.z);
+    mDoMtx_stack_c::YrotM(actor->shape_angle.y);
+    stackXrotM(actor->shape_angle.x);
+    stackZrotM(actor->shape_angle.z);
+    if (((i_this->mAction == 10) || (i_this->mAction == 0xb)) ||
+        ((i_this->mAction == 0xc) && (i_this->mMode >= 2))) {
+        fVar26 = 1.0f;
+    } else {
+        fVar26 = l_HIO.mBodyScale;
+    }
+    mDoMtx_stack_c::scaleM(fVar26, fVar26, fVar26);
+    J3DModel_setBaseTRMtx(model, mDoMtx_stack_c::get());
+    i_this->mpHeadMorf->calc();
+    sita_move(i_this, player);
+    if (!sandStep::middle()) damage_check(i_this);
+    else if (auto* tracked=fopAcM_SearchByID(i_this->mAttId)) {
+        if (!i_this->mTongueNoHitTimer) tracked->current.pos.copy(actor->eyePos);
+        else tracked->current.pos.y=10000.f;
+    }
+    if (jointOffsetsInitialized == 0) {
+        for (int k = 0; k < 9; ++k) {
+            jointOffsets.mPosition[k].set(k < 6 ? 100.0f : 0.0f, 0.0f,
+                                          k < 3 ? 100.0f : (k < 6 ? -100.0f : 0.0f));
+        }
+        jointOffsetsInitialized = 1;
+    }
+    for (int i = 0; i < 9; i++) {
+        PSMTXCopy(bd_getAnmMtx(i_this->mpHeadMorf->getModel(), jno[i]), calc_mtx());
+        local_128->copy(jointOffsets.mPosition[i]);
+        MtxPosition(local_128.get(), cStack_11c.get());
+        i_this->mBodySph[i].SetC(cStack_11c.get());
+        f32 radius = jsize[i];
+        if (i_this->mAction == 10) {
+            i_this->mBodySph[i].SetR(radius);
+        } else {
+            i_this->mBodySph[i].SetR(l_HIO.mBodyScale * radius);
+        }
+        if (!sandStep::middle() || !sandStep::pending(i_this->mBodySph[i]))
+            bwdExecRegisterCollider(dComIfG_Ccsp(), &i_this->mBodySph[i]);
+    }
+}
+
+// A delayed segment follows the actual earlier head sample. Keep the guest
+// ring on its original index clock. Until there is a sample at that delay
+// the segment is still in the native, pre-flight history.
+struct MolgeraTrail {
+    struct Sample {
+        float x,y,z;
+        s16 pitch,yaw,roll;
+        bool valid;
+    } path[256]{};
+    unsigned id=0, stamp=0;
+    static MolgeraTrail& record(bwd_class* p) {
+        static MolgeraTrail trail;
+        if (trail.id!=p->mBsPcId || trail.stamp+2!=fork60::hit_clock::stamp()) trail={};
+        trail.id=p->mBsPcId;
+        trail.stamp=fork60::hit_clock::stamp();
+        gabi::Local<cXyz> v,out;
+        v->set(0,0,REG10_F(19)-270.f);
+        auto& a=p->current.angle;
+        cMtx_YrotS(calc_mtx(),a.y);
+        cMtx_XrotM(calc_mtx(),a.x);
+        MtxPosition(v,out);
+        auto& x=p->current.pos;
+        const s16 phase=p->mRollPhase-(REG0_S(7)+1000)/2;
+        const s16 roll=a.z+gabi::ftoi(cM_ssin(phase)*(REG10_F(15)+4000.f));
+        trail.path[p->mHistoryIndex&255]={x.x+out->x,x.y+out->y,x.z+out->z,a.x,a.y,roll,true};
+        return trail;
+    }
+};
+
+static void molgeraTrailPose(bwd_class* i_this,MolgeraTrail* trail,bool paired) {
+    gabi::Local<cXyz> local_110;
+    float fVar26;
+    s32 angleLag = REG10_S(7) + 10;
+    for (int i = 0; i < 20; i++) {
+        if (i_this->mpBodyModel[i] != 0) {
+            u32 uVar18 = (u32)i_this->mHistoryIndex - (u32)(i + 1) * (u32)i_this->mHistoryStep;
+            uVar18 = uVar18 & 0xFF;
+            int angleIndex = (uVar18 + angleLag + REG10_S(6) - 8) & 0xFF;
+            if (angleLag != 0)
+                angleLag -= REG10_S(8) + 2;
+            auto& pos=i_this->mPosHistory[uVar18];
+            auto& rot=i_this->mAngleHistory[angleIndex];
+            if (trail && trail->path[uVar18].valid) {
+                auto& v=trail->path[uVar18];
+                mDoMtx_stack_c::transS(v.x,v.y,v.z);
+            } else mDoMtx_stack_c::transS(pos.x,pos.y,pos.z);
+            if (trail && trail->path[angleIndex].valid) {
+                auto& r=trail->path[angleIndex];
+                mDoMtx_stack_c::YrotM(r.yaw);
+                stackXrotM(r.pitch);
+                stackZrotM(r.roll);
+            } else {
+                mDoMtx_stack_c::YrotM(rot.y);
+                stackXrotM(rot.x);
+                stackZrotM(rot.z);
+            }
+            fVar26 = gabi::fmadds(-(f32)i, 0.02f, REG0_F(2) + 1.1f);
+            fVar26 *= i_this->m03C4b[i] + 1.0f;
+            mDoMtx_stack_c::scaleM(fVar26, fVar26, 1.0f);
+            J3DModel_setBaseTRMtx(i_this->mpBodyModel[i], mDoMtx_stack_c::get());
+            PSMTXCopy(mDoMtx_stack_c::get(), calc_mtx());
+            local_110->set(REG0_F(13), REG0_F(14), REG0_F(15));
+            MtxPosition(local_110.get(), &i_this->mBodyPos[i]);
+            if (!trail && ((i & 1) == 0) && REG10_S(1) == 0 && (i_this->mBodyAnmSpeed[i] < 0.1f)) {
+                dComIfGp_particle_setSimple(0x8241, &i_this->mBodyPos[i], 0xff, &particleWhite,
+                                            &particleWhite, 0);
+            }
+            i_this->mpBodyMorf[i]->setPlaySpeed(i_this->mBodyAnmSpeed[i]);
+            const float dt=t60_set_dt(paired ? .5f : t60::dt());
+            mDoExt_baseAnm_play(i_this->mpBodyMorf[i]);
+            t60_set_dt(dt);
+        }
+    }
+}
+
+// Link consumes mOutPower as a displacement, then clears it. Supply
+// each half of the same force command on consecutive actor turns.
+struct SandPush {
+    unsigned id,player,stamp;
+    float power;
+    s16 angle;
+    static SandPush& command() {
+        static SandPush saved{};
+        return saved;
+    }
+    static void spend(bwd_class* p,fopAc_ac_c* link) {
+        auto& c=command();
+        if (c.id!=p->mBsPcId || c.player!=link->mBsPcId || c.stamp+1!=fork60::hit_clock::stamp()) return;
+        auto* v=reinterpret_cast<bwd_execute_detail::Player*>(link)->mVtable.get();
+        bwd_execute_detail::setOutPower(v,link,c.power,c.angle);
+        c.stamp=~0u;
+    }
+};
+
+struct MolgeraStep : sandStep::Motion {
+    bool trailPlayed=false;
+    sandStep::Operand<cXyz> tip, pulled, target;
+    sandStep::Operand<cXyz> segment[30];
+    sandStep::Operand<be<f32>> turn, rate, length, scale, forward;
+    void filters(bwd_class& a,int phase) {
+        auto apply=[phase](auto& field,auto& value) {
+            if (phase==0) field.begin(value);
+            else if (phase==1) field.end(value);
+            else field.resume(value);
+        };
+        apply(tip,a.mTongueTipPos);
+        apply(pulled,a.mTonguePulledPos);
+        apply(target,a.mTargetPos);
+        apply(turn,a.mTurnSpeed);
+        apply(rate,a.mTurnSpeedRate);
+        apply(forward,a.speedF);
+        apply(length,a.mTongueSegLength);
+        apply(scale,a.mTongueTipStepScale);
+        for (int i=0;i<30;++i) apply(segment[i],a.mTongueSegments[i].mPos);
+    }
+};
+static void molgeraHit(bwd_class* p) {
+    auto& a=*p;
+    // Read before sita_move can expire the pull. Bite and flight refresh protection
+    // before their native reader. Do not open those windows early.
+    if (sandStep::receive(a.mTongueSph,!a.mTongueNoHitTimer &&
+            a.mAction!=5 && a.mAction!=10,[&] { damage_check(p); })) {
+        sandStep::Timer::started(a.mBsPcId,a.mTongueNoHitTimer);
+        if (a.mTongueHitShakeTimer==20) sandStep::Timer::started(a.mBsPcId,a.mTongueHitShakeTimer);
+    }
+}
+
+static void molgeraHalf(bwd_class* p,MolgeraStep& s) {
+    auto* link=dComIfGp_getPlayer(0);
+    auto& a=*p;
+    executeMatrixPointer=&executeMatrix;
+    sandStep::Timer::tick(a.mBsPcId,a.mTongueNoHitTimer,true);
+    sandStep::Timer::tick(a.mBsPcId,a.mTongueHitShakeTimer,true);
+    molgeraHit(p);
+    SandPush::spend(p,link);
+    s.begin(a);
+    s.filters(a,0);
+    const float dx=link->current.pos.x-a.current.pos.x,dz=link->current.pos.z-a.current.pos.z;
+    const float distance=std_sqrtf(gabi::fmadds(dx,dx,dz*dz));
+    const int action=a.mAction, mode=a.mMode;
+    if ((action==1 || action==5) && distance>80.f)
+        cLib_addCalcAngleS2(&a.current.angle.y,cM_atan2s(dx,dz),10,0x800);
+    if (action==1 && mode==2)
+        cLib_addCalc2(&a.current.pos.y,l_HIO.mWaitHeight+l_HIO.mBaseHeight,.1f,20.f);
+    if (action==2)
+        cLib_addCalc2(&a.current.pos.y,(REG0_F(17)-1500.f)+l_HIO.mBaseHeight,1.f,10.f);
+    if (action==5 && mode==1 && a.mpHeadMorf->getFrame()>=27.f && distance<REG0_F(2)+150.f) {
+        const u32 key=gabi::ea(&a.mPlayerDistXZ);
+        wwhd_t60_latch_set(key,fork60::hit_clock::stamp());
+        wwhd_t60_latch_set(key+1,a.mBsPcId);
+        wwhd_t60_latch_set(key+2,link->mBsPcId);
+    }
+    if (action==10 || action==11) {
+        if (action==10 && mode==2) a.mTargetPos.copy(link->eyePos);
+        if (mode==1) {
+            a.mTurnSpeed=REG0_F(18)+500.f;
+            a.speedF=REG0_F(17)+40.f;
+        } else if (action==10 && mode>=2) {
+            const float dt=t60_set_dt(1.f);
+            cLib_addCalc2(&a.mTurnSpeed,mode==2 ? REG0_F(15)+800.f : REG0_F(12)+1200.f,
+                          1.f,mode==2 ? 10.f : 20.f);
+            t60_set_dt(dt);
+        }
+    s.trailPlayed=a.mDrawBody && (action==10 || action==11);
+    if (s.trailPlayed)
+        molgeraTrailPose(p,&MolgeraTrail::record(p),true);
+        bwd_fly_pos_move(p,0,0);
+    }
+    s.clip.open(gabi::ea(a.mpHeadMorf.get()));
+    a.mpHeadMorf->play(&a.eyePos,0,0);
+    molgeraPose(p,link);
+    s.end(a);
+    s.filters(a,1);
+}
+
 /* 000074A4-00008C24       .text daBwd_Execute__FP9bwd_class */
 /* 020FA614 */
 static BOOL bwd_execute(bwd_class* i_this) {
     gabi::AutoFrame frame{gabi::current_function()};
-    /* true60: the whole frame on the tick30 step (the whole-frame form rule; end at the return) */
-    t60w::Guard<bwd_class> t60g(i_this, bwd_t60::ops());
-    if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
-        return TRUE;
+    MolgeraStep* leg=nullptr;
+    sandStep::encounter();
+    if (sandStep::pair() && !l_HIO.mNoMove && i_this->mAction!=0 &&
+        i_this->mAction!=12 && i_this->mAction!=13) {
+        leg=sandStep::Pair::take<MolgeraStep>(i_this);
+        if (sandStep::middle()) {
+            molgeraHalf(i_this,*leg);
+            return TRUE;
+        }
+        if (leg) {
+            auto& a=*i_this;
+            sandStep::Timer::tick(a.mBsPcId,a.mTongueNoHitTimer,false);
+            sandStep::Timer::tick(a.mBsPcId,a.mTongueHitShakeTimer,false);
+            molgeraHit(i_this);
+            leg->clip.decision(gabi::ea(a.mpHeadMorf.get()));
+            leg->filters(a,2);
+            leg->pos.resume(a.current.pos);
+            leg->angles.resume(a.current.angle);
+            leg->shape.resume(a.shape_angle);
+            leg->speed.resume(a.speed);
+        }
+    }
+    t60w::Guard<bwd_class> t60g(i_this,bwd_t60::ops());
+    if (t60g.skip) return TRUE;
     int i;
     int j;
     fopAc_ac_c* actor = i_this;
@@ -442,16 +692,18 @@ static BOOL bwd_execute(bwd_class* i_this) {
             *timer = (s16)*timer - 1;
         }
     }
-    if (i_this->mTongueNoHitTimer != 0) {
-        i_this->mTongueNoHitTimer--;
-    }
+    if (!leg)
+        sandStep::Timer::tick(actor->mBsPcId,i_this->mTongueNoHitTimer,false);
     if (i_this->mSandCrossWait != 0) {
         i_this->mSandCrossWait--;
     }
     t60g.model = true; /* true60: the frame reached its model step */
     if (l_HIO.mNoMove == 0) {
         bwdExecMove(i_this);
-        i_this->mpHeadMorf->play(&actor->eyePos, 0, 0);
+        if (!leg) sandStep::Timer::tick(actor->mBsPcId,i_this->mTongueHitShakeTimer,false);
+        auto play=[&] { i_this->mpHeadMorf->play(&actor->eyePos,0,0); };
+        if (leg) leg->clip.play(gabi::ea(i_this->mpHeadMorf.get()),play);
+        else play();
         local_110->x = 0.0f;
         local_110->y = 0.0f;
         local_110->z = REG10_F(19) - 270.0f;
@@ -471,81 +723,14 @@ static BOOL bwd_execute(bwd_class* i_this) {
         bwd_execute_detail::historyPosition(i_this, (u32)i_this->mHistoryIndex)->copy(*local_110.get());
 
         if (i_this->mDrawBody != 0) {
-            s32 angleLag = REG10_S(7) + 10;
-            for (int i = 0; i < 20; i++) {
-                if (i_this->mpBodyModel[i] != 0) {
-                    u32 uVar18 = (u32)i_this->mHistoryIndex - (u32)(i + 1) * (u32)i_this->mHistoryStep;
-                    uVar18 = uVar18 & 0xFF;
-                    int angleIndex = (uVar18 + angleLag + REG10_S(6) - 8) & 0xFF;
-                    if (angleLag != 0)
-                        angleLag -= REG10_S(8) + 2;
-                    mDoMtx_stack_c::transS(bwd_execute_detail::historyPosition(i_this, uVar18)->x,
-                                           bwd_execute_detail::historyPosition(i_this, uVar18)->y,
-                                           bwd_execute_detail::historyPosition(i_this, uVar18)->z);
-                    mDoMtx_stack_c::YrotM(
-                        bwd_execute_detail::historyAngles(i_this, (u32)angleIndex)->y);
-                    stackXrotM(bwd_execute_detail::historyAngles(i_this, (u32)angleIndex)->x);
-                    stackZrotM(bwd_execute_detail::historyAngles(i_this, (u32)angleIndex)->z);
-                    fVar26 = gabi::fmadds(-(f32)i, 0.02f, REG0_F(2) + 1.1f);
-                    fVar26 *= i_this->m03C4b[i] + 1.0f;
-                    mDoMtx_stack_c::scaleM(fVar26, fVar26, 1.0f);
-                    J3DModel_setBaseTRMtx(i_this->mpBodyModel[i], mDoMtx_stack_c::get());
-                    PSMTXCopy(mDoMtx_stack_c::get(), calc_mtx());
-                    local_110->set(REG0_F(13), REG0_F(14), REG0_F(15));
-                    MtxPosition(local_110.get(), &i_this->mBodyPos[i]);
-                    if (((i & 1) == 0) && REG10_S(1) == 0 && (i_this->mBodyAnmSpeed[i] < 0.1f)) {
-                        dComIfGp_particle_setSimple(0x8241, &i_this->mBodyPos[i], 0xff, &particleWhite,
-                                                    &particleWhite, 0);
-                    }
-                    i_this->mpBodyMorf[i]->setPlaySpeed(i_this->mBodyAnmSpeed[i]);
-                    mDoExt_baseAnm_play(i_this->mpBodyMorf[i]);
-                }
-            }
+            molgeraTrailPose(i_this,nullptr,leg && leg->trailPlayed);
         }
         if (actor->speedF > 1.0f) {
             i_this->mHistoryIndex = (u32)i_this->mHistoryIndex + 1u;
             i_this->mHistoryIndex = i_this->mHistoryIndex & 0xFF;
         }
     }
-    actor->shape_angle.x = actor->current.angle.x;
-    actor->shape_angle.y = actor->current.angle.y;
-    actor->shape_angle.z = actor->current.angle.z;
-    model = i_this->mpHeadMorf->getModel();
-    mDoMtx_stack_c::transS(actor->current.pos.x, actor->current.pos.y, actor->current.pos.z);
-    mDoMtx_stack_c::YrotM(actor->shape_angle.y);
-    stackXrotM(actor->shape_angle.x);
-    stackZrotM(actor->shape_angle.z);
-    if (((i_this->mAction == 10) || (i_this->mAction == 0xb)) ||
-        ((i_this->mAction == 0xc) && (i_this->mMode >= 2))) {
-        fVar26 = 1.0f;
-    } else {
-        fVar26 = l_HIO.mBodyScale;
-    }
-    mDoMtx_stack_c::scaleM(fVar26, fVar26, fVar26);
-    J3DModel_setBaseTRMtx(model, mDoMtx_stack_c::get());
-    i_this->mpHeadMorf->calc();
-    sita_move(i_this, player);
-    damage_check(i_this);
-    if (jointOffsetsInitialized == 0) {
-        for (int k = 0; k < 9; ++k) {
-            jointOffsets.mPosition[k].set(k < 6 ? 100.0f : 0.0f, 0.0f,
-                                          k < 3 ? 100.0f : (k < 6 ? -100.0f : 0.0f));
-        }
-        jointOffsetsInitialized = 1;
-    }
-    for (int i = 0; i < 9; i++) {
-        PSMTXCopy(bd_getAnmMtx(i_this->mpHeadMorf->getModel(), jno[i]), calc_mtx());
-        local_128->copy(jointOffsets.mPosition[i]);
-        MtxPosition(local_128.get(), cStack_11c.get());
-        i_this->mBodySph[i].SetC(cStack_11c.get());
-        f32 radius = jsize[i];
-        if (i_this->mAction == 10) {
-            i_this->mBodySph[i].SetR(radius);
-        } else {
-            i_this->mBodySph[i].SetR(l_HIO.mBodyScale * radius);
-        }
-        bwdExecRegisterCollider(dComIfG_Ccsp(), &i_this->mBodySph[i]);
-    }
+    molgeraPose(i_this,player);
     bwdExecDemoCamera(i_this);
     if ((i_this->mPushPlayer != 0) && (player->current.pos.y < 900.0f)) {
         bwdExecVectorSubtract(&i_this->mSandDentCenter, local_110.get(), &player->current.pos);
@@ -557,7 +742,12 @@ static BOOL bwd_execute(bwd_class* i_this) {
         }
         auto* powerVtable = reinterpret_cast<bwd_execute_detail::Player*>(player)->mVtable.get();
         s16 powerAngle = cM_atan2s(local_110->x, local_110->z);
-        bwd_execute_detail::setOutPower(powerVtable, player, l_HIO.mPushPower * dVar24, powerAngle);
+        float power=l_HIO.mPushPower*dVar24;
+        if (leg) {
+            power*=.5f;
+            SandPush::command()={actor->mBsPcId,player->mBsPcId,fork60::hit_clock::stamp(),power,powerAngle};
+        }
+        bwd_execute_detail::setOutPower(powerVtable,player,power,powerAngle);
         i_this->mPushPlayer = 0;
     }
     i_this->mpHeadBrkAnm->setPlaySpeed(i_this->mHeadBrkSpeed);

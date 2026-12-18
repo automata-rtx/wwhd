@@ -8,6 +8,7 @@
  * cking.rpx. "HD:" marks where WWHD's code differs from the GameCube source.
  */
 #include "d/actor/d_a_bdk_move.h"
+#include "d/actor/d_a_tower_hybrid.h"
 
 using gabi::fadds_ppc;
 using gabi::fmuls_ppc;
@@ -588,6 +589,7 @@ static inline void jump(bdk_class *i_this) {
 /* inlined into move */
 static inline void jida_attack(bdk_class *i_this) {
     fopAc_ac_c *actor = i_this;
+    const bool first = fork60::boss::paired() && !t60::tick30();
     f32 dist = fopAcM_searchPlayerDistance(actor);
     i_this->mLookAtPlayer = 1;
     switch ((u16)i_this->mState) {
@@ -597,12 +599,12 @@ static inline void jida_attack(bdk_class *i_this) {
         i_this->mTimers[0] = (s16)(gabi::ftoi(cM_rndF(5.0f)) * 0x18);
         /* fall through */
     case 1: {
-        if (!(i_this->mFrameCounter & 7)) {
+        if (!first && !(i_this->mFrameCounter & 7)) {
             eff_hane_set(i_this, &i_this->mBodyCenter, 1, 0);
         }
         i_this->mAttackPart = 2;
         s32 frame = gabi::ftoi(i_this->mpMorf->getFrame());
-        if (frame == 1 || frame == 0xD) {
+        if (!first && (frame == 1 || frame == 0xD)) {
             s32 index = 0;
             if (frame == 0xD) {
                 index = 1;
@@ -621,7 +623,7 @@ static inline void jida_attack(bdk_class *i_this) {
         if ((u32)(frame - 4) < 8 || (u32)(frame - 0x10) < 8) {
             cLib_addCalcAngleS2(&actor->current.angle.y, fopAcM_searchPlayerAngleY(actor), 8, 0x200);
             vec1->z = fadds_ppc(REG0_F(1), 10.0f);
-            if (frame == 4 || frame == 0x10) {
+            if (!first && (frame == 4 || frame == 0x10)) {
                 bdk_StartShock(4);
             }
         } else {
@@ -632,7 +634,7 @@ static inline void jida_attack(bdk_class *i_this) {
         vec1->y = -10.0f;
         MtxPosition(vec1, &actor->speed);
         PSVECAdd(&actor->current.pos, &actor->speed, &actor->current.pos);
-        if (i_this->mTimers[0] == 0 || dist > 600.0f) {
+        if (!first && (i_this->mTimers[0] == 0 || dist > 600.0f)) {
             i_this->mAction = ACTION_WAIT;
             i_this->mState = 0;
         }
@@ -743,9 +745,162 @@ static inline void kuti_attack(bdk_class *i_this) {
     actor->current.pos.y = fadds_ppc(actor->current.pos.y, actor->speed.y);
 }
 
+// The physical half uses current targets and controller frame. Do not
+// enter the action switch here: its transitions spend RNG and spawn effects.
+struct BdkStroke : fork60::tower::Motion {
+    fork60::tower::Point target;
+    float targetSpeed, turnSpeed, stepSize;
+};
+static BdkStroke bdkStroke{};
+static void firstMovement(bdk_class* a) {
+    auto native = fork60::tower::Native{};
+    auto& stroke=bdkStroke;
+    const int state=a->mState, action=a->mAction;
+    a->mLookAtPlayer=action==ACTION_FLY || action==ACTION_WAIT || action==ACTION_JUMP ||
+        action==ACTION_JIDA_ATTACK || action==ACTION_T_FLY || action==ACTION_LANDING ||
+        action==ACTION_FLY_ATTACK;
+    stroke.begin(a,action,state,a->mTurnSpeedRate);
+    stroke.target.get(a->mTargetPos);
+    stroke.targetSpeed=a->mTargetSpeed;
+    stroke.turnSpeed=a->mTurnSpeed;
+    stroke.stepSize=a->mSpeedStep;
+    fopAc_ac_c* link=dComIfGp_getPlayer(0);
+    float bend=0, drag=0;
+    const float frame=a->mpMorf->getFrame();
+    auto flight=[&] {
+        pos_move(a);
+        if (a->mReturnToBase) bend=-(float(a->speed.y)-stroke.y.velocity)*.125f;
+    };
+    switch (action) {
+    case ACTION_FLY:
+        a->mTargetSpeed=BdkMove_hio().mFlySpeed;
+        a->mSpeedStep=REG0_F(9)+1.f;
+        a->mTurnSpeed=600.f;
+        if (!state) a->mTurnSpeedRate=0.f;
+        flight();
+        break;
+    case ACTION_UP_FLY:
+        if (state==2) { a->mTurnSpeedRate=0; flight(); }
+        break;
+    case ACTION_LANDING:
+        if (state==3 || state==4) {
+            a->current.pos.x+=a->speed.x;
+            a->current.pos.z+=a->speed.z;
+            a->current.pos.y+=a->speed.y;
+            a->speed.y+=a->gravity;
+            bend=-.125f*a->gravity;
+            // Sum of dx[n]=dx[0]*.9^n at n=.5.
+            drag=1.f/(1.f+__builtin_sqrtf(.9f))-.5f;
+            a->speed.x*=.9f; a->speed.z*=.9f;
+            cLib_addCalcAngleS2(&a->current.angle.z,0,2,0x800);
+            cLib_addCalcAngleS2(&a->current.angle.x,0,2,0x800);
+            a->mAttackPart=2;
+        } else if (state==2 || (state==1 &&
+                   bdk_dist(a,&a->mTargetPos,&a->current.pos)<1300.f)) {
+            cLib_addCalcPos2(&a->current.pos,a->mTargetPos,1.f,a->speedF);
+            cLib_addCalcAngleS2(&a->current.angle.z,0,2,0x800);
+            cLib_addCalcAngleS2(&a->current.angle.x,0,2,0x800);
+        } else flight();
+        break;
+    case ACTION_WAIT:
+    case ACTION_JUMP:
+        if (action==ACTION_WAIT) a->mTargetPos.copy(link->current.pos);
+        a->mTargetSpeed=0.f; a->mSpeedStep=5.f; a->mTurnSpeed=500.f;
+        if (action==ACTION_JUMP && state==2) {
+            a->mTargetSpeed=30.f; a->mSpeedStep=30.f; a->speedF=30.f+REG8_F(10);
+            if (a->speed.y<0) a->speed.y=0;
+        } else if (action==ACTION_WAIT && state==2) {
+            a->mTargetSpeed=BdkMove_hio().mWalkSpeed; a->mSpeedStep=1;
+        } else if (action==ACTION_WAIT && state==1) a->mTurnSpeed=a->mFlyAnm==3 ? 0 : 100;
+        else if (state==5 || state==6) a->mTurnSpeed=700;
+        else if (state==7) a->mTurnSpeed=0;
+        stroke.y.velocity=a->speed.y;
+        ground_move(a);
+        bend=-.125f*a->gravity;
+        break;
+    case ACTION_JIDA_ATTACK:
+        if (state==1) jida_attack(a);
+        break;
+    case ACTION_KUTI_ATTACK:
+        if (state==2 && frame<36) a->mAttackPart=1;
+        a->current.pos.y+=a->speed.y;
+        break;
+    case ACTION_FLY_ATTACK:
+        if (state<10) {
+            if (!state) a->mTurnSpeedRate=0;
+            if (state==1 || !state) {
+                a->mTargetPos.y=link->current.pos.y;
+                if (!state || a->mTimers[0]>1) {
+                    a->mTargetPos.x=3273.f; a->mTargetPos.z=-3108.f;
+                    a->mTurnSpeed=1000.f;
+                } else {
+                    a->mTargetPos.x=link->current.pos.x+a->mTargetOffset;
+                    a->mTargetPos.z=link->current.pos.z+a->mTargetOffset;
+                    a->mTurnSpeed=400.f;
+                }
+                a->mTargetSpeed=BdkMove_hio().mFlyAttackSpeed;
+                a->mSpeedStep=1.f;
+            }
+            a->mAttackPart=2;
+            flight();
+        } else if (state==11 || state==12) {
+            float g=state==12 ? REG0_F(8)+2.f : a->mTimers[0]>1 ? 0.f : -REG0_F(7)-.5f;
+            if (state==12) cLib_addCalcAngleS2(&a->current.angle.y,a->mTargetAngleY,8,0x400);
+            else if (g) a->current.angle.z+=REG0_S(7)+0x50;
+            if (state==12) a->speed.y+=g;
+            a->current.pos.y+=a->speed.y;
+            if (state==11) a->speed.y+=g;
+            bend=-g*.125f;
+        }
+        break;
+    case ACTION_WIND_ATTACK: {
+        if (!state) {
+            a->mTargetPos.copy(a->current.pos);
+            a->mTurnSpeedRate=0;
+        }
+        if (state==3) cLib_addCalc2(&a->mTurnSpeedRate,1,1,.05f);
+        cLib_addCalcAngleS2(&a->current.angle.y,fopAcM_searchPlayerAngleY(a),4,0x800);
+        const int f=a->mFrameCounter;
+        const float r=a->mTurnSpeedRate;
+        auto wave=[&](int w) {return cM_ssin(f*w+w/2)*r;};
+        cLib_addCalc2(&a->current.pos.y,a->mTargetPos.y+100*wave(1500),.1f,60.f);
+        cLib_addCalc2(&a->current.pos.x,a->mTargetPos.x+200*wave(700),.1f,40.f);
+        cLib_addCalc2(&a->current.pos.z,a->mTargetPos.z+200*wave(500),.1f,40.f);
+        break;
+    }
+    case ACTION_T_DOWN:
+        t_down(a);
+        if (a->speed.y<stroke.y.velocity) bend=.625f;
+        break;
+    case ACTION_T_FLY:
+        t_fly(a);
+        if (stroke.y.velocity>0) bend=.625f;
+        break;
+    case ACTION_T_LASTATTACK:
+        t_lastattack(a);
+        if (a->speed.y!=-1.f) bend=.625f;
+        break;
+    }
+    stroke.half(a,a->mTurnSpeedRate,bend,drag);
+    if (drag) {
+        a->speed.x=stroke.x.halfSpeed=stroke.x.velocity*__builtin_sqrtf(.9f);
+        a->speed.z=stroke.z.halfSpeed=stroke.z.velocity*__builtin_sqrtf(.9f);
+    }
+}
+
 // HD: two debug reports; no t_landing action.
 /* 0206D644 */
 void move(bdk_class *i_this) {
+    if (fork60::boss::middle()) { firstMovement(i_this); return; }
+    auto& stroke=bdkStroke;
+    const bool second=fork60::boss::paired() &&
+        stroke.resume(i_this,i_this->mAction,i_this->mState,i_this->mTurnSpeedRate);
+    if (second) {
+        stroke.target.put(i_this->mTargetPos);
+        i_this->mTargetSpeed=stroke.targetSpeed;
+        i_this->mTurnSpeed=stroke.turnSpeed;
+        i_this->mSpeedStep=stroke.stepSize;
+    }
     fopAc_ac_c *actor = i_this;
     actor->attention_info.flags = fopAc_Attn_LOCKON_BATTLE_e;
     BdkMove_report(0x1E, 0x168, "ACTION MODE  %d", i_this->mAction);
@@ -805,6 +960,7 @@ void move(bdk_class *i_this) {
     default:
         break;
     }
+    if (second) stroke.finish(i_this);
     if (i_this->mReturnToBase != 0) {
         if (i_this->mpMorf->isStop()) {
             anm_init(i_this, i_this->mBaseBck, 20.0f, i_this->mBaseLoopMode, 1.0f, i_this->mBaseSound, 0);

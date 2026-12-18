@@ -4,6 +4,10 @@
  * Field offsets are the GameCube ones + 0x11C (see d_a_bpw.h); comments name the GameCube
  * fields. "HD:" marks where WWHD's code differs from the GameCube source. */
 #include "d/actor/d_a_bpw.h"
+#include "d/actor/d_a_bl_boss.h"
+#include "d/actor/d_a_bpw_hybrid.h"
+#include "d/actor/d_a_pw_hybrid.h"
+#include "d/actor/d_a_bwd_bpw_step.h"
 #include "d/actor/d_a_bpw_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule), the draw's light state */
 #include "gc_api/tu.h"
 using namespace gabi;
@@ -474,11 +478,33 @@ static u32 player_by_play() {
     return u32(at<dComIfG_inf_c>(BpwHD_getGameInfo())->play.mPlayerInfo[0].mpPlayer.v);
 }
 /* daPy_py_c::setOutPower(power, angle, 1): player vtable +0xEC */
-static void set_out_power(u32 a, u32 pl, f32 power, s16 add_) {
+struct BpwWind {
+    u32 actor, player, stamp;
+    float power;
+    s16 angle;
+};
+static BpwWind& bpwWind() {
+    static BpwWind wind{};
+    return wind;
+}
+static void deliverWind(u32 pl,f32 power,s16 angle) {
     u32 vt = u32(at<fopAc_ac_c>(pl)->__vtbl);
-    s16 ang = BpwHD_fopAcM_searchActorAngleY(a, player_by_play());
-    call_ptr<void>(u32(at<BpwPlayerVtableHD>(vt)->setOutPower), pl, (s32)(s16)(ang + add_), 1,
-                   power);
+    call_ptr<void>(u32(at<BpwPlayerVtableHD>(vt)->setOutPower),pl,s32(angle),1,power);
+}
+static void bpwWindHalf(bpw_class* p) {
+    auto& wind=bpwWind();
+    if (wind.stamp+1!=fork60::hit_clock::stamp() || wind.actor!=p->actor.mBsPcId) return;
+    const u32 pl=player_actor();
+    if (wind.player==at<fopAc_ac_c>(pl)->mBsPcId) deliverWind(pl,wind.power,wind.angle);
+    wind.stamp=~0u;
+}
+static void set_out_power(u32 a, u32 pl, f32 power, s16 add_) {
+    const s16 angle=BpwHD_fopAcM_searchActorAngleY(a,player_by_play())+add_;
+    if (fork60::mode()==1 && t60::steps()==2 && t60::tick30()) {
+        power*=.5f;
+        bpwWind()={at<fopAc_ac_c>(a)->mBsPcId,at<fopAc_ac_c>(pl)->mBsPcId,fork60::hit_clock::stamp(),power,angle};
+    }
+    deliverWind(pl,power,angle);
 }
 static void inc_state(u32 a) {
     at<bpw_class>(a)->mActionState = (s16)(s16(at<bpw_class>(a)->mActionState) + 1);
@@ -1506,15 +1532,16 @@ BOOL body_atari_check(bpw_class *i_this) {
     if (s16(at<bpw_class>(a)->mAlpha) == 0)
         return FALSE;
     BpwHD_dCcD_GStts_Move(ea(&at<bpw_class>(a)->mStts.__vtbl_gstts)); // mStts.Move()
-    if (!BpwHD_dCcD_GObjInf_ChkTgHit(ea(&at<bpw_class>(a)->mBodyCoSph)))
-        return FALSE; // mBodyCoSph.ChkTgHit()
-    u32 hit = BpwHD_dCcD_GObjInf_GetTgHitObj(ea(&at<bpw_class>(a)->mBodyCoSph));
-    if (!hit)
-        return FALSE;
-    BpwHD_dCcD_GObjInf_GetTgHitObj(ea(&at<bpw_class>(a)->mBodyCoSph));
+    u32 hit = 0;
+    if (BpwHD_dCcD_GObjInf_ChkTgHit(ea(&at<bpw_class>(a)->mBodyCoSph)))
+        hit = BpwHD_dCcD_GObjInf_GetTgHitObj(ea(&at<bpw_class>(a)->mBodyCoSph));
+    if (hit)
+        BpwHD_dCcD_GObjInf_GetTgHitObj(ea(&at<bpw_class>(a)->mBodyCoSph));
+    const u32 incoming = hit ? u32(at<dCcD_GObjInf>(hit)->mAtType) : 0;
+    if (!hit) return FALSE;
     at<bpw_class>(a)->mHitType = 1;
     if (u8(at<bpw_class>(a)->mIsLightFrozen) == 0) { // mIsLightFrozen
-        u32 type = u32(at<dCcD_GObjInf>(hit)->mAtType);
+        u32 type = incoming;
         if (type == 0x100000 || type == 0x800000) { // AT_TYPE_LIGHT_ARROW / AT_TYPE_LIGHT
             at<bpw_class>(a)->mHitType = type == 0x100000 ? 0xB : 0xA;
             if (s16(at<bpw_class>(a)->mBodyAction) != ACTION_DAMAGE) {
@@ -1707,6 +1734,32 @@ void kankyou_hendou(bpw_class *i_this) {
         BpwHD_dKy_custom_colset(col, base, sub(1.f, v));
 }
 
+static void bpwSpawnCurse(u32 a,u32 player) {
+    struct SVec {
+        be<u16> x, y, z;
+    };
+    Local<SVec> ang;
+    ang->x = u16(at<bpw_class>(a)->actor.shape_angle.x);
+    ang->y = u16(at<bpw_class>(a)->actor.shape_angle.y);
+    ang->z = u16(at<bpw_class>(a)->actor.shape_angle.z);
+    s32 camId = s8(at<dComIfG_inf_c>(BpwHD_getGameInfo())->play.mPlayerInfo[0].mCameraID);
+    u32 play = BpwHD_getGameInfo();
+    u32 camera =
+        u32(at<dComIfG_camera_info_class>(ea(&at<dComIfG_inf_c>(play)->play.mCameraInfo[0]) +
+                                          camId * sizeof(dComIfG_camera_info_class))
+                ->mpCamera);
+    at<bpw_class>(a)->mFire1DousaPos.x = f32(at<daPy_py_c>(player)->mHeadTopPos.x);
+    at<bpw_class>(a)->mFire1DousaPos.z = f32(at<daPy_py_c>(player)->mHeadTopPos.z);
+    at<bpw_class>(a)->mFire1DousaPos.y =
+        f32(at<daPy_py_c>(player)->mHeadTopPos.y); // mFire1DousaPos = getHeadTopPos()
+    play = BpwHD_getGameInfo();
+    BpwHD_dPa_control_c_set(u32(at<dComIfG_inf_c>(play)->play.mParticle.v), 0, 0x27B,
+                            ea(&at<bpw_class>(a)->mFire1DousaPos), 0, 0, 0xFF, 0, -1, 0, 0, 0);
+    ang->y = u16(at<BpwCameraHD>(camera)->mAngleY); // fopCamM_GetAngleY
+    BpwHD_fopAcM_create(0xD3, 3, ea(&at<bpw_class>(a)->mFire1DousaPos),
+                        (s32)s8(at<bpw_class>(a)->actor.current.roomNo), ang.get(), 0, -1, 0);
+}
+
 /* 020D2058 */
 void noroi_check(bpw_class *i_this) {
     u32 a = ea(i_this);
@@ -1754,30 +1807,8 @@ void noroi_check(bpw_class *i_this) {
     BpwHD_dCcD_GObjInf_ClrTgHit(ea(&at<bpw_class>(a)->mBodyCoSph)); // mBodyCoSph.ClrTgHit()
     at<daPy_py_c>(player)->mNoResetFlg1 =
         u32(at<daPy_py_c>(player)->mNoResetFlg1) | 0x100; // onConfuse()
-    struct SVec {
-        be<u16> x, y, z;
-    };
-    Local<SVec> ang;
-    ang->x = u16(at<bpw_class>(a)->actor.shape_angle.x);
-    ang->y = u16(at<bpw_class>(a)->actor.shape_angle.y);
-    at<bpw_class>(a)->mSomeCountdownTimers[3] = 0x14;
-    ang->z = u16(at<bpw_class>(a)->actor.shape_angle.z);
-    s32 camId = s8(at<dComIfG_inf_c>(BpwHD_getGameInfo())->play.mPlayerInfo[0].mCameraID);
-    u32 play = BpwHD_getGameInfo();
-    u32 camera =
-        u32(at<dComIfG_camera_info_class>(ea(&at<dComIfG_inf_c>(play)->play.mCameraInfo[0]) +
-                                          camId * sizeof(dComIfG_camera_info_class))
-                ->mpCamera);
-    at<bpw_class>(a)->mFire1DousaPos.x = f32(at<daPy_py_c>(player)->mHeadTopPos.x);
-    at<bpw_class>(a)->mFire1DousaPos.z = f32(at<daPy_py_c>(player)->mHeadTopPos.z);
-    at<bpw_class>(a)->mFire1DousaPos.y =
-        f32(at<daPy_py_c>(player)->mHeadTopPos.y); // mFire1DousaPos = getHeadTopPos()
-    play = BpwHD_getGameInfo();
-    BpwHD_dPa_control_c_set(u32(at<dComIfG_inf_c>(play)->play.mParticle.v), 0, 0x27B,
-                            ea(&at<bpw_class>(a)->mFire1DousaPos), 0, 0, 0xFF, 0, -1, 0, 0, 0);
-    ang->y = u16(at<BpwCameraHD>(camera)->mAngleY); // fopCamM_GetAngleY
-    BpwHD_fopAcM_create(0xD3, 3, ea(&at<bpw_class>(a)->mFire1DousaPos),
-                        (s32)s8(at<bpw_class>(a)->actor.current.roomNo), ang.get(), 0, -1, 0);
+    i_this->mSomeCountdownTimers[3]=0x14;
+    if (!sandStep::middle()) bpwSpawnCurse(a,player);
 }
 
 /* 020D22B8 */
@@ -2086,6 +2117,67 @@ s32 kantera_pos_search(bpw_class *i_this) {
     return 0;
 }
 
+// Called once at the physical threshold or by the original solid branch.
+static void bpwSolid(bpw_class* i_this) {
+    const u32 a=ea(i_this);
+    se_start(a, 0x5961, 0);
+    s16 t = s16(at<bpw_class>(a)->mAttWaitTimer);
+    at<bpw_class>(a)->mSomeCountdownTimers[0] = 0x12;
+    at<bpw_class>(a)->mIsLightFrozen = 1;
+    if ((u32)(s32)t <= 2)
+        at<bpw_class>(a)->mAttWaitTimer = 3;
+    const u32 model=at<mDoExt_McaMorf>(i_this->mpMorf)->mpModel.v;
+    brk_init(a,&bpw_class::mpLightFreezeBrkAnm,model,0x1000B078,dRes_INDEX_BPW_BRK_HIRARU1_e); // HIRARU1
+    anm_init(i_this, dRes_INDEX_BPW_BCK_DOSUN1_e, 0.f, 0, 0.f, -1);            // DOSUN1
+    at<bpw_class>(a)->mBodyAtSph.mObjAt.mSPrm =
+        u32(at<bpw_class>(a)->mBodyAtSph.mObjAt.mSPrm) & ~1u; // mBodyAtSph.ClrAtSet()
+    at<bpw_class>(a)->mActionState = (s16)(s16(at<bpw_class>(a)->mActionState) + 1);
+    at<bpw_class>(a)->mCoSphOffsetY = 50.f; // mCoSphOffsetY
+}
+
+// A stamped Move can contain a reflected contact even when another
+// attack owns the one native target slot. Arrows have instant priority.
+static bool bpwLightTurn(bpw_class* p) {
+    auto& a=p->actor;
+    if (p->mIsLightFrozen && p->mBodyAction==3 && p->mActionState==0x52) {
+        auto& wait=p->mSomeCountdownTimers[0];
+        const bool waiting=wait!=0;
+        sandStep::Timer::tick(a.mBsPcId,wait,sandStep::middle());
+        if (waiting && !wait && sandStep::middle()) a.gravity=-2.f;
+        return false;
+    }
+    const u32 part=ea(&p->mBodyCoSph);
+    const bool hit=p->mAlpha && (p->mBodyCoSph.mObjTg.mRPrm&1) &&
+                   BpwHD_dCcD_GObjInf_ChkTgHit(part);
+    const u32 object=hit ? BpwHD_dCcD_GObjInf_GetTgHitObj(part) : 0;
+    const u32 kind=object ? u32(at<dCcD_GObjInf>(object)->mAtType) : 0;
+    if (p->mIsLightFrozen) {
+        if (!object || p->mActionState!=0x53) return false;
+        body_atari_check(p);
+        BpwHD_dCcD_GObjInf_ClrTgHit(part);
+        return true;
+    }
+    if (kind==0x100000) {
+        body_atari_check(p);
+        BpwHD_dCcD_GObjInf_ClrTgHit(part);
+        p->mBodyAtSph.mObjAt.mSPrm &= ~1u;
+    } else {
+        if (kind==0x800000) BpwHD_dCcD_GObjInf_ClrTgHit(part);
+        if (!fork60::jalhalla::exposure(p)) return false;
+    }
+    a.speed.set(0,0,0);
+    a.gravity=0;
+    a.speedF=0;
+    p->mTargetSpeed=0;
+    if (p->mActionState==0x51 && (p->mAlpha>=255 || kind==0x100000)) {
+        p->mAlpha=255;
+        p->mAlphaWavePhase=0;
+        bpwSolid(p);
+        sandStep::Timer::started(a.mBsPcId,p->mSomeCountdownTimers[0]);
+    }
+    return true;
+}
+
 /* inlines wall_HIT_check. HD: mSmokeCb[0].remove() -> end(); smoke via dPa set (group 2) */
 /* 020D72BC */
 void action_damage(bpw_class *i_this) {
@@ -2132,7 +2224,8 @@ void action_damage(bpw_class *i_this) {
         at<bpw_class>(a)->mEyeHeight = 300.f;
         fire_and_emitter_clear(i_this);
         at<bpw_class>(a)->mAlphaWavePhase = 0;
-        at<bpw_class>(a)->mAlpha = 200;
+        if (!fork60::beam::split() || i_this->mHitType!=10)
+            at<bpw_class>(a)->mAlpha = 200;
         at<bpw_class>(a)->mTargetSpeed = 0.f;
         at<bpw_class>(a)->actor.speedF = 0.f;
         at<bpw_class>(a)->mBaseAlpha = 200;
@@ -2152,12 +2245,13 @@ void action_damage(bpw_class *i_this) {
         u8 hit = u8(at<bpw_class>(a)->mHitType);
         bool solid = false;
         if (hit == 0xB) {
-            se_start(a, 0x5961, 0); // JA_SE_CM_BPW_SOLID_END
+            if (!fork60::beam::split()) se_start(a, 0x5961, 0); // bpwSolid also emits SOLID_END
             at<bpw_class>(a)->mAlpha = 0xFF;
             at<bpw_class>(a)->mAlphaWavePhase = 0;
             solid = true;
         } else if (hit == 0xA) {
-            at<bpw_class>(a)->mAlpha = (s16)(s16(at<bpw_class>(a)->mAlpha) + 1);
+            if (!fork60::beam::split())
+                at<bpw_class>(a)->mAlpha = (s16)(s16(at<bpw_class>(a)->mAlpha) + 1);
             se_start(a, 0x5160, 0); // JA_SE_CM_BPW_BECOME_SOLID
             if (s16(at<bpw_class>(a)->mSomeCountdownTimers[9]) == 0) {
                 mons_se(a, 0x4963, 0, true); // JA_SE_CV_BPW_LIGHT_DAMAGE
@@ -2175,18 +2269,7 @@ void action_damage(bpw_class *i_this) {
             solid = true;
         }
         if (solid) {
-            se_start(a, 0x5961, 0);
-            s16 t = s16(at<bpw_class>(a)->mAttWaitTimer);
-            at<bpw_class>(a)->mSomeCountdownTimers[0] = 0x12;
-            at<bpw_class>(a)->mIsLightFrozen = 1;
-            if ((u32)(s32)t <= 2)
-                at<bpw_class>(a)->mAttWaitTimer = 3;
-            initBrk(&bpw_class::mpLightFreezeBrkAnm, dRes_INDEX_BPW_BRK_HIRARU1_e, 0); // HIRARU1
-            anm_init(i_this, dRes_INDEX_BPW_BCK_DOSUN1_e, 0.f, 0, 0.f, -1);            // DOSUN1
-            at<bpw_class>(a)->mBodyAtSph.mObjAt.mSPrm =
-                u32(at<bpw_class>(a)->mBodyAtSph.mObjAt.mSPrm) & ~1u; // mBodyAtSph.ClrAtSet()
-            at<bpw_class>(a)->mActionState = (s16)(s16(at<bpw_class>(a)->mActionState) + 1);
-            at<bpw_class>(a)->mCoSphOffsetY = 50.f; // mCoSphOffsetY
+            bpwSolid(i_this);
             speed_tail();
             return;
         }
@@ -2601,10 +2684,16 @@ void action_bunri_dousa(bpw_class *i_this) {
     }
         /* fallthrough */
     case 0x70:
-        for (s32 i = 0; i < s8(at<bpw_class>(a)->actor.health); i++) {
-            u32 p = poe(i);
-            if (p && s8(at<fopAc_ac_c>(p)->health) > 0)
-                at<fopAc_ac_c>(p)->health = 0x14;
+        if (fork60::jalhalla::splitMode()) {
+            fork60::jalhalla::eachSurvivor(i_this,search_by_id,[](pw_class* p) {
+                p->health=0x14;
+            });
+        } else {
+            for (s32 i = 0; i < s8(at<bpw_class>(a)->actor.health); i++) {
+                u32 p = poe(i);
+                if (p && s8(at<fopAc_ac_c>(p)->health) > 0)
+                    at<fopAc_ac_c>(p)->health = 0x14;
+            }
         }
         at<bpw_class>(a)->mAlpha = 0;
         inc_state(a);
@@ -2656,10 +2745,16 @@ void action_bunri_dousa(bpw_class *i_this) {
             at<bpw_class>(a)->actor.scale.z = 1.f;
             set_timer(5, (s16)(s16(BpwHio(21).mShort[2]) + 10));
             set_timer(1, 300);
-            for (s32 i = 0; i < s8(at<bpw_class>(a)->actor.health); i++) {
-                u32 p = poe(i);
-                if (p)
-                    at<fopAc_ac_c>(p)->actor_status = u32(at<fopAc_ac_c>(p)->actor_status) | 0x4000;
+            if (fork60::jalhalla::splitMode()) {
+                fork60::jalhalla::eachSurvivor(i_this,search_by_id,[](pw_class* p) {
+                    p->actor_status |= 0x4000;
+                });
+            } else {
+                for (s32 i = 0; i < s8(at<bpw_class>(a)->actor.health); i++) {
+                    u32 p = poe(i);
+                    if (p)
+                        at<fopAc_ac_c>(p)->actor_status = u32(at<fopAc_ac_c>(p)->actor_status) | 0x4000;
+                }
             }
         }
         if (u32(at<bpw_class>(a)->mBckFileIdx) == 9) {
@@ -3665,8 +3760,8 @@ void kantera_calc(bpw_class *i_this) {
 /* : body_execute (matcher: action_karada_taore). Inlines action_dousa, action_kougeki,
  * action_karada_taore, gouen_maai_sub, wall checks. HD: the curse/flying sounds go through the
  * out-of-line fopAcM_seStart . */
-/* 020DC704 */
-void body_execute(bpw_class *i_this) {
+// The ABI entry point below runs this with no paired clip.
+static void bpwBody(bpw_class *i_this, sandStep::Clip* clip) {
     u32 a = ea(i_this);
     Local<BpwVecHD> c;
     c->x = f32(at<bpw_class>(a)->mCoSphCenter.x);
@@ -3724,7 +3819,9 @@ void body_execute(bpw_class *i_this) {
                                     (s32)s16(at<bpw_class>(a)->actor.current.angle.y), 1,
                                     (s32)s16(at<bpw_class>(a)->mTurnStep));
     }
-    BpwHD_mDoExt_McaMorf_play(u32(at<bpw_class>(a)->mpMorf), 0, 0, 0);
+    auto play=[&] { BpwHD_mDoExt_McaMorf_play(u32(at<bpw_class>(a)->mpMorf),0,0,0); };
+    if (clip) clip->play(i_this->mpMorf,play);
+    else play();
     if (u8(at<bpw_class>(a)->mIsLightFrozen))
         BpwHD_mDoExt_baseAnm_play(u32(at<bpw_class>(a)->mpLightFreezeBrkAnm));
     else if (u8(at<bpw_class>(a)->mIsLightStunned))
@@ -3776,16 +3873,282 @@ void body_execute(bpw_class *i_this) {
     body_atari_check(i_this);
 }
 
+/* 020DC704 */
+void body_execute(bpw_class *i_this) { bpwBody(i_this,nullptr); }
+
+static void bpwHammer(u32 a) {
+    BpwHD_dCcD_GStts_Move(ea(&at<bpw_class>(a)->mStts.__vtbl_gstts));
+    if (BpwHD_dCcD_GObjInf_ChkTgHit(ea(&at<bpw_class>(a)->mKanteraCoSph))) {
+        u32 pl = player_actor();
+        u32 hit = BpwHD_dCcD_GObjInf_GetTgHitObj(ea(&at<bpw_class>(a)->mKanteraCoSph));
+        if (hit &&
+            u32(at<dCcD_GObjInf>(hit)->mAtType) == 0x10000) { // AT_TYPE_SKULL_HAMMER
+            at<bpw_class>(a)->actor.speedF = 60.f;
+            at<bpw_class>(a)->actor.current.angle.y =
+                s16(at<fopAc_ac_c>(pl)->shape_angle.y);
+            at<bpw_class>(a)->mHitType = 8;
+            if (u8(at<BpwPlayerCutHD>(pl)->mCutType) == 0x11) {
+                at<bpw_class>(a)->mHitType = 9;
+                at<bpw_class>(a)->actor.current.angle.y =
+                    (s16)(s16(at<fopAc_ac_c>(pl)->shape_angle.y) - 0x4000);
+            }
+            se_start_e(a, 0x2855, 0x42); // JA_SE_LK_HAMMER_HIT
+            at<bpw_class>(a)->mKanteraDousaRot.x = 0;
+            at<bpw_class>(a)->mKanteraDousaRot.y = 0;
+            at<bpw_class>(a)->mPoeMerged = 0x2000;
+            at<bpw_class>(a)->mActionState = 4;
+            at<bpw_class>(a)->mKanteraDousaRot.z = 0;
+        }
+    }
+}
+
+// The boss action owns the fire direction and reversal. Resolve the
+// current clipped ray at the moving lantern before posting the attack.
+struct BpwStep : sandStep::Motion {
+    sandStep::Operand<cXyz> flame;
+    bool jet=false, curse=false, stopped=false, wall=false;
+};
+
+// Read the last Move before resubmitting the physical parts.
+static bool bpwResponse(bpw_class* p,BpwStep& step) {
+    auto& a=p->actor;
+    const int st=p->mActionState, act=p->mBodyAction;
+    if (p->mType==0) {
+        if (sandStep::middle()) {
+            sandStep::Timer::tick(a.mBsPcId,p->mSomeCountdownTimers[3],true);
+            if ((p->mBodyAtSph.mObjAt.mRPrm&1) && !p->mSomeCountdownTimers[3] &&
+                (act==2 || (act==0 && (st==5 || st==6) && (!p->mBattlePhase || p->mIsCurseDash)))) {
+                noroi_check(p);
+                if (p->mSomeCountdownTimers[3]==20) {
+                    step.curse=true;
+                    sandStep::Timer::started(a.mBsPcId,p->mSomeCountdownTimers[3]);
+                    p->mBodyAtSph.ClrAtHit();
+                }
+            }
+        } else if (step.curse) bpwSpawnCurse(ea(p),player_actor());
+        if (!bpwLightTurn(p)) return false;
+        // A newly stopped body owns the current pose. Never reapply
+        // the pre-contact velocity even if the sampled speed was zero.
+        if (!p->mIsLightFrozen || p->mActionState==0x52) step.stopped=true;
+        return true;
+    } else if (p->mType==1 && act==0 && st!=4 && !p->mReturnToParent) {
+        const u32 part=ea(&p->mKanteraCoSph);
+        if ((p->mKanteraCoSph.mObjTg.mRPrm&1) && BpwHD_dCcD_GObjInf_ChkTgHit(part)) {
+            const u32 hit=BpwHD_dCcD_GObjInf_GetTgHitObj(part);
+            if (hit && at<dCcD_GObjInf>(hit)->mAtType==0x10000) {
+                bpwHammer(ea(p));
+                BpwHD_dCcD_GObjInf_ClrTgHit(part);
+                return true;
+            }
+        }
+    } else if (p->mType==2) {
+        auto& ball=p->mDamageBallCoSph;
+        const bool hit=(ball.mObjAt.mRPrm&1) && BpwHD_dCcD_GObjInf_ChkAtHit(ea(&ball));
+        if (act==0 && hit) {
+            if (BpwHD_dCcD_GAtTgCoCommonBase_GetAc(ea(&ball.mGObjAt))==player_actor())
+                GOUEN_FIRE_HIT=1;
+            ball.ClrAtHit();
+        } else if (act==1 && st==0x15 && (hit || (p->mAcch.m_flags&0x30))) {
+            // Preserve the terrain flags and attacker until the native
+            // floor-first effect branch consumes the winning contact.
+            a.speed.set(0,0,0);
+            a.gravity=0;
+            a.speedF=0;
+            step.stopped=true;
+            return true;
+        }
+    }
+    return false;
+}
+static void bpwHalfJet(bpw_class* p, BpwStep& step) {
+    auto& a=p->actor;
+    step.jet=true;
+    step.flame.begin(p->mFlameBallPos);
+    Local<dBgS_LinChk> line;
+    linchk_ct(ea(line.get()));
+    Local<BpwVecHD> v, end;
+    v->x=0; v->y=0; v->z=1000;
+    const s16 phase=s16(p->mPoeCount)+(s16(BpwHio(6).mShort[0])+1500)/2;
+    const s16 yaw=s16(a.shape_angle.y)+s16(ftoi(Bpw_sin(u16(phase))*
+        (s16(BpwHio(6).mShort[2])+2000.f)*.5f));
+    BpwHD_mDoMtx_YrotS_2(u32(l_calcMtx),yaw);
+    BpwHD_mDoMtx_XrotM_2(u32(l_calcMtx),s16(a.shape_angle.x));
+    BpwHD_MtxPosition(v.get(),ea(end.get()));
+    BpwHD_PSVECAdd_2(ea(end.get()),ea(&a.current.pos),ea(end.get()));
+    BpwHD_dBgS_LinChk_Set(line.get(),ea(&a.current.pos),ea(end.get()),ea(p));
+    if (BpwHD_cBgS_LineCross(ea(&at<dComIfG_inf_c>(BpwHD_getGameInfo())->play.mBgS),line.get())) {
+        end->x=line->mLin.mEnd.x; end->y=line->mLin.mEnd.y; end->z=line->mLin.mEnd.z;
+    }
+    auto chase=[&](auto& x,float from,float to) {
+        const float d=__builtin_fabsf(to-from)*.15f;
+        const float delta=(p->mPoeMerged ? from : to)-float(x);
+        x=float(x)+(delta>d ? d : delta < -d ? -d : delta);
+    };
+    chase(p->mFlameBallPos.x,a.current.pos.x,end->x);
+    chase(p->mFlameBallPos.y,a.current.pos.y,end->y);
+    chase(p->mFlameBallPos.z,a.current.pos.z,end->z);
+    linchk_dt(ea(line.get()));
+    step.flame.end(p->mFlameBallPos);
+}
+
+static void bpwHalf(bpw_class* p,BpwStep& step) {
+    auto& a=p->actor;
+    const int type=p->mType, act=p->mBodyAction, st=p->mActionState;
+    step.begin(a);
+    const bool body=type==0;
+    if (body) bpwWindHalf(p);
+    const bool flying=!step.stopped && type==2 && act==1 && st==0x15;
+    const bool carry=body && (a.actor_status&0x2000);
+    // A thrown wall result belongs to action_damage until it has read
+    // the actual triangle and distinguished spikes from an ordinary wall.
+    step.wall=body && act==3 && st==0x55 && (p->mAcchCir.m_flags&2);
+    float speed=a.speedF;
+    s16 heading=a.current.angle.y;
+    if (body && !p->mIsThrown && !carry && !step.wall) {
+        if ((act==0 && st==5) || (act==1 && (st==0x15 || st==0x3d))) maai_sub(p);
+        if (act==1 && st==0x35) gouen_maai_sub(ea(p));
+        const s16 target=act==1 || (act==0 && st!=6 && (st<10 || st>13))
+            ? BpwHD_fopAcM_searchActorAngleY(ea(p),player_actor()) : s16(p->mTargetAngleY);
+        const float dt=t60_set_dt(1.f);
+        BpwHD_cLib_addCalcAngleS2_3(ea(&a.current.angle.y),target,1,s16(p->mTurnStep));
+        const s16 full=a.current.angle.y;
+        a.current.angle.y=sandStep::halfTurn(heading,full);
+        heading=full;
+        t60_set_dt(dt);
+        BpwHD_cLib_addCalcAngleS2_3(ea(&a.shape_angle.y),full,1,s16(p->mTurnStep));
+    }
+    if (body) {
+        const float target=act==1 ? 0.f : float(p->mTargetSpeed);
+        const float limit=act==0 ? float(p->mSpeedStep) : 1.f;
+        if (act!=2) speed+=__builtin_fmaxf(-limit,__builtin_fminf(limit,target-speed));
+        if ((act==1 || (act==0 && (st<10 || st>13))) && p->mAcch.m_ground_h!=-1.e9f)
+            a.current.pos.y=fmadds(Bpw_sin(u16(s16(p->mFloatPhase)+350)),30.f,
+                                  float(p->mAcch.m_ground_h)+30.f);
+        if (act==3 && st==0x55) {
+            if (!s16(BpwHio(8).mShort[3])) a.shape_angle.x+=0x800;
+        } else if (act==3 && (st==101 || st==0x5b)) {
+            if (st==101) a.shape_angle.y+=0xa80;
+            BpwHD_cLib_addCalcAngleS2_3(ea(&a.shape_angle.x),0,10,0x2000);
+        } else if (act==3 && (st==100 || st==0x5a)) {
+            speed=st==100 ? 5.f : float(BpwHio(12).mFloat[6])+20.f;
+            a.speed.y=st==100 ? 70.f : float(BpwHio(12).mFloat[4])+30.f;
+            a.gravity=st==100 ? -3.f : -(float(BpwHio(12).mFloat[5])+3.f);
+        }
+    }
+    if (type==1 && (st==4 || st==5)) {
+        speed=__builtin_fmaxf(0.f,speed-3.f);
+        if (st==5) {
+            u32 parent=search_by_id(p->mParentId);
+            if (parent) heading=BpwHD_fopAcM_searchActorAngleY(ea(p),parent);
+        } else a.shape_angle.y+=s16(p->mPoeMerged)/2;
+    }
+    if (flying) BpwHD_cLib_addCalcAngleS2_3(ea(&a.shape_angle.x),0x4000,1,3000);
+    if (!carry && !step.wall && (body || (type==1 && st>=3) || flying)) {
+        Local<BpwVecHD> v,out;
+        v->x=0; v->y=0; v->z=speed;
+        BpwHD_mDoMtx_YrotS_2(u32(l_calcMtx),heading);
+        BpwHD_MtxPosition_2(v.get(),out.get());
+        step.move(a,out->x,out->z);
+        const float x=a.current.pos.x,y=a.current.pos.y,z=a.current.pos.z;
+        BG_check(p);
+        step.contact=x!=a.current.pos.x || y!=a.current.pos.y || z!=a.current.pos.z ||
+                     (p->mAcch.m_flags & 0x30);
+        if (flying && (p->mAcch.m_flags&0x30)) {
+            step.stopped=true;
+            a.speed.set(0,0,0);
+            a.speedF=0;
+            a.gravity=0;
+        }
+    }
+    if (type==3 && st==2) {
+        auto& h=at<daPy_py_c>(player_actor())->mHeadTopPos;
+        a.current.pos.set(h.x,float(h.y)+100.f+Bpw_sin(u16(s16(p->mFloatPhase)+350))*30.f,h.z);
+        a.shape_angle.y+=500;
+    }
+    if (body || type==3) {
+        step.clip.open(p->mpMorf);
+        BpwHD_mDoExt_McaMorf_play(p->mpMorf,0,0,0);
+    }
+    if (type==1) kantera_draw_SUB(p);
+    else draw_SUB(p);
+    if (body) {
+        const u32 lamp=search_by_id(p->mKanteraId);
+        auto* k=lamp ? at<bpw_class>(lamp) : nullptr;
+        if (k && p->mAttWaitTimer!=4 && k->mActionState==1) {
+            k->actor.current.pos.copy(p->mChildActorPos);
+            kantera_draw_SUB(k);
+        }
+        if (act==1 && k && u32(p->mFireId)!=0xffffffffu) {
+            u32 f=search_by_id(p->mFireId);
+            if (f && at<bpw_class>(f)->mType==2 && at<bpw_class>(f)->mBodyAction==0) {
+                auto& jet=at<bpw_class>(f)->actor;
+                jet.current.pos.copy(k->mCoSphCenter);
+                jet.shape_angle.y=a.shape_angle.y;
+                auto& target=at<fopAc_ac_c>(player_actor())->current.pos;
+                float dx=target.x-jet.current.pos.x,dz=target.z-jet.current.pos.z;
+                jet.shape_angle.x=-BpwHD_cM_atan2s(target.y-jet.current.pos.y,
+                    BpwHD_sqrtf(fmadds(dx,dx,dz*dz)));
+            }
+        }
+        a.eyePos.copy(a.current.pos);
+        a.eyePos.y+=p->mEyeHeight;
+        a.attention_info.position.copy(a.eyePos);
+        a.attention_info.position.y+=float(p->mEyeHeight)+100.f;
+        auto set=[](auto* sphere) {
+            BpwHD_cCcS_Set(ea(&at<dComIfG_inf_c>(BpwHD_getGameInfo())->play.mCcS),ea(sphere));
+        };
+        p->mBodyCoSph.mSph.mCenter.copy(p->mCoSphCenter);
+        p->mBodyAtSph.mSph.mCenter.copy(p->mAtSphCenter);
+        const bool light=fork60::jalhalla::eligible(p);
+        if (light) fork60::beam::mark(ea(&p->mBodyCoSph)+fork60::jalhalla::sample,a.mBsPcId);
+        if (!sandStep::pending(p->mBodyCoSph)) set(&p->mBodyCoSph);
+        else if (light) fork60::beam::probe(p->mBodyCoSph,a.mBsPcId,set);
+        sandStep::submit(p->mBodyAtSph,set);
+    } else if (type==1) {
+        a.eyePos.copy(p->mCoSphCenter);
+        a.eyePos.y+=50.f;
+        a.attention_info.position.copy(a.eyePos);
+        if (!sandStep::pending(p->mKanteraCoSph))
+            ccs_set(ea(p),ea(&p->mKanteraCoSph),ea(&p->mCoSphCenter),nullptr);
+    } else if (type==2 && !step.stopped && ((act==0 && st==11) || flying || st==0x16)) {
+        if (act==0) bpwHalfJet(p,step);
+        if (!sandStep::pending(p->mDamageBallCoSph))
+            ccs_set(ea(p),ea(&p->mDamageBallCoSph),act==0 ? ea(&p->mFlameBallPos) :
+                    ea(&a.current.pos),&p->mDamageBallRadius);
+    }
+    step.end(a);
+}
+
 /* : inlines kantera_execute (+ action_kantera_dousa, kantera_atari_check),
  * damage_ball_execute (+ action_b_fire_1/2_dousa), torituki_execute, vib_mode_check.
  * HD: the damage-ball light is refreshed in every fire-2 state; dPa callbacks end() instead of
  * remove(); SearchByID skips invalid ids. */
 /* 020D3464 */
 BOOL daBPW_Execute(bpw_class *i_this) {
+    if (sandStep::pair() && t60::tick30())
+        fork60::jalhalla::resolvePoes(i_this,search_by_id);
+    if (!i_this->mType) fork60::skull::arena();
+    BpwStep* physical=nullptr;
+    if (!i_this->mType) sandStep::encounter();
+    if (sandStep::pair() && (i_this->mType!=0 || i_this->mBodyAction<=3)) {
+        physical=sandStep::Pair::take<BpwStep>(&i_this->actor);
+        if (physical) {
+            if (bpwResponse(i_this,*physical)) physical->contact=true;
+        } else if (!i_this->mType) bpwLightTurn(i_this);
+        if (sandStep::middle()) {
+            bpwHalf(i_this,*physical);
+            return TRUE;
+        }
+        if (physical) {
+            if (!physical->stopped) physical->resume(i_this->actor);
+            else physical->moved=false;
+            if (physical->jet) physical->flame.resume(i_this->mFlameBallPos);
+            physical->clip.decision(i_this->mpMorf);
+        }
+    }
     /* true60: the whole frame on the tick30 step (the whole-frame form rule; end at the return) */
     t60w::Guard<bpw_class> t60g(i_this, bpw_t60::ops());
-    if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
-        return TRUE;
+    if (t60g.skip) return TRUE;
     u32 a = ea(i_this);
     if (u8(*at<be<u8>>(ea(&at<dComIfG_inf_c>(BpwHD_getGameInfo())->play.mCurStage.mName[0]))) ==
         0x58)
@@ -3796,14 +4159,20 @@ BOOL daBPW_Execute(bpw_class *i_this) {
             at<bpw_class>(a)->mBlureRate = (s16)(b - 2);
     }
     for (u32 i = 0; i < 10; i++) {
+        // bpwLightTurn owns the freeze delay on both physical turns.
+        if (i==0 && fork60::beam::split() && !i_this->mType && i_this->mIsLightFrozen &&
+            i_this->mBodyAction==3 && i_this->mActionState==0x52) continue;
         s16 t = s16(at<bpw_class>(a)->mSomeCountdownTimers[i]);
-        if (t != 0)
+        if (i==3 && !i_this->mType && physical)
+            sandStep::Timer::tick(i_this->actor.mBsPcId,i_this->mSomeCountdownTimers[3],false);
+        else if (t != 0)
             at<bpw_class>(a)->mSomeCountdownTimers[i] = (s16)(t - 1);
     }
     Local<BpwVecHD> spd, spdOut, cen;
     switch (u8(at<bpw_class>(a)->mType)) {
     case 0:
-        body_execute(i_this);
+        if (physical) bpwBody(i_this,&physical->clip);
+        else body_execute(i_this);
         light_on_off(i_this);
         break;
     case 1: { /* kantera_execute */
@@ -3910,29 +4279,7 @@ BOOL daBPW_Execute(bpw_class *i_this) {
                 st = 5;
             }
             if (st != 4) { /* kantera_atari_check */
-                BpwHD_dCcD_GStts_Move(ea(&at<bpw_class>(a)->mStts.__vtbl_gstts));
-                if (BpwHD_dCcD_GObjInf_ChkTgHit(ea(&at<bpw_class>(a)->mKanteraCoSph))) {
-                    u32 pl = player_actor();
-                    u32 hit = BpwHD_dCcD_GObjInf_GetTgHitObj(ea(&at<bpw_class>(a)->mKanteraCoSph));
-                    if (hit &&
-                        u32(at<dCcD_GObjInf>(hit)->mAtType) == 0x10000) { // AT_TYPE_SKULL_HAMMER
-                        at<bpw_class>(a)->actor.speedF = 60.f;
-                        at<bpw_class>(a)->actor.current.angle.y =
-                            s16(at<fopAc_ac_c>(pl)->shape_angle.y);
-                        at<bpw_class>(a)->mHitType = 8;
-                        if (u8(at<BpwPlayerCutHD>(pl)->mCutType) == 0x11) {
-                            at<bpw_class>(a)->mHitType = 9;
-                            at<bpw_class>(a)->actor.current.angle.y =
-                                (s16)(s16(at<fopAc_ac_c>(pl)->shape_angle.y) - 0x4000);
-                        }
-                        se_start_e(a, 0x2855, 0x42); // JA_SE_LK_HAMMER_HIT
-                        at<bpw_class>(a)->mKanteraDousaRot.x = 0;
-                        at<bpw_class>(a)->mKanteraDousaRot.y = 0;
-                        at<bpw_class>(a)->mPoeMerged = 0x2000;
-                        at<bpw_class>(a)->mActionState = 4;
-                        at<bpw_class>(a)->mKanteraDousaRot.z = 0;
-                    }
-                }
+                bpwHammer(a);
             }
         }
         ccs_set(a, ea(&at<bpw_class>(a)->mKanteraCoSph), ea(c.get()), nullptr);
@@ -4129,8 +4476,10 @@ BOOL daBPW_Execute(bpw_class *i_this) {
             Bpw_copyWord(&cen.get()->x, &at<bpw_class>(a)->mFlameBallPos.x);
             Bpw_copyWord(&cen.get()->y, &at<bpw_class>(a)->mFlameBallPos.y);
             Bpw_copyWord(&cen.get()->z, &at<bpw_class>(a)->mFlameBallPos.z);
+            if (!physical || i_this->mActionState!=0x17) {
             ccs_set(a, ea(&at<bpw_class>(a)->mDamageBallCoSph), ea(cen.get()),
                     &at<bpw_class>(a)->mDamageBallRadius);
+            }
         } else if (act == 1) { /* action_b_fire_2_dousa */
             u32 pl = player_actor();
             struct SVec {
@@ -4361,7 +4710,10 @@ BOOL daBPW_Execute(bpw_class *i_this) {
             break;
         }
         }
-        BpwHD_mDoExt_McaMorf_play(u32(at<bpw_class>(a)->mpMorf), 0, 0, 0);
+        if (physical) physical->clip.play(i_this->mpMorf,[&] {
+            BpwHD_mDoExt_McaMorf_play(i_this->mpMorf,0,0,0);
+        });
+        else BpwHD_mDoExt_McaMorf_play(u32(at<bpw_class>(a)->mpMorf), 0, 0, 0);
         BpwHD_cLib_addCalcAngleS2(ea(&at<bpw_class>(a)->mAlpha), 0xFF, 1, 10);
         if (s16(at<bpw_class>(a)->mActionState) == 2) {
             f32 hx = f32(at<daPy_py_c>(pl0)->mHeadTopPos.x),
@@ -4393,18 +4745,31 @@ BOOL daBPW_Execute(bpw_class *i_this) {
         at<bpw_class>(a)->actor.speed.y = -100.f;
     switch (u8(at<bpw_class>(a)->mType)) {
     case 0:
-        BpwHD_fopAcM_posMove(a, (u32(at<bpw_class>(a)->mBodyCoSph.mObjCo.mSPrm) & 1)
+        sandStep::Motion::finish(physical,i_this->actor,[&] {
+            BpwHD_fopAcM_posMove(a, (u32(at<bpw_class>(a)->mBodyCoSph.mObjCo.mSPrm) & 1)
                                     ? ea(&at<bpw_class>(a)->mStts)
                                     : 0u); // fopAcM_posMove(ChkCoSet ? GetCCMoveP : NULL)
-        BG_check(i_this);
+        });
+        if (physical) BG_check(i_this);
+        else fork60::jalhalla::flight(i_this, add(f32(BpwHio(10).mFloat[5]), 1800.f),
+            [](auto* check) {
+                BpwHD_dBgS_Acch_CrrPos(ea(check), BpwHD_getGameInfo() + 0x12A0);
+            }, [i_this] { BG_check(i_this); });
         draw_SUB(i_this);
+        if (physical) {
+            i_this->mBodyCoSph.mSph.mCenter.copy(i_this->mCoSphCenter);
+            i_this->mBodyAtSph.mSph.mCenter.copy(i_this->mAtSphCenter);
+        }
         break;
     case 1: {
         if (s16(at<bpw_class>(a)->mActionState) != 1) {
-            BpwHD_fopAcM_posMove_2(a, ea(&at<bpw_class>(a)->mStts));
+            sandStep::Motion::finish(physical,i_this->actor,[&] {
+                BpwHD_fopAcM_posMove_2(a,ea(&i_this->mStts));
+            });
             BG_check(i_this);
         }
         kantera_draw_SUB(i_this);
+        if (physical) i_this->mKanteraCoSph.mSph.mCenter.copy(i_this->mCoSphCenter);
         if (u8(at<bpw_class>(a)->mKanteraHidden) != 0)
             break;
         u32 em = u32(at<bpw_class>(a)->mTorchCb.mpEmitter.v);
@@ -4448,8 +4813,10 @@ BOOL daBPW_Execute(bpw_class *i_this) {
         break;
     }
     case 2:
-        BpwHD_fopAcM_posMove(a, 0u);
+        sandStep::Motion::finish(physical,i_this->actor,[&] { BpwHD_fopAcM_posMove(a,0u); });
         BG_check(i_this);
+        if (physical && i_this->mBodyAction==1)
+            i_this->mDamageBallCoSph.mSph.mCenter.copy(i_this->actor.current.pos);
         draw_SUB(i_this);
         break;
     case 3:

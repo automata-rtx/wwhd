@@ -4,6 +4,7 @@
 #include "d/actor/d_a_player_contact_hybrid.h"
 #include "d/actor/d_a_player_posadd_t60.h"
 #include "d/actor/d_a_player_swimrise_t60.h"
+#include "d/fork_hit_clock.h"
 
 namespace hybridLink {
 static inline bool walking(s32 proc) {
@@ -125,19 +126,20 @@ inline Remainder remainder{};
 // first move so the last pair totals exactly 9.5, even if it caps early.
 struct Dive {
     const void* player;
-    u32 next;
+    u32 id, next;
     float y, velocity;
     double first;
 
     template<class L> void enter(L* p) {
         player = nullptr;
         if (split() && !t60::first_step())
-            *this = {p, t60_step_counter(), p->current.pos.y, p->speed.y, 0};
+            *this = {p, p->mBsPcId, fork60::hit_clock::stamp(), p->current.pos.y, p->speed.y, 0};
     }
     template<class L> void advance(L* p, bool own, float speed, float push, double& dy) {
         if (player != p) return;
         const float expected = velocity + 3 > 9.5f ? 9.5f : velocity + 3;
-        if (!own || next != t60_step_counter() || !split() || p->gravity != 0 ||
+        // A closing-half entry can span frozen pairs before the cap.
+        if (!own || !split() || id != p->mBsPcId || next != fork60::hit_clock::stamp() || p->gravity != 0 ||
             !(p->mModeFlg & 0x40000) || y != p->current.pos.y ||
             speed != expected || push != expected - velocity) {
             player = nullptr;

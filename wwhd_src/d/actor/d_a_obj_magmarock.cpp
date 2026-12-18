@@ -3,6 +3,7 @@
  * Every marked function retains its verified behavior.
  */
 #include "d/actor/d_a_obj_magmarock.h"
+#include "d/fork_hybrid.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
 using MagmarockWord = be<u32>;
 using MagmarockFloat = be<f32>;
@@ -315,7 +316,11 @@ void daObjMagmarock::Act_c::vanish_proc() {
 
 /* 0236D314 */
 static void daObjMagmarock_ride_call_back(u8 *bg, daObjMagmarock_c *self, u8 *rider) {
-    if (t60objw::cbSkip()) /* true60: a callback on each of the rider's steps: only the tick30 step's call counts */
+    if (!fork60::step()) return;
+    // The stay slab's fuse needs just one valid ride. Keep the native
+    // off-centre test, but leave tilt and the quaternion to the full tick.
+    const bool middle = fork60::enabled() && t60::steps() == 2 && !t60::tick30();
+    if (middle ? (self->mHasRider || !isProcess(gabi::ea(self), MAGMAROCK_STAY)) : t60objw::cbSkip())
         return;
     const f32 t60Prev = t60_set_dt(1.0f); /* true60: the counted call at dt 1, as plain calls (no scope object under the glue): A's once-a-frame eases (cLib) take the whole frame, not the rider's 1/N (kita cbBegin; half-ease audit, 2026-11-21) */
     u32 a = gabi::ea(self);
@@ -331,6 +336,11 @@ static void daObjMagmarock_ride_call_back(u8 *bg, daObjMagmarock_c *self, u8 *ri
     f32 magnitude = magmaVectorSquareMag(delta.get());
     magnitude = magmaSqrt(magnitude);
     if (magmaVectorNormalize(delta.get())) {
+        if (middle) {
+            self->mHasRider = 1;
+            t60_set_dt(t60Prev);
+            return;
+        }
         f32 displacement = (f32)gabi::at<daObjMagmarock_c>(a)->current.pos.y -
                            (f32)gabi::at<daObjMagmarock_c>(a)->home.pos.y;
         f32 rate = gabi::fmadds(4.0f, displacement * 0.001f, 2.0f);
@@ -719,6 +729,7 @@ static BOOL daObjMagmarock_Delete(daObjMagmarock_c *self) {
 
 /* 0236EAB0 */
 BOOL daObjMagmarock::Act_c::_execute() {
+    if (!fork60::step()) return 0;
     t60w::Guard<daObjMagmarock::Act_c> t60g(this, t60objw::Logic<daObjMagmarock::Act_c>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
     if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
         return 0;

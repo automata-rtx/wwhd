@@ -1694,17 +1694,23 @@ void St_move(st_class *i_this) {
 void damage_check(st_class *i_this) {
     u32 player = player_pointer();
     dCcD_GStts_Move(&i_this->mStts.__vtbl_gstts);
-    if (hybrid::mayRead(i_this)) {
+    const bool normalRead = hybrid::mayRead(i_this);
+    // FORK: Only a confirmed hit on the detached head can survive an
+    // omitted reader at expiry. Never reopen the other protected spheres.
+    const bool lateHead = !normalRead && !i_this->mNoHitTimer &&
+        parts::headTurn(i_this, unsigned(i_this->mFrameCounter) - 1);
+    if (normalRead || lateHead) {
         gabi::Local<AttackInfoLocal> local;
         auto &atInfo = local->value;
         atInfo.mPlCutBit = 0;
         atInfo.mHitSoundId = 0;
-        for (u32 index = 0; index < 7; ++index) {
+        for (u32 index = 0; index < (lateHead ? 1u : 7u); ++index) {
             u32 sphere = gabi::ea(&i_this->mBodySph[index]);
             if (!dCcD_GObjInf_ChkTgHit<s32>(at<void>(sphere)))
                 continue;
             u32 object = dCcD_GObjInf_GetTgHitObj<u32>(at<void>(sphere));
             const auto* contact = hybrid::received(i_this, sphere, object);
+            if (lateHead && !contact) continue;
             gabi::Local<dCcD_GObjInf> snapshot;
             if (contact) {
                 __builtin_memcpy((void*)snapshot.get(), at<void>(object), sizeof(dCcD_GObjInf));
@@ -2499,19 +2505,13 @@ void cc_set(st_class *i_this) {
         collision_register(sphere);
     }
     u32 weapon = gabi::ea(&i_this->mWeaponSph);
-    // The midpoint Move used the same sphere. Tag the closing sample
-    // even on interruption so an accepted guard cannot pay twice.
-    if (fork60::stalfos::pair() && t60::tick30()) {
-        if (wwhd_t60_latch_pending(weapon + 5, t60_step_counter() - 1))
-            fork60::stalfos::weapon(weapon);
-        if (i_this->mAtMode) {
-            const bool lost = i_this->mAtMode != 3 && !i_this->mNunMode &&
-                (i_this->mWeaponState != 10 || i_this->mParts[11].mDetached ||
-                 !parts::mace(i_this, find_actor(i_this->mHeldWeaponEntityId)));
-            if (lost || i_this->mEnemyIce.mLightShrinkTimer || i_this->mPartCommand == 1 ||
-                i_this->mPartCommand == 10 || i_this->mActionState == ST_ACTION_HEAD_DAMAGE)
-                i_this->mAtMode = 0;
-        }
+    if (fork60::stalfos::pair() && t60::tick30() && i_this->mAtMode) {
+        const bool lost = i_this->mAtMode != 3 && !i_this->mNunMode &&
+            (i_this->mWeaponState != 10 || i_this->mParts[11].mDetached ||
+             !parts::mace(i_this, find_actor(i_this->mHeldWeaponEntityId)));
+        if (lost || i_this->mEnemyIce.mLightShrinkTimer || i_this->mPartCommand == 1 ||
+            i_this->mPartCommand == 10 || i_this->mActionState == ST_ACTION_HEAD_DAMAGE)
+            i_this->mAtMode = 0;
     }
     if (i_this->mAtMode && !i_this->mTgMode) {
         if (i_this->mNunMode) {
@@ -2598,16 +2598,19 @@ void eff_move(st_class *i_this) {
 
 /* 02493FB0 */
 s32 daSt_Execute(st_class *i_this) {
-    t60w::Guard<st_class> t60g(i_this, st_t60::ops()); /* true60: the whole frame on the tick30 step */
-    if (t60g.skip) {
+    if (!fork60::step()) return 1;
+    // A physical submission must never be marked as a whole-frame picture.
+    if (fork60::stalfos::pair() && !t60::tick30() && t60::dt() == .5f) {
         parts::midpoint(i_this, cc_j_no);
         hybrid::midpoint(i_this, l_HIO, cc_j_no);
         return 1;
     }
+    t60w::Guard<st_class> t60g(i_this, st_t60::ops());
+    if (t60g.skip) return 1;
     t60g.model = true;
     stGetGameInfoWithLinkage<u32>();
     if (i_this->mCountdownToDeath == 1 && fork60::stalfos::pair() &&
-        wwhd_t60_latch_pending(gabi::ea(&i_this->mParts[15]) + 8, t60_step_counter()) &&
+        wwhd_t60_latch_pending(gabi::ea(&i_this->mParts[15]) + 8, fork60::hit_clock::stamp()) &&
         wwhd_t60_latch_pending(gabi::ea(&i_this->mParts[15]) + 9, i_this->mBsPcId))
         return 1; // deletion requested on the preceding half-step
     if (i_this->mCountdownToDeath) {
@@ -2664,10 +2667,13 @@ s32 daSt_Execute(st_class *i_this) {
         --i_this->mReassembleWait;
     auto* combatMotion = hybrid::closing(i_this);
     if (auto* m = combatMotion) {
-        if (m->swung) m->weaponOrigin.write(i_this->mWeaponSph.mSph.mCenter);
+        if (m->swung) {
+            // Match the preceding active swing, then tag this raw collision Move.
+            fork60::stalfos::weapon(gabi::ea(&i_this->mWeaponSph));
+            m->weaponOrigin.write(i_this->mWeaponSph.mSph.mCenter);
+        }
         m->redirected = i_this->speedF != m->midForward || i_this->current.angle.y != m->yaw;
         if (i_this->speedF == m->midForward) i_this->speedF = m->forward;
-        // The whole guard can put old back even with zero picture fields.
         // Terrain must sweep only from the resolved first leg.
         m->middle.write(i_this->old.pos);
     }

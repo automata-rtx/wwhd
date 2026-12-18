@@ -5,19 +5,22 @@
 #include "d/t60_whole.h"
 
 namespace fork60::surface {
+enum class Change { Transform, Registration };
 struct Step {
     bool split = false;
     bool held = false;
     float previous = 1.f;
 
     template<class A>
-    Step(A* actor, bool supported) {
+    Step(A* actor, bool supported, Change change = Change::Transform) {
         if (!supported || !enabled() || !step() || t60::dt() != .5f || t60::steps() != 2)
             return;
         // Only defer for a held Link on this carrier. Retire the whole
         // marker even in that case so the one-frame hold can expire.
         const unsigned riders = passengers::state(gabi::ea(actor), actor->mBsPcId);
-        if (riders == passengers::Mixed)
+        // Adding or dropping a fixed floor carries nobody. A slower rider
+        // needs no transform history to see the updated registry.
+        if (change == Change::Transform && riders == passengers::Mixed)
             return;
         held = riders == passengers::PlayerHeld;
         split = true;

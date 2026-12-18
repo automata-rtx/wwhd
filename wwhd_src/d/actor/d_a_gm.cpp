@@ -6,6 +6,7 @@
  * particle and reaction layouts retain its names and the verified GHS operation order.
  */
 #include "d/actor/d_a_gm.h"
+#include "d/actor/d_a_mini_hybrid.h"
 #include "d/actor/d_a_gm_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule addendum) */
 #include "bindings.h"
 #include "gc_api/d/actor/d_a_player.h"
@@ -316,7 +317,7 @@ static inline bool gm_wingEmitter(gm_class* actor, gptr<JPABaseEmitter>& slot, b
     return true;
 }
 /* inlined into daGM_Execute */
-static inline void action_hane_rakka(gm_class* actor) {
+static inline void action_hane_rakka(gm_class* actor, bool split = false) {
     gm_play();
     u32 state = (u32)(s32)(s16)actor->mActionState;
     if (state == 10) {
@@ -353,22 +354,22 @@ static inline void action_hane_rakka(gm_class* actor) {
     f32 scale = actor->scale.x;
     actor->scale.y = scale;
     actor->scale.z = scale;
-    GmHD_cLib_addCalc0(&actor->speedF, 1.0f, 5.0f);
+    if (!split) GmHD_cLib_addCalc0(&actor->speedF, 1.0f, 5.0f);
     if ((f32)actor->speed.y < 0.0f) {
         actor->shape_angle.y = (s16)actor->shape_angle.y + (s16)actor->mBodyPhase.x;
         actor->shape_angle.x = (s16)actor->shape_angle.x + (s16)actor->mBodyPhase.y;
     }
 }
-static inline void gm_uchiwaOscillation(gm_class* actor) {
-    actor->mBodyPhase.x = (s16)actor->mBodyPhase.x + 400;
-    actor->mBodyPhase.y = (s16)actor->mBodyPhase.y + 400;
-    actor->mBodyPhase.z = (s16)actor->mBodyPhase.z + 400;
+static inline void gm_uchiwaOscillation(gm_class* actor, int step = 400) {
+    actor->mBodyPhase.x = (s16)actor->mBodyPhase.x + step;
+    actor->mBodyPhase.y = (s16)actor->mBodyPhase.y + step;
+    actor->mBodyPhase.z = (s16)actor->mBodyPhase.z + step;
     actor->mBodyAngle.y = (s16)gabi::ftoi(gm_sin(actor->mBodyPhase.x) * 4000.0f);
     actor->mBodyAngle.x = (s16)gabi::ftoi(gm_cos(actor->mBodyPhase.y) * 4000.0f);
     actor->mBodyAngle.z = (s16)gabi::ftoi(gm_cos(actor->mBodyPhase.z) * 4000.0f);
 }
 /* inlined into daGM_Execute */
-static inline void action_uchiwa_dousa(gm_class* actor) {
+static inline void action_uchiwa_dousa(gm_class* actor, bool initOnly = false) {
     gm_play();
     u32 state = (u32)(s32)(s16)actor->mActionState;
     if (state == 20) {
@@ -398,6 +399,7 @@ static inline void action_uchiwa_dousa(gm_class* actor) {
         actor->mActionState = (s16)actor->mActionState + 1;
         state = 21;
     }
+    if (initOnly) return;
     if (state == 21) {
         GmHD_cLib_addCalc0(&actor->speedF, 1.0f, 3.0f);
         GmHD_cLib_addCalc0(&actor->speed.y, 1.0f, 2.0f);
@@ -438,8 +440,24 @@ static inline void* gm_playerTarget() {
     void* play = gm_play();
     return gabi::at<void>(GmGuest<dComIfG_inf_c>(gabi::ea(play))->play.mPlayerInfo[0].mpPlayer.v);
 }
+struct GmDiveSample {
+    float x, z, remainingX, remainingZ;
+    bool spawn, arrived, shiftX, shiftZ;
+};
+
+static void gm_diveClock(gm_class* actor) {
+    if (gabi::ea(&actor->eyePos)) gm_actionSound(actor, 0x7031);
+    actor->mBtNowFrame = 1000.f;
+    s16 counter = (s16)actor->mAttackFrame + 1;
+    actor->mAttackFrame = counter;
+    if (counter > (s16)gabi::ftoi(l_HIO.mAttackStartFrame) &&
+        counter < (s16)gabi::ftoi(l_HIO.mAttackEndFrame + 62.f))
+        actor->mBtNowFrame = 5.f;
+}
+
 /* inlined into daGM_Execute */
-static inline void action_totugeki(gm_class* actor) {
+static inline void action_totugeki(gm_class* actor, bool opening = false, bool closing = false,
+                                    GmDiveSample* sample = nullptr) {
     void* play = gm_play();
     fopAc_ac_c* player = gabi::at<fopAc_ac_c>(
         GmGuest<dComIfG_inf_c>(gabi::ea(play))->play.mPlayerInfo[0].mpPlayer.v);
@@ -484,43 +502,60 @@ static inline void action_totugeki(gm_class* actor) {
         GmHD_cLib_addCalc2_Float(&actor->current.pos.y, targetY, 1.0f, 20.0f);
         f32 dy = (f32)actor->current.pos.y - targetY;
         actor->current.angle.y = actor->shape_angle.y;
-        if (__builtin_fabsf(dy) < 2.0f) {
+        if (!opening && __builtin_fabsf(dy) < 2.0f) {
             GmGuest<mDoExt_McaMorf>(actor->mpMorf.v)->mFrameCtrl.mRate = 2.0f;
             actor->mTimers[0] = 45;
             actor->mActionState = (s16)actor->mActionState + 1;
         }
-        if (!gabi::ea(&actor->eyePos))
+        if (opening || !gabi::ea(&actor->eyePos))
             break;
         gm_actionSound(actor, 0x702F);
         break;
     }
     case 32: {
-        if (gabi::ea(actor))
+        if (!opening && gabi::ea(actor))
             gm_actionSound(actor, 0x702F);
         if ((s16)actor->mTimers[0] > 15)
             actor->current.angle.y =
                 GmHD_fopAcM_searchActorAngleY_StorageWide(actor, gm_playerTarget());
-        f32 distance = GmHD_fopAcM_searchActorDistance(actor, gm_playerTarget());
-        if (distance < 500.0f) {
-            u32 matrix = gm_currentMatrix();
-            s32 yaw = GmHD_fopAcM_searchActorAngleY_StorageWide(actor, gm_playerTarget());
-            gm_rotate(matrix, GmRotation::YSet, (s16)(yaw + 0x8000));
-            direction->x = 0.0f;
-            direction->y = 0.0f;
-            direction->z = 500.0f;
-            gabi::Local<cXyz> target;
-            GmHD_MtxPosition(direction.get(), target.get());
-            GmHD_PSVECAdd(target.get(), &player->current.pos, target.get());
-            f32 x = target->x;
-            if (__builtin_fabsf((f32)actor->current.pos.x - x) > 20.0f)
-                GmHD_cLib_addCalc2_Float(&actor->current.pos.x, x, 1.0f, 10.0f);
-            f32 z = target->z;
-            if (__builtin_fabsf((f32)actor->current.pos.z - z) > 20.0f)
-                GmHD_cLib_addCalc2_Float(&actor->current.pos.z, z, 1.0f, 10.0f);
+        if (closing) {
+            // Crossing the stand-off threshold on the first leg cannot
+            // shorten the original ten-unit correction to five.
+            if (sample->shiftX)
+                GmHD_cLib_addCalc2_Float(&actor->current.pos.x, sample->x, 1.f, 10.f);
+            if (sample->shiftZ)
+                GmHD_cLib_addCalc2_Float(&actor->current.pos.z, sample->z, 1.f, 10.f);
+        } else {
+            f32 distance = GmHD_fopAcM_searchActorDistance(actor, gm_playerTarget());
+            if (distance < 500.0f) {
+                u32 matrix = gm_currentMatrix();
+                s32 yaw = GmHD_fopAcM_searchActorAngleY_StorageWide(actor, gm_playerTarget());
+                gm_rotate(matrix, GmRotation::YSet, (s16)(yaw + 0x8000));
+                direction->x = 0.0f;
+                direction->y = 0.0f;
+                direction->z = 500.0f;
+                gabi::Local<cXyz> target;
+                GmHD_MtxPosition(direction.get(), target.get());
+                GmHD_PSVECAdd(target.get(), &player->current.pos, target.get());
+                f32 x = target->x;
+                if (opening) {
+                    sample->x = x;
+                    sample->z = target->z;
+                    sample->shiftX = std::fabs(actor->current.pos.x - x) > 20.f;
+                    sample->shiftZ = std::fabs(actor->current.pos.z - sample->z) > 20.f;
+                    sample->remainingX = sample->shiftX ? (x > actor->current.pos.x ? 5.f : -5.f) : 0.f;
+                    sample->remainingZ = sample->shiftZ ? (sample->z > actor->current.pos.z ? 5.f : -5.f) : 0.f;
+                }
+                if (__builtin_fabsf((f32)actor->current.pos.x - x) > 20.0f)
+                    GmHD_cLib_addCalc2_Float(&actor->current.pos.x, x, 1.0f, 10.0f);
+                f32 z = target->z;
+                if (__builtin_fabsf((f32)actor->current.pos.z - z) > 20.0f)
+                    GmHD_cLib_addCalc2_Float(&actor->current.pos.z, z, 1.0f, 10.0f);
+            }
         }
         GmHD_cLib_addCalcAngleS2_ShortTarget(&actor->shape_angle.y, (s16)actor->current.angle.y, 1,
                                              0x1000);
-        if ((s16)actor->mTimers[0] != 0)
+        if (closing || (s16)actor->mTimers[0] != 0)
             break;
         gabi::Local<cXyz> target;
         target->x = (f32)player->current.pos.x;
@@ -555,31 +590,31 @@ static inline void action_totugeki(gm_class* actor) {
         [[fallthrough]];
     }
     case 34: {
-        if (gabi::ea(&actor->eyePos))
-            gm_actionSound(actor, 0x7031);
-        actor->mBtNowFrame = 1000.0f;
-        s16 counter = (s16)actor->mAttackFrame + 1;
-        actor->mAttackFrame = counter;
-        if (counter > (s16)gabi::ftoi(l_HIO.mAttackStartFrame) &&
-            counter < (s16)gabi::ftoi(l_HIO.mAttackEndFrame + 62.0f))
-            actor->mBtNowFrame = 5.0f;
-        if ((f32)actor->speed.y > 0.0f &&
-            (f32)actor->current.pos.y + (f32)actor->mPositionOffset.y > (f32)actor->mTargetPos.y) {
-            actor->mAttackCounter = 1;
-            GmHD_cLib_addCalc0(&actor->gravity, 1.0f, 5.0f);
-            GmHD_cLib_addCalc0(&actor->speed.y, 1.0f, 5.0f);
-        } else if ((s16)actor->mAttackCounter != 0) {
-            GmHD_cLib_addCalc0(&actor->gravity, 1.0f, 5.0f);
-            GmHD_cLib_addCalc0(&actor->speed.y, 1.0f, 5.0f);
+        if (!opening) gm_diveClock(actor);
+        // Sample the native brake and floor command once. Probe forward
+        // from each resolved position so a narrow wall can stop either leg.
+        if (!closing) {
+            const float dt = t60::dt();
+            if (opening) t60_set_dt(1.f);
+            if ((f32)actor->speed.y > 0.0f &&
+                (f32)actor->current.pos.y + (f32)actor->mPositionOffset.y > (f32)actor->mTargetPos.y) {
+                actor->mAttackCounter = 1;
+                GmHD_cLib_addCalc0(&actor->gravity, 1.0f, 5.0f);
+                GmHD_cLib_addCalc0(&actor->speed.y, 1.0f, 5.0f);
+            } else if ((s16)actor->mAttackCounter != 0) {
+                GmHD_cLib_addCalc0(&actor->gravity, 1.0f, 5.0f);
+                GmHD_cLib_addCalc0(&actor->speed.y, 1.0f, 5.0f);
+            }
+            f32 y = actor->current.pos.y;
+            if (y + (f32)actor->mPositionOffset.y < (f32)start->y) {
+                y = start->y;
+                actor->current.pos.y = y;
+            }
+            f32 ground = (f32)actor->mAcch.m_ground_h + 100.0f;
+            if (y < ground)
+                actor->current.pos.y = ground;
+            if (opening) t60_set_dt(dt);
         }
-        f32 y = actor->current.pos.y;
-        if (y + (f32)actor->mPositionOffset.y < (f32)start->y) {
-            y = start->y;
-            actor->current.pos.y = y;
-        }
-        f32 ground = (f32)actor->mAcch.m_ground_h + 100.0f;
-        if (y < ground)
-            actor->current.pos.y = ground;
         for (u32 i = 0; i < 3; ++i) {
             (&actor->mProbeHits[i])->x = 0.0f;
             (&actor->mProbeHits[i])->y = 0.0f;
@@ -655,7 +690,7 @@ static inline void action_totugeki(gm_class* actor) {
         actor->mActionState = (s16)actor->mActionState + 1;
         [[fallthrough]];
     case 38: {
-        if (gabi::ea(actor))
+        if (!opening && gabi::ea(actor))
             gm_actionSound(actor, 0x702F);
         GmHD_cLib_addCalc2_Float(&actor->current.pos.y, (f32)player->current.pos.y + 500.0f, 1.0f,
                                  20.0f);
@@ -663,9 +698,16 @@ static inline void action_totugeki(gm_class* actor) {
             (f32)actor->mHomePos.x - ((f32)actor->current.pos.x + (f32)actor->mPositionOffset.x);
         f32 dz =
             (f32)actor->mHomePos.z - ((f32)actor->current.pos.z + (f32)actor->mPositionOffset.z);
-        actor->current.angle.y = GmHD_cM_atan2s_WideResult(dx, dz);
+        if (!closing) actor->current.angle.y = GmHD_cM_atan2s_WideResult(dx, dz);
         s32 yaw = GmHD_fopAcM_searchActorAngleY_StorageWide(actor, gm_playerTarget());
         GmHD_cLib_addCalcAngleS2_ShortTarget(&actor->shape_angle.y, yaw, 1, 0x1000);
+        if (closing) {
+            if (sample->spawn) GmHD_ks_set_rtn(actor);
+            if (sample->arrived) actor->mActionState = 30;
+            break;
+        }
+        const float dt = t60::dt();
+        if (opening) t60_set_dt(1.f);
         bool passed = false;
         for (f32 frame : {4.0f, 8.0f, 12.0f, 16.0f}) {
             u32 morf = actor->mpMorf.v;
@@ -673,6 +715,12 @@ static inline void action_totugeki(gm_class* actor) {
                 passed = true;
                 break;
             }
+        }
+        if (opening) {
+            t60_set_dt(dt);
+            sample->spawn = passed;
+            sample->arrived = GmHD_sqrtf(gabi::fmadds(dx, dx, dz * dz)) < 40.f;
+            break;
         }
         if (passed)
             GmHD_ks_set_rtn(actor);
@@ -689,7 +737,7 @@ static inline void action_totugeki(gm_class* actor) {
     GmHD_cBgS_LinChk_dtor(check.get(), 0);
 }
 /* inlined into daGM_Execute */
-static inline void action_dousa(gm_class* actor) {
+static inline void action_dousa(gm_class* actor, bool command = false) {
     fopAc_ac_c* player = static_cast<fopAc_ac_c*>(gm_playerTarget());
     gm_play();
     f32 dx =
@@ -816,7 +864,7 @@ static inline void action_dousa(gm_class* actor) {
                 actor->mAttackCounter = 1;
             }
         }
-        GmHD_cLib_addCalc0(&actor->speedF, 1.0f, 5.0f);
+        if (!command) GmHD_cLib_addCalc0(&actor->speedF, 1.0f, 5.0f);
         if (gm_animationStopped(actor)) {
             f32 random = GmHD_cM_rndF(20.0f) + 40.0f;
             actor->speedF = 0.0f;
@@ -826,6 +874,7 @@ static inline void action_dousa(gm_class* actor) {
             actor->mWeaponSph.mObjAt.mSPrm = (u32)actor->mWeaponSph.mObjAt.mSPrm & ~1u;
         }
     }
+    if (command) return;
     player = static_cast<fopAc_ac_c*>(gm_playerTarget());
     if (!((f32)actor->current.pos.y < (f32)player->current.pos.y + 150.0f)) {
         s16 phase = (s16)actor->mBodyPhase.x + 1000;
@@ -932,7 +981,7 @@ void draw_SUB(gm_class* actor) {
     gm_copyMatrix(gabi::ea(&l_matrixStack), model + 0xC8);
     if ((u8)actor->mLarvaType == 0) {
         GmHD_mDoExt_McaMorf_calc(actor->mpMorf.get());
-        GmHD_enemy_fire(&actor->mEnemyFire);
+        if (!hybridMini::middle()) GmHD_enemy_fire(&actor->mEnemyFire);
     }
     void* environment = GmHD_dKy_getEnvlight();
     GmHD_dScnKy_env_light_c_settingTevStruct(environment, 0, &actor->current.pos, &actor->tevStr);
@@ -1022,13 +1071,39 @@ void anm_init(gm_class* actor, s32 animation, f32 morph, u8 mode, f32 speed, s32
                                0.0f, -1.0f);
 }
 
-// HD: unlike the unfinished TWW declaration, the verified collision helper returns BOOL.
-/* 0214C2F4 */
-BOOL body_atari_check(gm_class* actor) {
+// Collision owns the impulse and the loss of a wing. Creation is a
+// decision-turn effect. Save the socket at impact, before recoil.
+struct GmEffects {
+    struct Wing { float x, y, z; s16 ax, ay, az; u32 prm; };
+    Wing wings[4];
+    unsigned count;
+    bool groundTimer;
+};
+
+static void gm_emit(gm_class* a, GmEffects& effects) {
+    for (unsigned i = 0; i < effects.count; ++i) {
+        const auto& w = effects.wings[i];
+        gabi::Local<cXyz> pos;
+        gabi::Local<csXyz> angles;
+        pos->set(w.x, w.y, w.z);
+        angles->x = w.ax;
+        angles->y = w.ay;
+        angles->z = w.az;
+        GmHD_fopAcM_create(0xCC, w.prm, pos.get(), a->current.roomNo, angles.get(),
+                           &a->scale, 0, 0);
+    }
+    effects.count = 0;
+    if (effects.groundTimer) {
+        a->mTimers[2] = s16(gabi::ftoi(GmHD_cM_rndF(600.f) + 600.f));
+        effects.groundTimer = false;
+    }
+}
+
+static BOOL gm_bodyHit(gm_class* actor, GmEffects* effects, bool moveStatus) {
     void* play = gm_play();
     fopAc_ac_c* player = gabi::at<fopAc_ac_c>(
         GmGuest<dComIfG_inf_c>(gabi::ea(play))->play.mPlayerInfo[0].mpPlayer.v);
-    GmHD_dCcD_GStts_Move(&actor->mStts.__vtbl_gstts);
+    if (moveStatus) GmHD_dCcD_GStts_Move(&actor->mStts.__vtbl_gstts);
     s16 invulnerability = actor->mTimers[3];
     if (invulnerability != 0)
         return FALSE;
@@ -1223,8 +1298,13 @@ BOOL body_atari_check(gm_class* actor) {
             angles->y = (s16)(angle - 32768);
             angles->z = actor->shape_angle.z;
             s8 room = actor->current.roomNo;
-            GmHD_fopAcM_create(0xCC, parameters, spawnPosition.get(), room, angles.get(),
-                               &actor->scale, 0, 0);
+            if (effects) {
+                effects->wings[effects->count++] = {spawnPosition->x, spawnPosition->y,
+                    spawnPosition->z, angles->x, angles->y, angles->z, parameters};
+            } else {
+                GmHD_fopAcM_create(0xCC, parameters, spawnPosition.get(), room, angles.get(),
+                                   &actor->scale, 0, 0);
+            }
             gm_hitParticle(13, spawnPosition.get(), &player->shape_angle);
             lastFlags = (u8)actor->mWingFlags | bit;
             s8 health = actor->health;
@@ -1249,11 +1329,18 @@ BOOL body_atari_check(gm_class* actor) {
         actor->mActionState = (u8)actor->mAction == GM_ACTION_GROUND ? 61 : 60;
         actor->mWallHeight = 60.0f;
         actor->mWallRadius = 150.0f;
-        f32 random = GmHD_cM_rndF(600.0f);
+        f32 random = effects ? 0.f : GmHD_cM_rndF(600.0f);
         actor->mAction = GM_ACTION_GROUND_ATTACK;
-        actor->mTimers[2] = (s16)gabi::ftoi(random + 600.0f);
+        if (effects) effects->groundTimer = true;
+        else actor->mTimers[2] = (s16)gabi::ftoi(random + 600.0f);
     }
     return TRUE;
+}
+
+// HD: unlike the unfinished TWW declaration, the verified collision helper returns BOOL.
+/* 0214C2F4 */
+BOOL body_atari_check(gm_class* actor) {
+    return gm_bodyHit(actor, nullptr, true);
 }
 
 /* 02151100 */
@@ -1356,8 +1443,11 @@ void wing_ret_set(gm_class* actor) {
     GmHD_cLib_addCalcAngleS2_IntTarget(&actor->mTwistAngle.y, 0, 1, 0x200);
 }
 
-/* 021512AC */
-void action_kabehari(gm_class* actor) {
+struct GmWall {
+    s16 heading;
+    bool reached;
+};
+static void gm_wallMotion(gm_class* actor, GmWall* sample, bool closing) {
     void* play = gm_play();
     fopAc_ac_c* player = gabi::at<fopAc_ac_c>(
         GmGuest<dComIfG_inf_c>(gabi::ea(play))->play.mPlayerInfo[0].mpPlayer.v);
@@ -1384,7 +1474,9 @@ void action_kabehari(gm_class* actor) {
         f32 dx = (f32)actor->current.pos.x - (f32)target->x;
         f32 dz = (f32)actor->current.pos.z - (f32)target->z;
         f32 distance = GmHD_sqrtf(gabi::fmadds(dz, dz, gabi::fmadds(dx, dx, dy * dy)));
-        if (distance < 4.0f || ((u32)actor->mAcch.m_flags & 0x10) || (s16)actor->mTimers[1] == 0) {
+        if (sample && !closing) sample->reached = distance < 4.f || (actor->mAcch.m_flags & 0x10);
+        if ((!sample || closing) && ((sample ? sample->reached : distance < 4.0f) ||
+            ((u32)actor->mAcch.m_flags & 0x10) || (s16)actor->mTimers[1] == 0)) {
             if ((s32)actor->mAnimation != dRes_INDEX_GM_BCK_TOMARU_e)
                 anm_init(actor, dRes_INDEX_GM_BCK_TOMARU_e, 10.0f, 2, 1.0f, -1);
             actor->mWallRadius = 10.0f;
@@ -1394,13 +1486,13 @@ void action_kabehari(gm_class* actor) {
     } else if (state == 42) {
         GmHD_cLib_addCalcAngleS2_IntTarget(&actor->mPitchOffset, -32768, 1, 0x500);
         s16 difference = (s16)GmHD_cLib_distanceAngleS_IntTarget((s16)actor->mPitchOffset, -32768);
-        if (difference < 0x100) {
+        if ((!sample || closing) && difference < 0x100) {
             actor->mTimers[0] = 10;
             actor->mActionState = 43;
         }
     } else if (state == 43) {
         GmHD_cLib_addCalcAngleS2_IntTarget(&actor->mPitchOffset, -32768, 1, 0x500);
-        if ((s16)actor->mTimers[0] == 0) {
+        if ((!sample || closing) && (s16)actor->mTimers[0] == 0) {
             if ((s16)actor->mDiveCount <= 1 && ((u8)actor->mWingFlags & 7) != 7) {
                 play = gm_play();
                 void* other = gabi::at<void>(
@@ -1418,7 +1510,10 @@ void action_kabehari(gm_class* actor) {
     }
     if ((u8)actor->mAction != GM_ACTION_GROUND)
         return;
-    s16 angle = (s16)((s16)actor->current.angle.y - 32768);
+    // On the release interval there is no wall translation.
+    if (sample && state == 43 && !actor->mTimers[0]) return;
+    if (sample && !closing) sample->heading = actor->current.angle.y;
+    s16 angle = (s16)((sample ? sample->heading : (s16)actor->current.angle.y) - 32768);
     GmHD_mDoMtx_YrotS(gabi::at<void>(gm_currentMatrix()), angle);
     gabi::Local<cXyz> direction;
     direction->x = 0.0f;
@@ -1443,8 +1538,10 @@ void action_kabehari(gm_class* actor) {
     GmHD_cLib_addCalcAngleS2_ShortTarget(&actor->shape_angle.y, angle, 1, 0x1000);
 }
 
-/* 0215163C */
-void action_fly_damage(gm_class* actor) {
+/* 021512AC */
+void action_kabehari(gm_class* actor) { gm_wallMotion(actor, nullptr, false); }
+
+static void gm_flyDamage(gm_class* actor, bool split, bool closing) {
     gm_play();
     s16 state = actor->mActionState;
     bool animateWings = state == 51;
@@ -1491,12 +1588,13 @@ void action_fly_damage(gm_class* actor) {
         animateWings = true;
     }
     if (animateWings) {
+        const int divisor = split ? 2 : 1;
         for (u32 i = 0; i < 4; ++i) {
-            s16 x = (s16)((s16)actor->mWingPhases[i].x + (s16)actor->mWingPhaseStep.x);
+            s16 x = (s16)((s16)actor->mWingPhases[i].x + (s16)actor->mWingPhaseStep.x / divisor);
             actor->mWingPhases[i].x = x;
-            s16 y = (s16)((s16)actor->mWingPhases[i].y + (s16)actor->mWingPhaseStep.y);
+            s16 y = (s16)((s16)actor->mWingPhases[i].y + (s16)actor->mWingPhaseStep.y / divisor);
             actor->mWingPhases[i].y = y;
-            s16 z = (s16)((s16)actor->mWingPhases[i].z + (s16)actor->mWingPhaseStep.z);
+            s16 z = (s16)((s16)actor->mWingPhases[i].z + (s16)actor->mWingPhaseStep.z / divisor);
             actor->mWingPhases[i].z = z;
             actor->mWingAngles[i].y = (s16)gabi::ftoi(gm_sin(x) * 5000.0f);
             y = actor->mWingPhases[i].y;
@@ -1504,9 +1602,9 @@ void action_fly_damage(gm_class* actor) {
             z = actor->mWingPhases[i].z;
             actor->mWingAngles[i].z = (s16)gabi::ftoi(gm_cos(z) * 3000.0f);
         }
-        s16 x = (s16)((s16)actor->mBodyPhase.x + (s16)actor->mBodyPhaseStep.x);
-        s16 y = (s16)((s16)actor->mBodyPhase.y + (s16)actor->mBodyPhaseStep.y);
-        s16 z = (s16)((s16)actor->mBodyPhase.z + (s16)actor->mBodyPhaseStep.z);
+        s16 x = (s16)((s16)actor->mBodyPhase.x + (s16)actor->mBodyPhaseStep.x / divisor);
+        s16 y = (s16)((s16)actor->mBodyPhase.y + (s16)actor->mBodyPhaseStep.y / divisor);
+        s16 z = (s16)((s16)actor->mBodyPhase.z + (s16)actor->mBodyPhaseStep.z / divisor);
         actor->mBodyPhase.x = x;
         actor->mBodyPhase.y = y;
         actor->mBodyPhase.z = z;
@@ -1514,13 +1612,16 @@ void action_fly_damage(gm_class* actor) {
         actor->mBodyAngle.x = (s16)gabi::ftoi(gm_cos(y) * -3500.0f);
         z = actor->mBodyPhase.z;
         actor->mBodyAngle.z = (s16)gabi::ftoi(gm_cos(z) * -2000.0f);
-        for (csXyz* step : {&actor->mWingPhaseStep, &actor->mBodyPhaseStep}) {
+        const float dt = t60::dt();
+        if (split && closing) t60_set_dt(1.f);
+        if (!split || closing) for (csXyz* step : {&actor->mWingPhaseStep, &actor->mBodyPhaseStep}) {
             GmHD_cLib_addCalcAngleS2_IntTarget(&step->x, 0, 1, 80);
             GmHD_cLib_addCalcAngleS2_IntTarget(&step->y, 0, 1, 80);
             GmHD_cLib_addCalcAngleS2_IntTarget(&step->z, 0, 1, 80);
         }
-        GmHD_cLib_addCalc0(&actor->speedF, 1.0f, 2.0f);
-        if ((f32)actor->speedF < 0.2f) {
+        if (split && closing) t60_set_dt(dt);
+        if (!split) GmHD_cLib_addCalc0(&actor->speedF, 1.0f, 2.0f);
+        if ((!split || closing) && (f32)actor->speedF < 0.2f) {
             u32 animation = gabi::ea(actor->mpBrkAnms[0].get());
             actor->speedF = 0.0f;
             GmGuest<mDoExt_brkAnm>(animation)->mFrameCtrl.mFrame = 0.0f;
@@ -1540,8 +1641,22 @@ void action_fly_damage(gm_class* actor) {
         GmHD_cLib_addCalc2_Float(&actor->current.pos.y, targetY, 1.0f, 3.0f);
 }
 
-/* 02151B98 */
-void action_ground_attack(gm_class* actor) {
+/* 0215163C */
+void action_fly_damage(gm_class* actor) { gm_flyDamage(actor, false, false); }
+
+struct GmGroundStep {
+    bool spawn;
+};
+
+static void gm_groundMotion(gm_class* actor) {
+    GmHD_cLib_addCalcAngleS2_IntTarget(&actor->mPitchOffset, 0, 1, 0x800);
+    GmHD_cLib_addCalcAngleS2_IntTarget(&actor->shape_angle.x, 0, 1, 0x800);
+    const int state = actor->mActionState;
+    if (state != 81 && state != 101 && state != 85)
+        GmHD_cLib_addCalcAngleS2_ShortTarget(&actor->shape_angle.y, actor->current.angle.y, 1, 0x800);
+}
+
+static void gm_groundAction(gm_class* actor, GmGroundStep* split) {
     void* play = gm_play();
     fopAc_ac_c* player = gabi::at<fopAc_ac_c>(
         GmGuest<dComIfG_inf_c>(gabi::ea(play))->play.mPlayerInfo[0].mpPlayer.v);
@@ -1788,14 +1903,15 @@ void action_ground_attack(gm_class* actor) {
         }
     }
     case 81: {
-        GmHD_cLib_addCalc0(&actor->speedF, 1.0f, 1.5f);
+        if (!split) GmHD_cLib_addCalc0(&actor->speedF, 1.0f, 1.5f);
         s16 target = (s16)((s16)l_HIO.mFreezeSoundFrame + 44);
         if ((s16)actor->mTimers[5] == target) {
             GmHD_enemy_piyo_set(actor);
             gm_actionSound(actor, 0x50BC);
         }
         bool finished =
-            (u8)actor->mDamageType == 4 ? (s16)actor->mTimers[5] == 0 : gm_animationStopped(actor);
+            (u8)actor->mDamageType == 4 ? (s16)actor->mTimers[5] == 0 :
+            gm_animationStopped(actor);
         if (finished) {
             anm_init(actor, dRes_INDEX_GM_BCK_G_WALK_e, 2.0f, 2, 2.0f, -1);
             GmGuest<mDoExt_brkAnm>(actor->mpBrkAnms[0].v)->mFrameCtrl.mFrame = 0.0f;
@@ -1834,7 +1950,8 @@ void action_ground_attack(gm_class* actor) {
             actor->mTimers[0] = 4;
             actor->mWingPhases[0].z = (s16)(offset ^ 0x4000);
         }
-        if (ks_set_rtn(actor)) {
+        if (split) split->spawn = true;
+        else if (ks_set_rtn(actor)) {
             actor->mActionState = 70;
             break;
         }
@@ -1857,7 +1974,7 @@ void action_ground_attack(gm_class* actor) {
         }
     }
     case 85:
-        GmHD_cLib_addCalc0(&actor->speedF, 1.0f, 3.0f);
+        if (!split) GmHD_cLib_addCalc0(&actor->speedF, 1.0f, 3.0f);
         if (gm_animationStopped(actor))
             actor->mActionState = 82;
         break;
@@ -1999,15 +2116,9 @@ void action_ground_attack(gm_class* actor) {
                 actor->mBtNowFrame = 5.0f;
         }
     }
-    GmHD_cLib_addCalcAngleS2_IntTarget(&actor->mPitchOffset, 0, 1, 0x800);
-    GmHD_cLib_addCalcAngleS2_IntTarget(&actor->shape_angle.x, 0, 1, 0x800);
-    state = actor->mActionState;
-    if (state != 81 && state != 101 && state != 85) {
-        s16 yaw = actor->current.angle.y;
-        GmHD_cLib_addCalcAngleS2_ShortTarget(&actor->shape_angle.y, yaw, 1, 0x800);
-    }
+    gm_groundMotion(actor);
     animation = actor->mAnimation;
-    if (animation != dRes_INDEX_GM_BCK_G_DEAD01_e && animation != dRes_INDEX_GM_BCK_G_DEAD02_e &&
+    if (!split && animation != dRes_INDEX_GM_BCK_G_DEAD01_e && animation != dRes_INDEX_GM_BCK_G_DEAD02_e &&
         body_atari_check(actor)) {
         u8 damageType = actor->mDamageType;
         actor->mAction = GM_ACTION_GROUND_ATTACK;
@@ -2040,6 +2151,9 @@ void action_ground_attack(gm_class* actor) {
         GmHD_fopAcM_getGroundAngle(actor, &actor->mGroundAngle);
     return;
 }
+
+/* 02151B98 */
+void action_ground_attack(gm_class* actor) { gm_groundAction(actor, nullptr); }
 
 /* 02153350 */
 void action_demo(gm_class* actor) {
@@ -2359,153 +2473,12 @@ void action_demo(gm_class* actor) {
     GmHD_cBgS_LinChk_dtor(check.get(), 0);
 }
 
-/* 0214D128 */
-BOOL daGM_Execute(gm_class* actor) {
-    t60w::Guard<gm_class> t60g(actor, gm_t60::ops()); /* true60: the whole frame on the tick30 step */
-    if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
-        return TRUE;
-    t60g.model = true;
-    if ((u8)actor->mLarvaType == 0) {
-        GmHD_fopAcM_setGbaName(actor, 45, 9, 38);
-        if ((s16)actor->mDemoMode != 1) {
-            u8 flags = actor->mWingFlags;
-            if (flags & 4) {
-                gm_removeEmitter(actor->mpEmitters[0], actor->mWingEmitterState[0]);
-                flags = actor->mWingFlags;
-            } else if (gm_wingEmitter(actor, actor->mpEmitters[0], actor->mWingEmitterState[0],
-                                      actor->mWingEmitterTimer[0], 17))
-                flags = actor->mWingFlags;
-            if (flags & 8)
-                gm_removeEmitter(actor->mpEmitters[1], actor->mWingEmitterState[1]);
-            else {
-                bool attached = false;
-                gm_wingEmitter(actor, actor->mpEmitters[1], actor->mWingEmitterState[1],
-                               actor->mWingEmitterTimer[1], 19, &attached);
-                u32 emitter = actor->mpEmitters[1].v;
-                if (attached) {
-                    GmGuest<GmEmitterHD>(emitter)->mGlobalRotation.x = 0x471C;
-                    GmGuest<GmEmitterHD>(emitter)->mGlobalRotation.y = -0x1555;
-                    GmGuest<GmEmitterHD>(emitter)->mGlobalRotation.z = 0;
-                    emitter = actor->mpEmitters[1].v;
-                    GmGuest<GmEmitterHD>(emitter)->mGlobalTranslation.x = 40.0f;
-                    GmGuest<GmEmitterHD>(emitter)->mGlobalTranslation.y = 0.0f;
-                    GmGuest<GmEmitterHD>(emitter)->mGlobalTranslation.z = -30.0f;
-                }
-            }
-        }
-        s16 state = actor->mActionState;
-        if ((s16)actor->mTimers[6] != 0 || state == 34 || state == 208) {
-            u8 particleState = actor->mAttackEmitterState;
-            if (particleState == 0 || particleState == 1) {
-                auto& slot = actor->mpEmitters[particleState == 0 ? 2 : 3];
-                u32 emitter = gm_spawnEmitter(actor, particleState == 0 ? 0x81A1 : 0x81A2);
-                slot.v = emitter;
-                if (emitter)
-                    actor->mAttackEmitterState = (u8)actor->mAttackEmitterState + 1;
-            }
-            if ((s16)actor->mActionState == 34)
-                actor->mTimers[6] = 45;
-            gm_attachEmitter(actor, actor->mpEmitters[2], 3);
-            gm_attachEmitter(actor, actor->mpEmitters[3], 3);
-        } else {
-            gm_removeEmitter(actor->mpEmitters[2], actor->mAttackEmitterState);
-            gm_removeEmitter(actor->mpEmitters[3], actor->mAttackEmitterState);
-        }
-        if ((u8)actor->mLarvaType == 0 && GmHD_enemy_ice(&actor->mEnemyIce)) {
-            u32 model = GmGuest<mDoExt_McaMorf>(actor->mpMorf.v)->mpModel.v;
-            gm_copyMatrix(gabi::ea(&l_matrixStack), model + 0xC8);
-            GmHD_mDoExt_McaMorf_calc(actor->mpMorf.get());
-            actor->attention_info.position.x = (f32)actor->mJointPositions[0].x;
-            actor->eyePos.copy(*&actor->mJointPositions[0]);
-            actor->attention_info.position.y = (f32)actor->mJointPositions[0].y + 100.0f;
-            actor->attention_info.position.z = (f32)actor->mJointPositions[0].z;
-            return TRUE;
-        }
-    }
-    for (u32 i = 0; i < 7; ++i) {
-        s16 timer = actor->mTimers[i];
-        if (timer != 0)
-            actor->mTimers[i] = timer - 1;
-    }
-    switch ((u8)actor->mAction) {
-    case GM_ACTION_FLY:
-        action_dousa(actor);
-        break;
-    case GM_ACTION_WALL:
-        action_hane_rakka(actor);
-        break;
-    case GM_ACTION_UCHIWA:
-        action_uchiwa_dousa(actor);
-        break;
-    case GM_ACTION_DIVE:
-        action_totugeki(actor);
-        break;
-    case GM_ACTION_GROUND:
-        GmHD_action_kabehari(actor);
-        break;
-    case GM_ACTION_FLY_DAMAGE:
-        GmHD_action_fly_damage(actor);
-        break;
-    case GM_ACTION_GROUND_ATTACK:
-        GmHD_action_ground_attack(actor);
-        break;
-    case GM_ACTION_DEMO:
-        GmHD_action_demo(actor);
-        break;
-    }
-    gm_rotate(gm_currentMatrix(), GmRotation::YSet, actor->current.angle.y);
-    gm_rotate(gm_currentMatrix(), GmRotation::XMultiply, actor->current.angle.x);
-    gabi::Local<cXyz> direction, velocity, center;
-    direction->x = 0.0f;
-    direction->y = 0.0f;
-    direction->z = (f32)actor->speedF;
-    GmHD_MtxPosition(direction.get(), velocity.get());
-    f32 vertical = (f32)actor->speed.y + (f32)actor->gravity;
-    actor->speed.x = (f32)velocity->x;
-    actor->speed.z = (f32)velocity->z;
-    actor->speed.y = vertical;
-    u8 larva = actor->mLarvaType;
-    if (vertical < -100.0f)
-        actor->speed.y = -100.0f;
-    if (!larva) {
-        u8 action = actor->mAction;
-        if (action != 20) {
-            bool groundAction = action == 10;
-            if (action != 10) {
-                GmHD_body_atari_check(actor);
-                action = actor->mAction;
-            }
-            bool twist = true;
-            if (action == 5 && !groundAction) {
-                // Damage already selected the wing pose.
-            } else if (action == 2 && !groundAction) {
-                twist = false;
-            } else {
-                GmHD_wing_ret_set(actor);
-                twist = (u8)actor->mAction != GM_ACTION_UCHIWA;
-            }
-            if (twist) {
-                GmHD_cLib_addCalcAngleS2_ShortTarget(&actor->shape_angle.z, (s16)actor->mTargetRoll,
-                                                     1, 0x100);
-                GmHD_cLib_addCalcAngleS2_IntTarget(&actor->mTargetRoll, 0, 1, 0x100);
-            }
-        }
-        if ((s16)actor->mTimers[5] == 0) {
-            s32 material = 0;
-            if ((u32)actor->mAcch.m_flags & 0x20) {
-                void* play = gm_play();
-                material =
-                    GmHD_dBgS_GetMtrlSndId(&GmGuest<dComIfG_inf_c>(gabi::ea(play))->play.mBgS,
-                                           static_cast<cBgS_PolyInfo*>(&actor->mAcch.m_gnd));
-            }
-            s32 reverb = GmHD_dComIfGp_getReverb((s8)actor->current.roomNo);
-            GmHD_mDoExt_McaMorf_play(actor->mpMorf.get(), &actor->eyePos, material, reverb);
-        }
-        s16 colour = actor->mBrkIndex;
-        u32 brkIndex = colour == 1 ? 2 : colour == 2 ? 1 : colour == 3 ? 3 : 0;
-        GmHD_mDoExt_baseAnm_play(actor->mpBrkAnms[brkIndex].get());
+// FORK: both poses use the same geometry, including the special dive
+// radii. A pending damage result belongs to the original wing/loot reader.
+static void gm_shapes(gm_class* actor, bool first, bool split) {
+    gabi::Local<cXyz> center;
         GmHD_cXyz_add(&actor->current.pos, center.get(), &actor->mPositionOffset);
-        action = actor->mAction;
+        u8 action = actor->mAction;
         if (action != 20) {
             if (action == 10) {
                 actor->eyePos.copy(*&actor->mJointPositions[0]);
@@ -2539,7 +2512,8 @@ BOOL daGM_Execute(gm_class* actor) {
                 GmHD_cM3dGCyl_SetR(&actor->mBodyCyl.mCyl, (f32)actor->mBodyHeight);
             }
             void* play = gm_play();
-            GmHD_cCcS_Set_Cylinder(&GmGuest<dComIfG_inf_c>(gabi::ea(play))->play.mCcS,
+            if (!first || (!actor->mTimers[3] && !GmHD_dCcD_GObjInf_ChkTgHit(&actor->mBodyCyl)))
+                GmHD_cCcS_Set_Cylinder(&GmGuest<dComIfG_inf_c>(gabi::ea(play))->play.mCcS,
                                    &actor->mBodyCyl);
             gabi::Local<cXyz> combined;
             GmHD_cXyz_add(&actor->current.pos, combined.get(), &actor->mPositionOffset);
@@ -2553,21 +2527,22 @@ BOOL daGM_Execute(gm_class* actor) {
             GmHD_cCcS_Set_Cylinder(&GmGuest<dComIfG_inf_c>(gabi::ea(play))->play.mCcS,
                                    &actor->mDiveCyl);
             play = gm_play();
-            GmHD_dCcMassS_Mng_Set(
+            if (!first) GmHD_dCcMassS_Mng_Set(
                 &GmGuest<GmCcSHD>(gabi::ea(&GmGuest<dComIfG_inf_c>(gabi::ea(play))->play.mCcS))
                      ->mMass_Mng,
                 &actor->mDiveCyl, 3);
             GmHD_cM3dGSph_SetC(&actor->mWeaponSph.mSph, &actor->mWeaponPos);
             GmHD_cM3dGSph_SetR(&actor->mWeaponSph.mSph, 55.0f);
             play = gm_play();
-            GmHD_cCcS_Set_Sphere(&GmGuest<dComIfG_inf_c>(gabi::ea(play))->play.mCcS,
+            if (!first || !(actor->mWeaponSph.mGObjAt.mRPrm & 1))
+                GmHD_cCcS_Set_Sphere(&GmGuest<dComIfG_inf_c>(gabi::ea(play))->play.mCcS,
                                  &actor->mWeaponSph);
         }
         if ((s16)actor->mDemoMode == 0 && ((u8)actor->mWingFlags & 15) != 15 &&
             (s16)actor->mActionState != 34) {
             gabi::Local<cXyz> combined;
             GmHD_cXyz_add(&actor->current.pos, combined.get(), &actor->mPositionOffset);
-            s16 phase = (s16)actor->mBobPhase + 1000;
+            s16 phase = (s16)actor->mBobPhase + (split ? 500 : 1000);
             actor->mBobPhase = phase;
             f32 x = combined->x;
             f32 z = combined->z;
@@ -2589,12 +2564,474 @@ BOOL daGM_Execute(gm_class* actor) {
             u8 actionNow = actor->mAction;
             if (actionNow != 5 && actionNow != 2) {
                 play = gm_play();
-                GmHD_dCcMassS_Mng_Set(
+                if (!first) GmHD_dCcMassS_Mng_Set(
                     &GmGuest<GmCcSHD>(gabi::ea(&GmGuest<dComIfG_inf_c>(gabi::ea(play))->play.mCcS))
                          ->mMass_Mng,
                     &actor->mWindCyl, 3);
             }
         }
+}
+
+struct GmStep {
+    hybridMini::Fall fall;
+    GmGroundStep ground;
+    GmDiveSample diveSample;
+    GmWall wall;
+    GmEffects effects;
+    float drag, lift;
+    bool bob, played, dive, stoppedDive, restart, frozen;
+    s16 state, command, travelYaw, turn;
+};
+
+static void gm_finishDive(gm_class* actor, GmStep& sample) {
+    if (sample.stoppedDive) {
+        gm_diveClock(actor);
+        actor->mBtNowFrame = 1000.f;
+        return;
+    }
+    const float dt = t60_set_dt(.5f);
+    // State 32 can fall straight through to launch. Finish the second
+    // half of its stand-off correction even though the dispatch is now 34.
+    if (sample.state == 32 && actor->mActionState == 34) {
+        actor->current.pos.x += sample.diveSample.remainingX;
+        actor->current.pos.z += sample.diveSample.remainingZ;
+    }
+    action_totugeki(actor, false, true, &sample.diveSample);
+    // A two-probe wall catch zeros both speeds and gravity. Do not add
+    // the remainder of the free-flight acceleration after that event.
+    if (actor->mAction == GM_ACTION_GROUND) sample.fall.dv = 0.f;
+    t60_set_dt(dt);
+}
+
+static float gm_drag(float v, float cap) {
+    return v > cap ? -cap : v < -cap ? cap : -v;
+}
+
+// Resolve weapon recoil at the physical contact. DamageWait is the
+// native secondary check, and cannot replace the stronger sphere result.
+static bool gm_rebound(gm_class* a, bool ground) {
+    if (ground ? a->mWingPhases[0].x != 0 : a->mAttackCounter != 0) return false;
+    if (a->mWeaponSph.mGObjAt.mRPrm & 1) {
+        a->mWeaponSph.mObjAt.mSPrm &= ~1u;
+        a->speedF = ground ? -35.f : -25.f;
+    } else if (!ground && GmGuest<daPy_py_c>(gabi::ea(gm_playerTarget()))->mDamageWaitTimer) {
+        a->speedF = -50.f;
+    } else return false;
+    if (ground) a->mWingPhases[0].x = 1;
+    else a->mAttackCounter = 1;
+    return true;
+}
+
+static void gm_airHalf(gm_class* a, GmStep& s, bool first) {
+    auto* link = static_cast<fopAc_ac_c*>(gm_playerTarget());
+    if (first) s.bob = a->current.pos.y >= link->current.pos.y + 150.f;
+    if (s.bob) {
+        a->mBodyPhase.x = s16(a->mBodyPhase.x + 500);
+        const bool level = s.state == 3 || s.state == 4;
+        float offset = level ? 0.f : gm_sin(a->mBodyPhase.x) * 100.f;
+        a->mBobOffset.y = offset;
+        if (level) a->mBobOffset.x = a->mBobOffset.z = 0.f;
+        if (first && !level) offset = gm_sin(s16(a->mBodyPhase.x + 500)) * 100.f;
+        GmHD_cLib_addCalc2_Float(&a->mPositionOffset.y, offset, 1.f, 10.f);
+    }
+    if (s.state != 4) {
+        if (s.state == 1 || s.state == 3)
+            a->mTargetPos.y = link->current.pos.y + (s.state == 1 ? 250.f : 100.f);
+        if (first) {
+            // Native displacement uses the commanded bearing. Advance the
+            // actor's steering on each leg without curving that straight path.
+            gabi::Local<csXyz> aim;
+            aim->y = a->current.angle.y;
+            s.turn = s16(gabi::ftoi(a->mTurnSpeed));
+            const float dt = t60_set_dt(1.f);
+            GmHD_cLib_addCalcAngleS2_ShortTargetStep(&aim->y, a->mTargetYaw, 1, s.turn);
+            s.travelYaw = aim->y;
+            a->mTurnSpeed = 1700.f;
+            t60_set_dt(dt);
+        }
+        GmHD_cLib_addCalcAngleS2_ShortTargetStep(&a->current.angle.y, a->mTargetYaw, 1, s.turn);
+        const float dx = link->current.pos.x - (a->current.pos.x + a->mPositionOffset.x);
+        const float dz = link->current.pos.z - (a->current.pos.z + a->mPositionOffset.z);
+        GmHD_cLib_addCalcAngleS2_ShortTarget(&a->shape_angle.y,
+            GmHD_cM_atan2s_WideResult(dx, dz), 1, 0x800);
+    } else if (gm_rebound(a, false)) {
+        s.drag = gm_drag(a->speedF, 5.f);
+    }
+    GmHD_cLib_addCalc2_Float(&a->current.pos.y, a->mTargetPos.y, 1.f, 3.f);
+    GmHD_cLib_addCalcAngleS2_IntTarget(&a->mPitchOffset, 0, 1, 0x200);
+    GmHD_cLib_addCalcAngleS2_IntTarget(&a->shape_angle.x, 0, 1, 0x200);
+    if (!first) {
+        if ((a->mWingFlags & 7) == 7 &&
+            GmHD_cLib_distanceAngleS_IntTarget(a->shape_angle.z, 0) < 0x100)
+            a->mTargetRoll = -0x4000;
+        gm_actionSound(a, 0x702F);
+    }
+}
+
+static void gm_travel(gm_class* a, GmStep& s, bool first) {
+    if (s.frozen) return;
+    const float dt = t60_set_dt(.5f);
+    const float vy = a->speed.y;
+    a->speed.y = first || s.restart ? s.fall.begin(vy, a->gravity + s.lift) : s.fall.advance(vy);
+    const bool steering = s.command == GM_ACTION_FLY && s.state != 4;
+    gm_rotate(gm_currentMatrix(), GmRotation::YSet, steering ? s.travelYaw : s16(a->current.angle.y));
+    gm_rotate(gm_currentMatrix(), GmRotation::XMultiply, a->current.angle.x);
+    gabi::Local<cXyz> dir, v;
+    dir->set(0.f, 0.f, a->speedF + s.drag * .25f);
+    GmHD_MtxPosition(dir.get(), v.get());
+    a->speed.x = v->x;
+    a->speed.z = v->z;
+    // Native separation is a displacement, not an acceleration. Apply
+    // it once at close, after the single status move and damage decision.
+    GmHD_fopAcM_posMove(a, gabi::at<void>(0));
+    a->current.pos.y += s.fall.correction();
+    if (s.drag != 0.f) {
+        dir->z = a->speedF;
+        GmHD_MtxPosition(dir.get(), v.get());
+        a->speed.x = v->x;
+        a->speed.z = v->z;
+    }
+    if (!first && a->mActionState != 34 && a->mAction != GM_ACTION_DEMO)
+        GmHD_PSVECAdd(&a->current.pos, &a->mStts.m_cc_move, &a->current.pos);
+    GmHD_BG_check(a);
+    if (first && (a->mAcch.m_flags & 0x20) && a->speed.y != vy + s.fall.dv * .5f)
+        s.fall.dv = 0.f;
+    if (!a->mLarvaType && a->mAction != GM_ACTION_DEMO && a->mAction != GM_ACTION_UCHIWA) {
+        if (a->mAction != GM_ACTION_FLY_DAMAGE) GmHD_wing_ret_set(a);
+        GmHD_cLib_addCalcAngleS2_ShortTarget(&a->shape_angle.z, (s16)a->mTargetRoll, 1, 0x100);
+        GmHD_cLib_addCalcAngleS2_IntTarget(&a->mTargetRoll, 0, 1, 0x100);
+    }
+    GmHD_draw_SUB(a);
+    if (!a->mLarvaType) gm_shapes(a, first, true);
+    t60_set_dt(dt);
+}
+
+static void gm_windLeg(gm_class* a, GmStep& s, bool start) {
+    if (start) {
+        action_uchiwa_dousa(a, true);
+        if (a->mActionState == 21) {
+            s.drag = gm_drag(a->speedF, 3.f);
+            s.lift = gm_drag(a->speed.y, 2.f);
+        } else {
+            a->gravity = -.08f;
+            if (a->current.pos.y < a->mAcch.m_ground_h + 150.f) {
+                a->gravity = a->speed.y = 0.f;
+                a->mActionState = 0;
+                a->mAction = GM_ACTION_FLY;
+            }
+        }
+    }
+    if (a->mActionState == 21) {
+        for (unsigned i = 0; i < 4; ++i) {
+            a->mWingAngles[i].x = l_wingPose.mAngles[i].x;
+            a->mWingAngles[i].y = l_wingPose.mAngles[i].y;
+            a->mWingAngles[i].z = l_wingPose.mAngles[i].z;
+        }
+        if (a->mDamageType != 3) {
+            a->shape_angle.z += s16(a->mAttackCounter / 2);
+            if (!start) {
+                const float dt = t60_set_dt(1.f);
+                GmHD_cLib_addCalcAngleS2_IntTarget(&a->mAttackCounter, 0, 1, 0x100);
+                t60_set_dt(dt);
+            }
+        }
+        if (!start && a->speed.y + .5f * s.lift < .1f && a->speedF + .5f * s.drag < .1f)
+            a->mActionState = 22;
+    }
+    gm_uchiwaOscillation(a, 200);
+    GmHD_cLib_addCalcAngleS2_IntTarget(&a->mTwistAngle.y, 0x2000, 1, 0x1000);
+}
+
+// Read the preceding Move before advancing or exposing another target.
+// Protection is a design timer. Only an accepted result replaces a command.
+static bool gm_contact(gm_class* a, GmStep& s, bool first) {
+    if (a->mLarvaType || a->mAction == GM_ACTION_DEMO || a->mActionState >= 100) return false;
+    const int oldAction = a->mAction, oldState = a->mActionState;
+    if (!gm_bodyHit(a, &s.effects, first)) return false;
+    if (a->mEnemyIce.mFreezeDuration || a->mEnemyIce.mLightShrinkTimer) {
+        s.frozen = true;
+        return true;
+    }
+    if (oldAction == GM_ACTION_GROUND_ATTACK) {
+        if (a->mDamageType == 7) a->health = 0;
+        if (a->health <= 0) {
+            a->mAction = a->mType == 0 ? GM_ACTION_DEMO : GM_ACTION_GROUND_ATTACK;
+            a->mActionState = a->mType == 0 ? 200 : 100;
+        } else {
+            a->mAction = GM_ACTION_GROUND_ATTACK;
+            a->mActionState = a->mDamageType == 3 ? 84 : 80;
+        }
+    }
+    return oldAction != a->mAction || oldState != a->mActionState;
+}
+
+static void gm_command(gm_class* a, GmStep& s) {
+    s.command = a->mAction;
+    s.state = a->mActionState;
+    s.drag = s.lift = 0.f;
+    switch (s.command) {
+    case GM_ACTION_FLY: {
+        const int entry = s.state;
+        action_dousa(a, true);
+        s.state = a->mActionState;
+        if (entry == 4 && s.state == 4) s.drag = gm_drag(a->speedF, 5.f);
+        gm_airHalf(a, s, true);
+        break;
+    }
+    case GM_ACTION_DIVE:
+        s.dive = true;
+        action_totugeki(a, true, false, &s.diveSample);
+        s.stoppedDive = a->mAction == GM_ACTION_GROUND || a->mActionState == 37;
+        break;
+    case GM_ACTION_GROUND:
+        gm_wallMotion(a, &s.wall, false);
+        break;
+    case GM_ACTION_UCHIWA:
+        gm_windLeg(a, s, true);
+        break;
+    case GM_ACTION_GROUND_ATTACK:
+        if (s.state != 101) gm_groundAction(a, &s.ground);
+        if (s.state == 81 || s.state == 85) s.drag = gm_drag(a->speedF, s.state == 81 ? 1.5f : 3.f);
+        break;
+    case GM_ACTION_FLY_DAMAGE:
+        gm_flyDamage(a, true, false);
+        s.drag = gm_drag(a->speedF, 2.f);
+        break;
+    case GM_ACTION_WALL:
+        action_hane_rakka(a, true);
+        s.drag = gm_drag(a->speedF, 5.f);
+        break;
+    }
+    a->speedF += .5f * s.drag;
+}
+
+static void gm_finish(gm_class* a, GmStep& s) {
+    if (s.frozen) return;
+    const float dt = t60_set_dt(.5f);
+    if (gm_contact(a, s, false)) {
+        // This is the first leg of a new reaction. No stale acceleration,
+        // dive or pending shot may be spent after the interruption.
+        s.restart = true;
+        if (!s.frozen) gm_command(a, s);
+    } else {
+        switch (s.command) {
+        case GM_ACTION_FLY:
+            gm_airHalf(a, s, false);
+            break;
+        case GM_ACTION_DIVE:
+            gm_finishDive(a, s);
+            break;
+        case GM_ACTION_GROUND:
+            gm_wallMotion(a, &s.wall, true);
+            break;
+        case GM_ACTION_UCHIWA:
+            gm_windLeg(a, s, false);
+            break;
+        case GM_ACTION_GROUND_ATTACK:
+            if (s.state == 101) gm_groundAction(a, &s.ground);
+            else {
+                if (a->mActionState == 76) gm_rebound(a, true);
+                gm_groundMotion(a);
+            }
+            break;
+        case GM_ACTION_FLY_DAMAGE:
+            a->speedF += .5f * s.drag;
+            gm_flyDamage(a, true, true);
+            break;
+        case GM_ACTION_WALL:
+            GmHD_cLib_addCalc0(&a->scale.x, 1.f, .02f);
+            a->scale.y = a->scale.z = a->scale.x;
+            break;
+        }
+        if (s.command != GM_ACTION_FLY_DAMAGE) a->speedF += .5f * s.drag;
+    }
+    t60_set_dt(dt);
+    if (!s.restart && s.ground.spawn && a->mActionState == 83 && ks_set_rtn(a))
+        a->mActionState = 70;
+    gm_emit(a, s.effects);
+}
+
+static bool gm_begin(gm_class* a, GmStep& s) {
+    if (a->mDemoMode || a->mAction == GM_ACTION_DEMO || a->mEnemyIce.mFreezeTimer ||
+        a->mEnemyIce.mFreezeDuration || a->mEnemyIce.mLightShrinkTimer) return false;
+    // Command timers precede their readers once, including a transition
+    // from one to zero. Timer 6 belongs to the closing particle pass.
+    for (unsigned i = 0; i < 6; ++i)
+        if (a->mTimers[i]) a->mTimers[i] -= 1;
+    gm_contact(a, s, true);
+    if (s.frozen) return true;
+    gm_command(a, s);
+    s.played = !a->mLarvaType && a->mTimers[5] == 0;
+    if (s.played) GmHD_mDoExt_McaMorf_play(a->mpMorf.get(), &a->eyePos, 0, 0);
+    gm_travel(a, s, true);
+    return true;
+}
+
+/* 0214D128 */
+BOOL daGM_Execute(gm_class* actor) {
+    if (!fork60::step()) return TRUE;
+    GmStep sample{};
+    if (hybridMini::middle()) {
+        if (gm_begin(actor, sample)) hybridMini::pair(actor, sample, true);
+        return TRUE;
+    }
+    const bool split = hybridMini::pair(actor, sample);
+    t60w::Guard<gm_class> t60g(actor, gm_t60::ops()); /* true60: the whole frame on the tick30 step */
+    if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
+        return TRUE;
+    t60g.model = true;
+    if ((u8)actor->mLarvaType == 0) {
+        GmHD_fopAcM_setGbaName(actor, 45, 9, 38);
+        if ((s16)actor->mDemoMode != 1) {
+            u8 flags = actor->mWingFlags;
+            if (flags & 4) {
+                gm_removeEmitter(actor->mpEmitters[0], actor->mWingEmitterState[0]);
+                flags = actor->mWingFlags;
+            } else if (gm_wingEmitter(actor, actor->mpEmitters[0], actor->mWingEmitterState[0],
+                                      actor->mWingEmitterTimer[0], 17))
+                flags = actor->mWingFlags;
+            if (flags & 8)
+                gm_removeEmitter(actor->mpEmitters[1], actor->mWingEmitterState[1]);
+            else {
+                bool attached = false;
+                gm_wingEmitter(actor, actor->mpEmitters[1], actor->mWingEmitterState[1],
+                               actor->mWingEmitterTimer[1], 19, &attached);
+                u32 emitter = actor->mpEmitters[1].v;
+                if (attached) {
+                    GmGuest<GmEmitterHD>(emitter)->mGlobalRotation.x = 0x471C;
+                    GmGuest<GmEmitterHD>(emitter)->mGlobalRotation.y = -0x1555;
+                    GmGuest<GmEmitterHD>(emitter)->mGlobalRotation.z = 0;
+                    emitter = actor->mpEmitters[1].v;
+                    GmGuest<GmEmitterHD>(emitter)->mGlobalTranslation.x = 40.0f;
+                    GmGuest<GmEmitterHD>(emitter)->mGlobalTranslation.y = 0.0f;
+                    GmGuest<GmEmitterHD>(emitter)->mGlobalTranslation.z = -30.0f;
+                }
+            }
+        }
+        s16 state = split && sample.dive ? sample.state : s16(actor->mActionState);
+        if ((s16)actor->mTimers[6] != 0 || state == 34 || state == 208) {
+            u8 particleState = actor->mAttackEmitterState;
+            if (particleState == 0 || particleState == 1) {
+                auto& slot = actor->mpEmitters[particleState == 0 ? 2 : 3];
+                u32 emitter = gm_spawnEmitter(actor, particleState == 0 ? 0x81A1 : 0x81A2);
+                slot.v = emitter;
+                if (emitter)
+                    actor->mAttackEmitterState = (u8)actor->mAttackEmitterState + 1;
+            }
+            if ((split && sample.dive ? state : s16(actor->mActionState)) == 34)
+                actor->mTimers[6] = 45;
+            gm_attachEmitter(actor, actor->mpEmitters[2], 3);
+            gm_attachEmitter(actor, actor->mpEmitters[3], 3);
+        } else {
+            gm_removeEmitter(actor->mpEmitters[2], actor->mAttackEmitterState);
+            gm_removeEmitter(actor->mpEmitters[3], actor->mAttackEmitterState);
+        }
+        if ((u8)actor->mLarvaType == 0 && GmHD_enemy_ice(&actor->mEnemyIce)) {
+            u32 model = GmGuest<mDoExt_McaMorf>(actor->mpMorf.v)->mpModel.v;
+            gm_copyMatrix(gabi::ea(&l_matrixStack), model + 0xC8);
+            GmHD_mDoExt_McaMorf_calc(actor->mpMorf.get());
+            actor->attention_info.position.x = (f32)actor->mJointPositions[0].x;
+            actor->eyePos.copy(*&actor->mJointPositions[0]);
+            actor->attention_info.position.y = (f32)actor->mJointPositions[0].y + 100.0f;
+            actor->attention_info.position.z = (f32)actor->mJointPositions[0].z;
+            return TRUE;
+        }
+    }
+    for (u32 i = split ? 6 : 0; i < 7; ++i) {
+        s16 timer = actor->mTimers[i];
+        if (timer != 0)
+            actor->mTimers[i] = timer - 1;
+    }
+    if (split) {
+        gm_finish(actor, sample);
+        if (sample.frozen) return TRUE;
+    } else {
+    switch ((u8)actor->mAction) {
+    case GM_ACTION_FLY:
+        action_dousa(actor);
+        break;
+    case GM_ACTION_WALL:
+        action_hane_rakka(actor);
+        break;
+    case GM_ACTION_UCHIWA:
+        action_uchiwa_dousa(actor);
+        break;
+    case GM_ACTION_DIVE:
+        action_totugeki(actor);
+        break;
+    case GM_ACTION_GROUND:
+        GmHD_action_kabehari(actor);
+        break;
+    case GM_ACTION_FLY_DAMAGE:
+        GmHD_action_fly_damage(actor);
+        break;
+    case GM_ACTION_GROUND_ATTACK:
+        GmHD_action_ground_attack(actor);
+        break;
+    case GM_ACTION_DEMO:
+        GmHD_action_demo(actor);
+        break;
+    }
+    }
+    gm_rotate(gm_currentMatrix(), GmRotation::YSet, actor->current.angle.y);
+    gm_rotate(gm_currentMatrix(), GmRotation::XMultiply, actor->current.angle.x);
+    gabi::Local<cXyz> direction, velocity, center;
+    direction->x = 0.0f;
+    direction->y = 0.0f;
+    direction->z = (f32)actor->speedF;
+    GmHD_MtxPosition(direction.get(), velocity.get());
+    f32 vertical = (f32)actor->speed.y + (f32)actor->gravity;
+    actor->speed.x = (f32)velocity->x;
+    actor->speed.z = (f32)velocity->z;
+    if (!split) actor->speed.y = vertical;
+    u8 larva = actor->mLarvaType;
+    if (!split && vertical < -100.0f)
+        actor->speed.y = -100.0f;
+    if (!larva) {
+        u8 action = actor->mAction;
+        if (!split && action != 20) {
+            bool groundAction = action == 10;
+            if (action != 10) {
+                GmHD_body_atari_check(actor);
+                action = actor->mAction;
+            }
+            bool twist = true;
+            if (action == 5 && !groundAction) {
+                // Damage already selected the wing pose.
+            } else if (action == 2 && !groundAction) {
+                twist = false;
+            } else {
+                GmHD_wing_ret_set(actor);
+                twist = (u8)actor->mAction != GM_ACTION_UCHIWA;
+            }
+            if (twist) {
+                GmHD_cLib_addCalcAngleS2_ShortTarget(&actor->shape_angle.z, (s16)actor->mTargetRoll,
+                                                     1, 0x100);
+                GmHD_cLib_addCalcAngleS2_IntTarget(&actor->mTargetRoll, 0, 1, 0x100);
+            }
+        }
+        if ((s16)actor->mTimers[5] == 0) {
+            s32 material = 0;
+            if ((u32)actor->mAcch.m_flags & 0x20) {
+                void* play = gm_play();
+                material =
+                    GmHD_dBgS_GetMtrlSndId(&GmGuest<dComIfG_inf_c>(gabi::ea(play))->play.mBgS,
+                                           static_cast<cBgS_PolyInfo*>(&actor->mAcch.m_gnd));
+            }
+            s32 reverb = GmHD_dComIfGp_getReverb((s8)actor->current.roomNo);
+            const float dt = t60::dt();
+            if (split && sample.played) t60_set_dt(.5f);
+            GmHD_mDoExt_McaMorf_play(actor->mpMorf.get(), &actor->eyePos, material, reverb);
+            if (split && sample.played) t60_set_dt(dt);
+        }
+        s16 colour = actor->mBrkIndex;
+        u32 brkIndex = colour == 1 ? 2 : colour == 2 ? 1 : colour == 3 ? 3 : 0;
+        GmHD_mDoExt_baseAnm_play(actor->mpBrkAnms[brkIndex].get());
+        if (!split) gm_shapes(actor, false, false);
+    }
+    if (split) {
+        gm_travel(actor, sample, false);
+        return TRUE;
     }
     bool noStatus = (s16)actor->mActionState == 34 || (u8)actor->mAction == GM_ACTION_DEMO;
     GmHD_fopAcM_posMove(actor, noStatus ? gabi::at<void>(0) : &actor->mStts);

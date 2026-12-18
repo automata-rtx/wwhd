@@ -1,5 +1,6 @@
 // Gohdan movement and HD-inlined action dispatch; verified against the original.
 #include "d/actor/d_a_bst_move.h"
+#include "d/actor/d_a_tower_hybrid.h"
 
 #include <cmath>
 using namespace bst_move_names;
@@ -173,25 +174,29 @@ static void stay(bst_class* actor, f32 zero, f32 one, f32 ten) {
 }
 
 /* inlined into daBst_move */
-static void fly(bst_class* actor, f32 zero, f32 one, f32 half, f32 ten) {
+static void fly(bst_class* actor, f32 zero, f32 one, f32 half, f32 ten, bool first = false) {
     bst_class* i_this = actor;
     void* play = BstMove_play();
     u8 part = (u8)i_this->mBstPartType;
     u32 player =
         gabi::ea((fopAc_ac_c*)reinterpret_cast<dComIfG_inf_c*>(play)->play.mPlayerInfo[0].mpPlayer);
     s16 timer = (s16)i_this->mState;
-    if (part && (s16)i_this->mPrevAction == 6)
+    if (!first && part && (s16)i_this->mPrevAction == 6)
         *reinterpret_cast<be<u8>*>(&i_this->health) = 4;
-    i_this->mPrevAction = 1;
+    if (!first) i_this->mPrevAction = 1;
     if (timer == 0)
         BstMove_setHandCo(actor, 1);
     u32 head = (u32)bstMoveGlobals().boss;
     bool face = (s8)bstMoveActor(head)->mDemoCamMode != 0;
-    if (!face && ((s16)i_this->mUpdateLastFacingDirIfMultipleOf32 & 31) == 0)
+    if (!first && !face && ((s16)i_this->mUpdateLastFacingDirIfMultipleOf32 & 31) == 0)
         face = BstMove_random(one) < half;
-    if (face)
+    if (!first && face)
         i_this->mLastCheckedPlayerFacingDir = (s16)bstMoveActor(player)->shape_angle.y;
     s16 state = (s16)i_this->mDamage;
+    if (first && state < 2) {
+        BstMove_moveFly(actor, 0);
+        return;
+    }
     if (state == 0) {
         part = (u8)i_this->mBstPartType;
         u16 animation = (u16)bstMove_fly_anm()[part];
@@ -307,7 +312,7 @@ static void fly(bst_class* actor, f32 zero, f32 one, f32 half, f32 ten) {
         }
     }
     BstMove_moveFly(actor, 0);
-    if ((u8)i_this->mBstPartType == 0 && (s16)i_this->mBombArrowDropTimer == 0) {
+    if (!first && (u8)i_this->mBstPartType == 0 && (s16)i_this->mBombArrowDropTimer == 0) {
         u32 save = (u32)bstMoveSaveTable();
         if ((u8)bstMoveSave(save)->mArrowNum == 0 || (u8)bstMoveSave(save)->mBombNum == 0) {
             i_this->mBombArrowDropTimer = 600;
@@ -550,6 +555,61 @@ static void damage(bst_class* actor, f32 zero, f32 one) {
         i_this->mDamage = 0;
     }
 }
+static fork60::tower::Sample bstPull{};
+static u32 bstPullId;
+static void bstPullBomb(bst_class* i_this, u32 bomb, float one, float limit) {
+    f32 target = (f32)i_this->current.pos.x, step = limit;
+    BstMove_approach(&bstMoveActor(bomb)->current.pos.x, target, one, step);
+    target = gabi::fadds_ppc((f32)i_this->current.pos.y, (f32)bstMoveConstants().mNinety);
+    target = gabi::fadds_ppc(target, (f32)bstMoveTuning().mRegF[11]);
+    step = limit;
+    BstMove_approach(&bstMoveActor(bomb)->current.pos.y, target, one, step);
+    target = (f32)i_this->current.pos.z;
+    step = limit;
+    BstMove_approach(&bstMoveActor(bomb)->current.pos.z, target, one, step);
+}
+
+static bool bstCatchBomb(bst_class* i_this) {
+    u32 bomb = 0;
+    if (BstMove_checkCoHit(&i_this->mHandHurtCyl)) {
+        u32 hit = BstMove_getCoHitObject(&i_this->mHandHurtCyl);
+        if (hit) {
+            u32 info = (u32)bstMoveCollisionObject(hit)->mpGObjInf;
+            if (info)
+                bomb = (u32)bstMoveCollisionInfo(info)->mpActor;
+        }
+    }
+    bool captured = false;
+    if (bomb && (s16)bstMoveActor(bomb)->mProcName == 0x126 &&
+        !BstMove_bombCheckExplode(bstMoveOpaque(bomb))) {
+        if (BstMove_bombGetRestTime(bstMoveOpaque(bomb)) > 1) {
+            i_this->mBombId = (u32)bstMoveActor(bomb)->mBsPcId;
+            BstMove_bombSetCarry(bstMoveOpaque(bomb));
+            BstMove_bombChangeState(bstMoveOpaque(bomb), 2);
+            BstMove_bombSetNoHit(bstMoveOpaque(bomb));
+            BstMove_bombSetRestTime(bstMoveOpaque(bomb), 200);
+            s16 state = (s16)i_this->mDamage;
+            i_this->mDamage = (s16)(state + 1);
+            i_this->mTimers[0] = 10;
+            captured = true;
+        }
+    }
+    return captured;
+}
+static void bstHoldBomb(u32 bomb,float zero) {
+    bstMoveActor(bomb)->gravity = zero;
+    bstMoveActor(bomb)->speedF = zero;
+    bstMoveActor(bomb)->speed.x = zero;
+    bstMoveActor(bomb)->speed.y = zero;
+    bstMoveActor(bomb)->speed.z = zero;
+    bstMoveActor(bomb)->current.angle.x = 0;
+    bstMoveActor(bomb)->current.angle.y = 0;
+    bstMoveActor(bomb)->current.angle.z = 0;
+    bstMoveActor(bomb)->shape_angle.x = 0;
+    bstMoveActor(bomb)->shape_angle.y = 0;
+    bstMoveActor(bomb)->shape_angle.z = 0;
+}
+
 /* inlined into daBst_move */
 static void head_damage(bst_class* actor, f32 zero, f32 one) {
     bst_class* i_this = actor;
@@ -635,30 +695,7 @@ static void head_damage(bst_class* actor, f32 zero, f32 one) {
             i_this->mDamage = (s16)(state + 1);
         }
     } else if (state == 3) {
-        u32 bomb = 0;
-        if (BstMove_checkCoHit(&i_this->mHandHurtCyl)) {
-            u32 hit = BstMove_getCoHitObject(&i_this->mHandHurtCyl);
-            if (hit) {
-                u32 info = (u32)bstMoveCollisionObject(hit)->mpGObjInf;
-                if (info)
-                    bomb = (u32)bstMoveCollisionInfo(info)->mpActor;
-            }
-        }
-        bool captured = false;
-        if (bomb && (s16)bstMoveActor(bomb)->mProcName == 0x126 &&
-            !BstMove_bombCheckExplode(bstMoveOpaque(bomb))) {
-            if (BstMove_bombGetRestTime(bstMoveOpaque(bomb)) > 1) {
-                i_this->mBombId = (u32)bstMoveActor(bomb)->mBsPcId;
-                BstMove_bombSetCarry(bstMoveOpaque(bomb));
-                BstMove_bombChangeState(bstMoveOpaque(bomb), 2);
-                BstMove_bombSetNoHit(bstMoveOpaque(bomb));
-                BstMove_bombSetRestTime(bstMoveOpaque(bomb), 200);
-                state = (s16)i_this->mDamage;
-                i_this->mDamage = (s16)(state + 1);
-                i_this->mTimers[0] = 10;
-                captured = true;
-            }
-        }
+        const bool captured=bstCatchBomb(i_this);
         if (captured)
             processBomb = true;
         else if ((s16)i_this->mTimers[0] == 0) {
@@ -671,26 +708,10 @@ static void head_damage(bst_class* actor, f32 zero, f32 one) {
     if (processBomb) {
         u32 bomb = bstHeldBomb(i_this);
         if (bomb) {
-            bstMoveActor(bomb)->gravity = zero;
-            bstMoveActor(bomb)->speedF = zero;
-            bstMoveActor(bomb)->speed.x = zero;
-            bstMoveActor(bomb)->speed.y = zero;
-            bstMoveActor(bomb)->speed.z = zero;
-            bstMoveActor(bomb)->current.angle.x = 0;
-            bstMoveActor(bomb)->current.angle.y = 0;
-            bstMoveActor(bomb)->current.angle.z = 0;
-            bstMoveActor(bomb)->shape_angle.x = 0;
-            bstMoveActor(bomb)->shape_angle.y = 0;
-            bstMoveActor(bomb)->shape_angle.z = 0;
-            f32 target = (f32)i_this->current.pos.x, step = (f32)bstMoveConstants().mThirty;
-            BstMove_approach(&bstMoveActor(bomb)->current.pos.x, target, one, step);
-            target = gabi::fadds_ppc((f32)i_this->current.pos.y, (f32)bstMoveConstants().mNinety);
-            target = gabi::fadds_ppc(target, (f32)bstMoveTuning().mRegF[11]);
-            step = (f32)bstMoveConstants().mThirty;
-            BstMove_approach(&bstMoveActor(bomb)->current.pos.y, target, one, step);
-            target = (f32)i_this->current.pos.z;
-            step = (f32)bstMoveConstants().mThirty;
-            BstMove_approach(&bstMoveActor(bomb)->current.pos.z, target, one, step);
+            bstHoldBomb(bomb,zero);
+            const bool second = fork60::boss::paired() && bstPull.follows(i_this) &&
+                                bstPullId == bomb;
+            bstPullBomb(i_this,bomb,one,second ? 15.f : (f32)bstMoveConstants().mThirty);
         }
         if ((s16)i_this->mTimers[0] == 0) {
             BstMove_anmInit(actor, dRes_INDEX_BST_BCK_BOM_NOMI_e, one, 0, one, -1);
@@ -859,6 +880,206 @@ static void head_hukki(bst_class* actor, f32 zero, f32 one) {
     BstMove_approach(&i_this->mMoveParam.y, one, one, (f32)bstMoveConstants().mProgressStep);
 }
 
+static void bstRecoil(bst_class* i_this, float zero, float one, fork60::tower::Point* half=nullptr) {
+    f32 recoil = (f32)i_this->mHeadHurtSpeed, threshold = (f32)bstMoveConstants().mRecoilCutoff;
+    if (recoil > threshold) {
+        cXyz local;
+        cXyz delta;
+        local.x = zero;
+        local.y = zero;
+        local.z = recoil;
+        u32 matrix = (u32)bstMoveCalcMatrix();
+        s16 yaw = (s16)i_this->mHurtRecoilAngle1;
+        BstMove_rotateY(bstMoveOpaque(matrix), yaw);
+        matrix = (u32)bstMoveCalcMatrix();
+        s16 pitch = (s16)i_this->mHurtRecoilAngle2;
+        BstMove_rotateXMultiply(bstMoveOpaque(matrix), pitch);
+        BstMove_transformVector(&local, &delta);
+        if (half) *half={delta.x*.5f,delta.y*.5f,delta.z*.5f};
+        else BstMove_vectorAdd(&i_this->current.pos, &delta, &i_this->current.pos);
+        BstMove_approachZero(&i_this->mHeadHurtSpeed, one, (f32)bstMoveConstants().mRecoilDecay);
+    }
+}
+
+// The head and both hands share action globals but have independent motion.
+struct BstStroke : fork60::tower::Motion {
+    bool reacted;
+    fork60::tower::Point spent;
+    float shake, offsetX, offsetY, offsetZ;
+    fork60::tower::Point target;
+};
+static BstStroke bstStrokes[3]{};
+// Recoil has its own phase. A hit delivered at close finishes its
+// first impulse on the next midpoint, including the final decay step.
+struct BstKick : fork60::tower::Sample {
+    fork60::tower::Point half;
+    float midSpeed,endSpeed;
+    s16 yaw,pitch;
+};
+static BstKick bstKicks[3]{};
+
+static void bstStepRecoil(bst_class* a,BstStroke& stroke,bool first,bool second,bool fresh) {
+    if (!fork60::boss::paired()) {
+        bstRecoil(a,0,1);
+        return;
+    }
+    auto& kick=bstKicks[(u8)a->mBstPartType];
+    if (!fresh && kick.follows(a) && kick.midSpeed==a->mHeadHurtSpeed &&
+        kick.yaw==a->mHurtRecoilAngle1 && kick.pitch==a->mHurtRecoilAngle2) {
+        a->mHeadHurtSpeed=kick.endSpeed;
+        kick.address=0;
+    } else {
+        kick.address=0;
+        kick.half={};
+        const float start=a->mHeadHurtSpeed;
+        if (start>bstMoveConstants().mRecoilCutoff) {
+            bstRecoil(a,0,1,&kick.half);
+            kick.mark(a);
+            kick.yaw=a->mHurtRecoilAngle1;
+            kick.pitch=a->mHurtRecoilAngle2;
+            kick.endSpeed=a->mHeadHurtSpeed;
+            kick.midSpeed=(start+kick.endSpeed)*.5f;
+            a->mHeadHurtSpeed=kick.midSpeed;
+        }
+    }
+    auto& p=a->current.pos;
+    // A clean axis was recomputed from the interval start. An axis
+    // corrected by terrain already contains the first displacement.
+    p.x+=kick.half.x+(second && !stroke.x.changed ? stroke.spent.x : 0.f);
+    p.y+=kick.half.y+(second && !stroke.y.changed ? stroke.spent.y : 0.f);
+    p.z+=kick.half.z+(second && !stroke.z.changed ? stroke.spent.z : 0.f);
+    if (first) {
+        stroke.spent=kick.half;
+        stroke.x.middle=p.x; stroke.y.middle=p.y; stroke.z.middle=p.z;
+    }
+}
+
+
+static void bstFirst(bst_class* a, BstStroke& stroke) {
+    auto native = fork60::tower::Native{};
+    const int part=a->mBstPartType;
+    // Co is a separation, not a velocity. Spend the correction before
+    // evaluating steering. ChkCo may replace it on this same step.
+    auto& separation=a->mStts.m_cc_move;
+    BstMove_vectorAdd(&a->current.pos,&separation,&a->current.pos);
+    separation.x=0; separation.y=0; separation.z=0;
+    const int before=a->mActionType;
+    const int immunity=a->mState, sound=a->mDamageTimer;
+    // The native reader gives eye 0 priority and cancels an attacking
+    // partner. Leave an expiring guard's contact to its closing reader.
+    BstMove_damageCheck(a);
+    stroke.reacted=before!=a->mActionType &&
+        (a->mActionType==ACTION_DAMAGE_e || a->mActionType==ACTION_HEAD_DAMAGE_e);
+    if (part) {
+        if (!immunity && a->mHandHurtCyl.ChkTgHit()) a->mHandHurtCyl.ClrTgHit();
+        if (!sound) for (auto& finger : a->mFingerSphs)
+            if (finger.ChkTgHit()) finger.ClrTgHit();
+    } else {
+        if (!immunity) for (auto& eye : a->mEyeSphs)
+            if (eye.ChkTgHit()) eye.ClrTgHit();
+        if (!sound && a->mHeadHurtCyl.ChkTgHit()) a->mHeadHurtCyl.ClrTgHit();
+    }
+    if (!part && a->mActionType==ACTION_HEAD_DAMAGE_e && a->mDamage==3)
+        bstCatchBomb(a);
+    const int action=a->mActionType, sub=a->mDamage;
+    stroke.begin(a,action,sub,a->mMoveParam.y);
+    stroke.target.get(a->mTargetPos);
+    stroke.shake=a->mMoveParam.z;
+    stroke.offsetX=a->mBodyOffsetX;
+    stroke.offsetY=a->mBodyOffsetY;
+    stroke.offsetZ=a->mBodyOffsetZ;
+    const int timer=a->mTimers[0];
+    const int closingTimer=timer ? timer-1 : 0;
+    float bend=0.f;
+    BstMove_setHandAt(a,0);
+    BstMove_setHandCo(a,0);
+    a->mHeadHurtCyl.mObjAt.mSPrm &= ~1u;
+    switch (action) {
+    case ACTION_FLY_e:
+        fly(a,0,1,.5f,10,true);
+        break;
+    case ACTION_SLEEP_e:
+        BstMove_setHandCo(a,1);
+        a->speedF=10.f+bstMoveTuning().mRegF[6];
+        a->mMoveParam.x=500.f+bstMoveTuning().mRegF[5];
+        BstMove_moveFly(a,0);
+        break;
+    case ACTION_BEAM_ATTACK_e:
+        BstMove_beamAttack(a);
+        break;
+    case ACTION_HARAI_ATTACK_e:
+        if (sub) BstMove_haraiAttack(a);
+        break;
+    case ACTION_PAA_ATTACK_e:
+        if (sub) BstMove_paaAttack(a);
+        break;
+    case ACTION_KUMI_ATTACK_e:
+        if (sub) BstMove_kumiAttack(a);
+        if (sub==4) bend=-(float(a->speed.y)-stroke.y.velocity)*.125f;
+        break;
+    case ACTION_DOWN_ATTACK_e:
+        BstMove_approachAngle(&a->shape_angle.x,0,10,0x200);
+        if (sub==3 || sub==4) BstMove_approach(&a->mBodyOffsetY,-200,1,25);
+        if (sub==1) {
+            BstMove_approach(&a->speedF,40.f,1.f,1.f+bstMoveTuning().mRegF[13]);
+            a->mMoveParam.x=2000.f+bstMoveTuning().mRegF[5];
+            BstMove_approachAngle(&a->shape_angle.y,a->current.angle.y,4,0x400);
+            BstMove_moveFly(a,0);
+        } else if (sub==2 || sub==3) {
+            bstDownApproach(a,0,.5f);
+            bstDownApproach(a,8,.5f);
+            if (sub==2) {
+                bstDownApproach(a,4,.5f);
+                BstMove_approachAngle(&a->shape_angle.y,a->current.angle.y,4,0x4000);
+            }
+            else {
+                BstMove_approachAngle(&a->shape_angle.y,a->mDownAttackYaw,4,0x1000);
+                BstMove_approachAngle(&a->shape_angle.z,a->mFacingDir,4,0x1000);
+                if (!timer) BstMove_setHandAt(a,1);
+                const float g=closingTimer ? .5f+bstMoveTuning().mRegF[14] : -60.f-bstMoveTuning().mRegF[3];
+                a->current.pos.y+=a->speed.y;
+                a->speed.y+=g;
+                bend=-g*.125f;
+            }
+        }
+        break;
+    case ACTION_HEAD_DAMAGE_e:
+        BstMove_approachAngle(&a->shape_angle.x,0,8,0x200);
+        BstMove_approachAngle(&a->shape_angle.z,0,8,0x200);
+        if (sub==1 && !closingTimer) {
+            const float g=-5.f-bstMoveTuning().mRegF[13];
+            a->current.pos.y+=a->speed.y;
+            a->speed.y+=g;
+            bend=-g*.125f;
+        } else if (sub==4) {
+            const u32 bomb=bstHeldBomb(a);
+            if (bomb) {
+                bstHoldBomb(bomb,0);
+                bstPull.mark(a);
+                bstPullId=bomb;
+                bstPullBomb(a,bomb,1,15);
+            }
+        }
+        break;
+    case ACTION_HEAD_HUKKI_e:
+        BstMove_approach(&a->current.pos.y,400.f+bstMoveTuning().mRegF[11],
+                         bstMoveConstants().mPositionChaseRatio,40.f*a->mMoveParam.y);
+        break;
+    }
+    stroke.half(a,a->mMoveParam.y,bend);
+    bstStepRecoil(a,stroke,true,false,stroke.reacted);
+    a->mMoveParam.z=(stroke.shake+float(a->mMoveParam.z))*.5f;
+    a->mBodyOffsetX=(stroke.offsetX+float(a->mBodyOffsetX))*.5f;
+    a->mBodyOffsetY=(stroke.offsetY+float(a->mBodyOffsetY))*.5f;
+    a->mBodyOffsetZ=(stroke.offsetZ+float(a->mBodyOffsetZ))*.5f;
+    if ((sub==3 && action==ACTION_DOWN_ATTACK_e) || (sub==4 && action==ACTION_KUMI_ATTACK_e)) {
+        const float floor=150.f+bstMoveTuning().mRegF[4];
+        if (a->current.pos.y<floor) a->current.pos.y=floor;
+    }
+    if (action==ACTION_HEAD_DAMAGE_e && sub==1 && a->current.pos.y<bstMoveTuning().mRegF[14])
+        a->current.pos.y=bstMoveTuning().mRegF[14];
+}
+
 /* 020EB4BC */
 void daBst_move(bst_class* actor) {
 
@@ -876,6 +1097,20 @@ void daBst_move(bst_class* actor) {
             return;
         }
     }
+    auto& stroke=bstStrokes[part];
+    if (fork60::boss::middle()) {
+        bstFirst(actor,stroke);
+        return;
+    }
+    const bool second=fork60::boss::paired() &&
+        stroke.resume(actor,actor->mActionType,actor->mDamage,actor->mMoveParam.y);
+    if (second) {
+        stroke.target.put(actor->mTargetPos);
+        actor->mMoveParam.z=stroke.shake;
+        actor->mBodyOffsetX=stroke.offsetX;
+        actor->mBodyOffsetY=stroke.offsetY;
+        actor->mBodyOffsetZ=stroke.offsetZ;
+    }
     BstMove_setHandAt(actor, 0);
     BstMove_setHandCo(actor, 0);
     u32 flags = (u32) * reinterpret_cast<be<u32>*>(&i_this->mHeadHurtCyl);
@@ -884,7 +1119,9 @@ void daBst_move(bst_class* actor) {
     *reinterpret_cast<be<u32>*>(&i_this->mHeadHurtCyl) = flags & ~1u;
     f32 half = (f32)bstMoveConstants().mHalf, ten = (f32)bstMoveConstants().mTen;
     bool movement = false;
-    switch (action) {
+    // Reaction state zero belongs to the next decision, as for a
+    // native hit read after the action dispatcher.
+    if (!(second && stroke.reacted)) switch (action) {
     case ACTION_STAY_e:
         stay(actor, zero, one, ten);
         movement = true;
@@ -947,7 +1184,12 @@ void daBst_move(bst_class* actor) {
             intensity = 100;
         BstMove_soundSe(actor, part ? 0x7036 : 0x7038, intensity);
     }
+    const int beforeHit=i_this->mActionType;
     BstMove_damageCheck(actor);
+    if (fork60::boss::paired() && beforeHit!=i_this->mActionType) {
+        BstMove_setHandAt(actor,0);
+        i_this->mHeadHurtCyl.mObjAt.mSPrm &= ~1u;
+    }
     if (gabi::ea(&i_this->mStts.m_cc_move)) {
         f32 offset = (f32)i_this->mStts.m_cc_move.x, x = (f32)i_this->current.pos.x;
         x = gabi::fadds_ppc(x, offset);
@@ -959,23 +1201,8 @@ void daBst_move(bst_class* actor) {
         f32 z = (f32)i_this->current.pos.z;
         i_this->current.pos.z = gabi::fadds_ppc(z, offset);
     }
-    f32 recoil = (f32)i_this->mHeadHurtSpeed, threshold = (f32)bstMoveConstants().mRecoilCutoff;
-    if (recoil > threshold) {
-        cXyz local;
-        cXyz delta;
-        local.x = zero;
-        local.y = zero;
-        local.z = recoil;
-        u32 matrix = (u32)bstMoveCalcMatrix();
-        s16 yaw = (s16)i_this->mHurtRecoilAngle1;
-        BstMove_rotateY(bstMoveOpaque(matrix), yaw);
-        matrix = (u32)bstMoveCalcMatrix();
-        s16 pitch = (s16)i_this->mHurtRecoilAngle2;
-        BstMove_rotateXMultiply(bstMoveOpaque(matrix), pitch);
-        BstMove_transformVector(&local, &delta);
-        BstMove_vectorAdd(&i_this->current.pos, &delta, &i_this->current.pos);
-        BstMove_approachZero(&i_this->mHeadHurtSpeed, one, (f32)bstMoveConstants().mRecoilDecay);
-    }
+    if (second) stroke.finish(actor);
+    bstStepRecoil(actor,stroke,false,second,beforeHit!=actor->mActionType);
 }
 
 /* WWHD glue

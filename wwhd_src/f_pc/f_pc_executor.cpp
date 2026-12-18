@@ -67,6 +67,14 @@ BOOL fpcEx_IsExist(u32 i_id) {
 /* 025DE58C */
 BOOL fpcEx_Execute(base_process_class* i_proc) {
     if (i_proc->mInitState != 2 || fpcPause_IsEnable(i_proc, 1) == 1) {
+#if defined(GABI_GAME_BUILD) && GABI_T60
+        // FORK: the framework can skip Execute on an initialized play scene.
+        // Keep its schedule without waking a paused scene or reading a
+        // partially constructed one (d_s_play.h mMode, MODE_GAME).
+        if (i_proc->mInitState == 2 && i_proc->mProfName == 7 && fork60::mode() == 1 &&
+            gabi::load<u32>(gabi::ea(i_proc) + 0xB64) == 1)
+            wwhd_t60_world60 = 1;
+#endif
         if (t60_frame_work_proc(i_proc->mProfName))
             wwhd_t60_input_after_scene();  // FORK: skipped scene still ends the UI read
         return FALSE;
@@ -123,7 +131,9 @@ BOOL fpcEx_Execute(base_process_class* i_proc) {
     // (rule 14, carrier-bg pair: the camera follows Link; while Link is held on an unconverted carrier the
     // converted camera chased a target that moves on the tick30 step only and lagged it (eye 2-10 units). The camera
     // (0x1DC) is held with Link: both run on the tick30 step at dt 1 then, as at 30 Hz.)
-    if (converted && (s16)i_proc->mProfName == 0x1DC) {
+    // FORK: Hybrid still samples manual orbit/aim on a slow carrier.
+    // The automatic camera restores its base for the closing follow step.
+    if (converted && (s16)i_proc->mProfName == 0x1DC && !(fork60::mode() == 1 && t60::steps() == 2)) {
         const u32 player = gabi::load<u32>(dComIfGp_ea() + PLAY_OFF(mpPlayerPtr[0]));
         if (player != 0 && t60_held(gabi::load<u32>(player + 4) /* base.mBsPcId */)) {
             converted = false;
@@ -133,9 +143,24 @@ BOOL fpcEx_Execute(base_process_class* i_proc) {
     // vector on each of his steps and he sets its mode; it runs on every step only while Link does, else as at 30 Hz)
     if (converted && (s16)i_proc->mProfName == 0xA9) {
         const u32 player = gabi::load<u32>(dComIfGp_ea() + PLAY_OFF(mpPlayerPtr[0]));
-        if (player == 0 || !t60_converted(gabi::load<s16>(player + 0x0E) /* base.mProfName */) ||
-            t60_held(gabi::load<u32>(player + 4) /* base.mBsPcId */)) {
+        if (player == 0 || !t60_converted(gabi::load<s16>(player + 0x0E))) {
             converted = false;
+        } else if (t60_held(gabi::load<u32>(player + 4))) {
+            converted = false;
+#if defined(GABI_GAME_BUILD) && GABI_T60
+            // FORK: a shot already in flight travels independently of the rider.
+            // Latch the choice for both halves, even if Link changes the command
+            // at close. Pull and launch still need Link's matching update.
+            if (fork60::mode() == 1 && t60::steps() == 2) {
+                const u32 key = 0xA9000000u ^ u32(i_proc->mBsPcId);
+                if (t60::first_step()) {
+                    converted = i_proc->mParameters == 1; // daHookshot_c::Mode_Shot
+                    wwhd_t60_latch_set(key, t60_step_counter() + u32(converted));
+                } else {
+                    converted = wwhd_t60_latch_pending(key, t60_step_counter()) != 0;
+                }
+            }
+#endif
         }
     }
     f32 dt = converted ? t60_step_dt() : 1.0f;

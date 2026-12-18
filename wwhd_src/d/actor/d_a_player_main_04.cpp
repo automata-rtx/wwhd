@@ -13,6 +13,7 @@
  * the frame update and player teardown. Its private views preserve HD callback and renderer tails.
  */
 #include "d/actor/d_a_player_main_04.h"
+#include "d/actor/d_a_player_swim_hybrid.h"
 #include "true60.h"
 #include "m_Do/m_Do_ext_animation_t60.h"
 #include "d/actor/d_a_player_t60.h"
@@ -88,6 +89,7 @@ static const be<u16>* const aura_model_joint = gabi::at<be<u16>>(0x10035AA0);
 #include "d/actor/d_a_player_lavarel_t60.h" /* true60 */
 #include "d/t60_whole_carrier.h"
 #include "d/actor/fork_lift_carrier.h"
+#include "d/actor/fork_surface_rate.h"
 
 /* FORK (docs/fork/hfr-play-issues.md, round 4): the baton's note flag (daPyRFlg0_TACT_INPUT, set by procTactWait's
  * judge on the frame's first step) held over the frame's later steps. execute clears mResetFlg0 on every step, so the
@@ -188,7 +190,7 @@ static inline bool lk_hybridPhysicalCarrier(fopAc_ac_c* carrier) {
         return false;
     const u32 actor = gabi::ea(carrier);
     const s16 profile = gabi::load<s16>(actor + 0x0E);
-    return fork60::lift::stepping(actor) ||
+    return fork60::surface_rate::physical(actor) || fork60::lift::stepping(actor) ||
            (fork60::lift::physicalProfile(profile) &&
             !t60wc::isWhole(actor) &&
             !t60_held(gabi::load<u32>(actor + 4)));
@@ -199,6 +201,8 @@ static inline bool lk_hybridPhysicalCarrier(fopAc_ac_c* carrier) {
 static inline bool lk_t60CarrierUnconverted(fopAc_ac_c* carrier) {
     // FORK: an observed physical lift step supersedes a persistent whole
     // marker from before the mode switch. Keep the ordinary fallback otherwise.
+    if (carrier && fork60::enabled() && fork60::surface_rate::managed(fpcM_GetName(carrier)))
+        return !fork60::surface_rate::physical(gabi::ea(carrier));
     if (carrier && fork60::lift::stepping(gabi::ea(carrier)))
         return false;
     /* (extension, d/t60_whole_carrier.h): a converted carrier in the whole form moves
@@ -4233,7 +4237,9 @@ void daPy_lk_c::setCollision() {
         // readers. The closing Move still supplies the original long sweep
         // to frame-only receivers. See fork_blade_server.h.
         const bool blade = fork60::blade::active() && t60::dt() == .5f &&
-                           mEquipItem == LinkItemConstants::daPyItem_SWORD_e;
+                           (mEquipItem == LinkItemConstants::daPyItem_SWORD_e ||
+                            fork60::blade::hammer(mEquipItem));
+        const bool hammer = blade && fork60::blade::hammer(mEquipItem);
         const bool midBlade = blade && !t60::tick30();
         if (lkT60_atFrameSet() || midBlade) {
             const bool started = (rflg & LinkCollisionConstants::daPyRFlg0_UNK1) || lkT60_atStartedInFrame();
@@ -4288,11 +4294,12 @@ void daPy_lk_c::setCollision() {
             if (blade)
                 fork60::blade::mark(spin ? gabi::ea(&mAtCyl) : gabi::ea(&mAtCps[0]), start, extra);
             LinkCollision_setCollider(&mAtCyl);
-            LinkCollision_setMass(&mAtCyl); // FORK: vegetation samples both physical poses
+            if (!hammer || !midBlade) LinkCollision_setMass(&mAtCyl);
             for (u32 i = 0; i < 3; i++) {
                 if (extra && i) mAtCps[i].mObjAt.mSPrm = mAtCps[i].mObjAt.mSPrm | 1;
                 LinkCollision_setCollider(&mAtCps[i]);
-                LinkCollision_setMass(&mAtCps[i]);
+                // FORK: keep the original vegetation sweep for the hammer.
+                if (!hammer || (!midBlade && !(extra && i))) LinkCollision_setMass(&mAtCps[i]);
             }
         }
     } else {
@@ -4765,9 +4772,12 @@ BOOL daPy_lk_c::execute() {
      * (also while he is held: the hold must last as long as the coupling); never at N = 1 (the 30 Hz game, dt-1 check).
      * Only while the carrier itself is unconverted (2026-11-16): a converted ship or moving background steps with
      * Link (rule 14, same step), no coupling to hold; a carrier whose actor is unknown counts as unconverted. */
-    if (t60::steps() > 1 && (((dComIfGp_getPlayerStatus0() & LinkPoseConstants::daPyStts0_SHIP_RIDE_e) &&
+    // FORK: retain the original ship check here. Hybrid checks the actual
+    // floor only after posMove and ground resolution, below.
+    if (t60::steps() > 1 && (!fork60::enabled() || t60::tick30()) &&
+        (((dComIfGp_getPlayerStatus0() & LinkPoseConstants::daPyStts0_SHIP_RIDE_e) &&
                               lk_t60CarrierUnconverted(dComIfGp_getShipActor())) ||
-        (!climbCarry && (!fork60::enabled() || mAcch.ChkGroundHit()) && mAcch.m_ground_h != -1000000000.0f &&
+        (!fork60::enabled() && !climbCarry && mAcch.m_ground_h != -1000000000.0f &&
          LinkUpdateApi::ChkPolySafe(dComIfG_Bgsp(), static_cast<cBgS_PolyInfo*>(&mAcch.m_gnd)) &&
          LinkPoseApi::ChkMoveBG(dComIfG_Bgsp(), static_cast<cBgS_PolyInfo*>(&mAcch.m_gnd)) &&
          lk_t60CarrierUnconverted(LinkPoseApi::GetActorPointer(dComIfG_Bgsp(), (u32)mAcch.m_gnd.mBgIndex))))) {
@@ -4952,6 +4962,17 @@ BOOL daPy_lk_c::execute() {
             (mEquipItem == 0x100 || mEquipItem == LinkItemConstants::daPyItem_SWORD_e) &&
             (mItemTrigger & 3) && !dComIfGp_event_runCheck()) {
             checkNextActionFromButton();
+        } else if (hybridLink::split() && (mCurProc == 0x36 || mCurProc == 0x37) &&
+                   hybridLink::ordinary(this) && !dComIfGp_event_runCheck()) {
+            // A held animation must not discard a fresh swim action.
+            // Use this step's attention list and the live ship eligibility.
+            auto* ship = dComIfGp_getShipActor();
+            if ((mItemTrigger & 1) && ship && mpAttnActorA.get() == ship && mpAttnEntryA &&
+                gabi::load<s32>(mpAttnEntryA + 8) == fopAc_Attn_TYPE_SHIP_e &&
+                (ship->attention_info.flags & fopAc_Attn_ACTION_SHIP_e) && checkNextModeSwim())
+                hybridLink::remainder.begin(this);
+            if (mCurProc == 0x37 && hybridLink::wwhd_fork_swim()->recent(this, 1))
+                setSpeedAndAngleSwim();
         }
     }
     if (!cutting && !t60::first_step() && hybridLink::cut::active(this))
@@ -5059,6 +5080,14 @@ BOOL daPy_lk_c::execute() {
         lkT60Bg::midpoint.checked(this, lkT60_frameTag(), acf, moveStartY,
                                   !(lkT60SnapF & dBgS_Acch::GROUND_HIT) && (mAcch.m_flags & dBgS_Acch::GROUND_HIT) &&
                                   current.pos.y < lkT60SnapY);
+    // FORK: final support, including landings and departures on the closing step.
+    if (fork60::mode() == 1 && t60::steps() == 2 && t60::tick30() && !climbCarry &&
+        !(dComIfGp_getPlayerStatus0() & LinkPoseConstants::daPyStts0_SHIP_RIDE_e) &&
+        mAcch.ChkGroundHit() && mAcch.m_ground_h != -1000000000.0f &&
+        LinkUpdateApi::ChkPolySafe(dComIfG_Bgsp(), static_cast<cBgS_PolyInfo*>(&mAcch.m_gnd)) &&
+        LinkPoseApi::ChkMoveBG(dComIfG_Bgsp(), static_cast<cBgS_PolyInfo*>(&mAcch.m_gnd)) &&
+        lk_t60CarrierUnconverted(LinkPoseApi::GetActorPointer(dComIfG_Bgsp(), (u32)mAcch.m_gnd.mBgIndex)))
+        t60_hold30_request(mBsPcId);
     checkLavaFace(oldPos.get(), 0);
     if (mModeFlg & LinkPoseConstants::ModeFlg_SWIM) { /* ModeFlg_SWIM */
         if ((mNoResetFlg0 & daPyFlg0_UNK100) && !checkSwimFallCheck()) {
@@ -5507,6 +5536,8 @@ ext 023FF47C void daPy_lk_c::setStepsOffset()
 ext 023FBC7C BOOL daPy_lk_c::checkAtHitEnemy(dCcD_GObjInf*)
 ext 023FB230 void daPy_lk_c::checkItemAction()
 ext 023EFF20 BOOL daPy_lk_c::checkNextActionFromButton()
+ext 0242F180 BOOL daPy_lk_c::checkNextModeSwim()
+ext 0242ECFC void daPy_lk_c::setSpeedAndAngleSwim()
 ext 023DCC90 void daPy_lk_c::setActorPointer()
 ext 023FA578 BOOL daPy_lk_c::changeDamageProc()
 ext 023FBCEC void daPy_lk_c::playTextureAnime()

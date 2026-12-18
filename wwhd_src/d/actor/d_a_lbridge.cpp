@@ -8,6 +8,8 @@
  */
 #include "d/actor/d_a_lbridge.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
+#include "d/actor/fork_surface.h"
+#include "d/actor/fork_surface_rate.h"
 const gc_tu_data gc_tu = {.safeString = 0x10013D9C};
 static LbridgeText m_arcname;
 static LbridgeText sourceName;
@@ -79,6 +81,17 @@ BOOL daLbridge_c::CreateHeap() {
     return FALSE;
 }
 
+// FORK: HHASHI1 has a fixed transform. Registration is the support edge.
+static inline void registerLightBridge(daLbridge_c* a) {
+    dBgS_Regist(dComIfG_Bgsp(), a->mpBgW, a);
+    a->set_mtx();
+    if (fork60::mode() == 1 && !a->mpBgW->ChkUsed()) {
+        fork60::surface_rate::publish(gabi::ea(a), false);
+        return;
+    }
+    dBgW_Move(a->mpBgW);
+}
+
 /* 021B2404 */
 void daLbridge_c::CreateInit() {
     cullMtx = gabi::ea(J3DModel_getBaseTRMtx(mpModel)); /* fopAcM_SetMtx */
@@ -100,9 +113,8 @@ void daLbridge_c::CreateInit() {
         dComIfGp_evmng_getEventIdx(disappearEvent.bytes /* "BRIDGE_DISAPPEAR" */, 0xFF);
 
     if (fopAcM_isSwitch(this, mSwitchNo) || mSwitchNo == 0xFF) {
-        dBgS_Regist(dComIfG_Bgsp(), mpBgW, this);
-        set_mtx();
-        dBgW_Move(mpBgW);
+        fork60::surface_rate::publish(gabi::ea(this), true);
+        registerLightBridge(this);
         if (mpEmitter != nullptr) {
             mpEmitter->playDrawParticle();  /* playDrawParticle */
             mpEmitter->mGlobalAlpha = 0xFF; /* setGlobalAlpha(0xFF) */
@@ -150,12 +162,35 @@ void daLbridge_c::setMoveBGMtx() {
     PSMTXCopy(mDoMtx_stack_c::get(), &mMtx);
 }
 
+// Respond once per edge, independently of the fade and demo clock.
+static inline void lightBridgeEdge(daLbridge_c* a, bool on) {
+    if (a->mSwitchNo == 0xFF || on == a->mIsSw) return;
+    if (on) a->appear_bridge();
+    else a->disappear_bridge();
+}
+
 /* 021B2E90 */
 bool daLbridge_c::_execute() {
+    if (!fork60::step()) return TRUE;
+    fork60::surface::Step physical{this, fork60::mode() == 1 && mpBgW != nullptr,
+                                    fork60::surface::Change::Registration};
+    if (!physical.split) fork60::surface_rate::publish(gabi::ea(this), false);
     t60w::Guard<daLbridge_c> t60g(this, t60objw::Logic<daLbridge_c>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
     if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
         return TRUE;
     bool isSw = fopAcM_isSwitch(this, mSwitchNo) != 0;
+    if (physical.split) {
+        const bool on = mSwitchNo == 0xFF || isSw;
+        fork60::surface_rate::publish(gabi::ea(this), on);
+        // Retry an unavailable BG slot without replaying the edge effects.
+        if (on && (mSwitchNo == 0xFF || mIsSw) && !mpBgW->ChkUsed())
+            registerLightBridge(this);
+        if (physical.midpoint()) {
+            lightBridgeEdge(this, isSw);
+            mIsSw = isSw;
+            return TRUE;
+        }
+    }
 
     sw_check();
     demo();
@@ -177,13 +212,7 @@ void daLbridge_c::sw_check() {
         return;
     }
 
-    if (isSw != mIsSw) {
-        if (isSw) {
-            appear_bridge();
-        } else {
-            disappear_bridge();
-        }
-    }
+    lightBridgeEdge(this, isSw);
 
     if (!isSw) {
         if (mBpkAnm.mFrameCtrl.getFrame() == (f32)mBpkAnm.mFrameCtrl.getStart()) {
@@ -238,9 +267,7 @@ void daLbridge_c::demo() {
 
 /* 021B2880 */
 void daLbridge_c::appear_bridge() {
-    dBgS_Regist(dComIfG_Bgsp(), mpBgW, this);
-    set_mtx();
-    dBgW_Move(mpBgW);
+    registerLightBridge(this);
 
     // HD: float stores use one position snapshot, preserving NaN payload behavior.
     gabi::Local<cXyz> pos1;
@@ -275,7 +302,8 @@ void daLbridge_c::appear_bridge() {
 
 /* 021B2A38 */
 void daLbridge_c::disappear_bridge() {
-    cBgS_Release(dComIfG_Bgsp(), mpBgW);
+    if (fork60::mode() != 1 || mpBgW->ChkUsed())
+        cBgS_Release(dComIfG_Bgsp(), mpBgW);
     if (mpEmitter != nullptr) {
         mpEmitter->stopDrawParticle(); /* stopDrawParticle */
     }
@@ -315,6 +343,7 @@ static cPhs_State daLbridge_Create(void *i_this) {
 /* 021B26A8 */
 static BOOL daLbridge_Delete(void *p) {
     daLbridge_c *i_this = static_cast<daLbridge_c *>(p);
+    fork60::surface_rate::publish(gabi::ea(i_this), false);
     if (i_this->mpEmitter != nullptr) {
         /* becomeInvalidEmitter: max frame -1 (+0x5C), flag 1 */
         LbridgeEmitter *e = i_this->mpEmitter;
@@ -323,7 +352,11 @@ static BOOL daLbridge_Delete(void *p) {
     }
 
     bool isSw = fopAcM_isSwitch(i_this, i_this->mSwitchNo) != 0;
-    if ((i_this->mSwitchNo == 0xFF || isSw == true) && i_this->heap != nullptr) {
+    // The switch may have changed since the final execute.
+    const bool active = fork60::mode() == 1
+        ? i_this->heap != nullptr && i_this->mpBgW != nullptr && i_this->mpBgW->ChkUsed()
+        : i_this->mSwitchNo == 0xFF || isSw;
+    if (active && i_this->heap != nullptr) {
         cBgS_Release(dComIfG_Bgsp(), i_this->mpBgW);
     }
 

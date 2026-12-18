@@ -14,6 +14,7 @@
  */
 #include "d/actor/d_a_hookshot.h"
 #include "d/actor/d_a_hookshot_t60.h"
+#include "d/actor/d_a_bwd_bpw_step.h"
 #include "d/fork_passengers.h"
 namespace {
 struct HookshotLinkage {
@@ -564,6 +565,7 @@ BOOL daHookshot_c::procWait() {
 
 /* 02178DDC */
 BOOL daHookshot_c::procShot() {
+    const bool physical=sandStep::hookPair(gabi::ea(this));
     if (fopAcM_GetParam(this) == Mode_Return) {
         setProc(PROC_RETURN);
         return TRUE;
@@ -573,7 +575,7 @@ BOOL daHookshot_c::procShot() {
         /* true60 (hand, rule 14 order / mixed-pair hit-flag, N-step spec with the procs compared): the hit (from the tick30
          * collision Move, standing over the frame) is acted on at the tick30 step from the unmoved frame start, as the
          * original's execute; the in-between steps hold (no move): the new mode shows to Link from the next frame */
-        if (!t60c::end())
+        if (!physical && !t60c::end())
             return TRUE;
         fopAc_ac_c* hit_ac = hs_getHitActor(c + 0x50); /* GetAtHitAc() */
         if (hit_ac != nullptr) {
@@ -678,7 +680,7 @@ BOOL daHookshot_c::procShot() {
     /* true60 (hand, rule 14 order): the line check on the tick30 step only, over the whole frame segment from the
      * frame start (the original's single check); a stick / rebound shows to Link from the next frame */
     bool crossed = false;
-    if (!t60c::on()) {
+    if (!t60c::on() || physical) {
         dBgS_LinChk_Set(mLinChk, &current.pos, sp8C, this);
         crossed = cBgS_LineCross(dComIfG_Bgsp(), mLinChk);
     } else if (t60c::end()) {
@@ -746,15 +748,16 @@ BOOL daHookshot_c::procShot() {
             mRebound = true;
         }
     }
-    // FORK: Move checks every step. Only submit the flying tip's full sweep after the wall check.
-    if (t60c::end()) {
+    // Boss parts move too. Register only the current clipped segment of
+    // an encounter shot, never replay its earlier arc against a later pose.
+    if (physical || t60c::end()) {
         cXyz* cpsStart = &current.pos;
-        if (t60c::on() && hs60::cpsFromStart(this, mv))
+        if (!physical && t60c::on() && hs60::cpsFromStart(this, mv))
             cpsStart = mv;
         cps_SetStartEnd(c, cpsStart, sp8C, 5.0f);
         cps_CalcAtVec(c);
         dComIfG_Ccsp_Set(gabi::at<void>(c));
-        dComIfG_Ccsp_SetMass(c, 1);
+        if (t60c::end()) dComIfG_Ccsp_SetMass(c, 1);
     }
     current.pos.copy(*sp8C);
     if (!crossed && t60c::on()) {
@@ -771,6 +774,16 @@ BOOL daHookshot_c::procPlayerPull() {
      * Link's frame-end root, as the original's execute after Link's frame; the in-between steps hold (Link adds the
      * frame's vector over his steps of the NEXT frame, as he adds it in the next frame at 30 Hz) */
     if (t60c::on() && !t60c::end()) {
+        if (sandStep::hookPair(gabi::ea(this)) && mCarryActorID!=0xffffffffu &&
+            fopAcM_GetParam(this)!=Mode_Return) {
+            auto* target=fopAcM_SearchByID(mCarryActorID);
+            if (target) {
+                HookshotLocal<cXyz> offset;
+                mDoMtx_YrotS(mDoMtx_stack_c::get(),s16(target->shape_angle.y-mCarryAngleY));
+                PSMTXMultVec(mDoMtx_stack_c::get(),&mCarryOffset,offset);
+                cXyz_pl(&target->current.pos,&current.pos,offset);
+            }
+        }
         // Follow the actual midpoint without spending another chain link
         // or changing the following interval's pull command.
         if (fork60::mode() == 1 && t60::steps() == 2 && mCarryActorID == 0xFFFFFFFFu &&

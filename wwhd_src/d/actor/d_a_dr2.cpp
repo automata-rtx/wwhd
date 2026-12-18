@@ -8,6 +8,8 @@
  */
 #include "d/actor/d_a_dr2.h"
 #include "d/actor/d_a_dr2_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule), the draw's light state and Valoo's play */
+#include "d/actor/d_a_bmd_btd_hybrid.h"
+#include "d/actor/d_a_dr2_hybrid.h"
 
 #define SAFESTRING_VTBL 0x1000E0D0
 #define DR2_VTBL 0x1000E0F8     /* HD: dr2_class vtable */
@@ -281,6 +283,10 @@ static inline void dr_draw(dr2_class* i_this) {
         if (dr2_t60::drawStep()) /* true60: Valoo's animation advances on the tick30 step's draw only (rule 14) */
             i_this->mpMorf2->play(nullptr, 0, 0);
         i_this->mpMorf2->calc();
+        // FORK: only this last model has a whole-frame animation. Mark it
+        // after the tail, rock and floor have submitted their real midpoints.
+        if (fork60::enabled() && t60::steps() == 2 && !dr2_t60::drawStep())
+            t60w_picture_step(gabi::ea(i_this));
         i_this->mpMorf2->entryDL();
     }
 }
@@ -307,6 +313,11 @@ static void* s_a_d_sub(void* ac1, void* ac2) {
     return nullptr;
 }
 
+struct RockChipStep : fork60::forest::Pair {
+    fork60::forest::Flight flight;
+};
+static RockChipStep rockChips[6];
+
 /* hahen_move (inlined) */
 /* inlined into daDr2_Execute / daDr2_Draw */
 static inline void hahen_move(dr2_class* i_this) {
@@ -314,15 +325,23 @@ static inline void hahen_move(dr2_class* i_this) {
 
     for (s32 i = 0; i < 6; i++, fragment++) {
         if (fragment->mActive) {
-            PSVECAdd(&fragment->mPos, &fragment->mSpeed, &fragment->mPos);
-            if (i & 1) {
-                fragment->mAngle.z = (s16)(fragment->mAngle.z + (REG0_S(4) + 300));
-                fragment->mAngle.x = (s16)(fragment->mAngle.x + (REG0_S(3) + 256));
+            auto& step = rockChips[i];
+            const bool half = fork60::forest::middle();
+            const bool close = !half && fork60::mode() == 1 && step.finish(i_this->mBsPcId);
+            const float g = -(REG0_F(7) + .5f);
+            if (half) {
+                step.begin(i_this->mBsPcId);
+                step.flight.advance(fragment->mPos, fragment->mSpeed, g, false);
+            } else if (close) {
+                step.flight.finish(fragment->mPos, fragment->mSpeed, g, false);
             } else {
-                fragment->mAngle.z = (s16)(fragment->mAngle.z - (REG0_S(4) + 300));
-                fragment->mAngle.x = (s16)(fragment->mAngle.x - (REG0_S(3) + 256));
+                PSVECAdd(&fragment->mPos, &fragment->mSpeed, &fragment->mPos);
+                fragment->mSpeed.y = fragment->mSpeed.y + g;
             }
-            fragment->mSpeed.y = fragment->mSpeed.y - (REG0_F(7) + 0.5f);
+            const int sign = (i & 1) ? 1 : -1;
+            const int z = sign * (REG0_S(4) + 300), x = sign * (REG0_S(3) + 256);
+            fragment->mAngle.z += half ? z/2 : close ? z-z/2 : z;
+            fragment->mAngle.x += half ? x/2 : close ? x-x/2 : x;
             MtxTrans(fragment->mPos.x, fragment->mPos.y, fragment->mPos.z, false);
             cMtx_YrotM(calc_mtx(), fragment->mAngle.y);
             cMtx_XrotM(calc_mtx(), fragment->mAngle.x);
@@ -330,10 +349,53 @@ static inline void hahen_move(dr2_class* i_this) {
 
             J3DModel_setBaseTRMtx(fragment->mpModel, calc_mtx());
 
-            if (fragment->mPos.y < -100.0f) {
+            if (!half && fragment->mPos.y < -100.0f) {
                 fragment->mActive = false;
             }
         }
+    }
+}
+
+// One ceiling in this arena. Keep host history out of the guest layout.
+static fork60::gohma::Fall dr2Fall{};
+
+// Look up the live actor before dereferencing the cached guest pointer.
+// A matching address alone cannot carry an impact across process reuse.
+static inline fopAc_ac_c* dr2_live_boss(dr2_class* a) {
+    if (!a->mpBtd) return nullptr;
+    auto* live = (fopAc_ac_c*)fpcM_Search(gabi::guest_fn(reinterpret_cast<const void*>(s_a_d_sub)), a);
+    return live == a->mpBtd ? live : nullptr;
+}
+
+static inline void dr2_fall(dr2_class* i_this, fopAc_ac_c* btd) {
+    bool hit = false;
+    if (fork60::gohma::paired() || dr2Fall.matches(i_this)) {
+        btd = dr2_live_boss(i_this);
+        if (btd && dr2Fall.matches(i_this) && btd->mBsPcId != dr2Fall.targetId)
+            btd = nullptr;
+    }
+    const bool accepted = dr2Fall.acknowledged(i_this, btd);
+    if (dr2Fall.matches(i_this)) {
+        hit = dr2Fall.finish(i_this, btd, -(REG0_F(2) + 10.0f), accepted);
+    } else {
+        f32 spy = i_this->speed.y;
+        i_this->mRockPos.y = i_this->mRockPos.y + spy;
+        i_this->speed.y = spy - (REG0_F(2) + 10.0f);
+    }
+    if (!btd || (!accepted && fork60::gohma::paired() && reinterpret_cast<Dr2Btd*>(btd)->mRockHitState))
+        return;
+    const f32 level = reinterpret_cast<Dr2Btd*>(btd)->mJointPos[3].y + REG0_F(3);
+    if (hit || i_this->mRockPos.y < level) {
+        i_this->mRockPos.y = level;
+        i_this->mRockState = DR2_ROCK_RIDE_GOHMA;
+        i_this->mTimers[0] = 0x32;
+        if (!accepted) reinterpret_cast<Dr2Btd*>(btd)->mRockHitState = 1;
+        seStartCurrent(i_this, JA_SE_CM_BTD_ROCK_HIT, false);
+        gabi::Local<cXyz> up;
+        up->x = 0.0f;
+        up->y = 1.0f;
+        up->z = 0.0f;
+        StartShock_reg(5, -0x21, up.get());
     }
 }
 
@@ -408,25 +470,9 @@ static inline void iwa_move(dr2_class* i_this) {
 
     case DR2_ROCK_FALL: {
         // HD: assert text names the GameCube variable btd; original guest text is b != (0).
-        if (btd == nullptr) /* JUT_ASSERT(0x280, btd != NULL) */
+        if (btd == nullptr && !fork60::gohma::paired()) /* JUT_ASSERT(0x280, btd != NULL) */
             JUT_ASSERT_fail("d_a_dr2.cpp", 0x280, "b != (0)");
-        f32 spy = a_this->speed.y;
-        i_this->mRockPos.y = i_this->mRockPos.y + spy;
-        a_this->speed.y = spy - (REG0_F(2) + 10.0f);
-
-        f32 fVar11 = reinterpret_cast<Dr2Btd*>(btd)->mJointPos[3].y + REG0_F(3);
-        if (i_this->mRockPos.y < fVar11) {
-            i_this->mRockPos.y = fVar11;
-            i_this->mRockState = DR2_ROCK_RIDE_GOHMA;
-            i_this->mTimers[0] = 0x32;
-            reinterpret_cast<Dr2Btd*>(btd)->mRockHitState = 1;
-            seStartCurrent(a_this, JA_SE_CM_BTD_ROCK_HIT, false);
-            gabi::Local<cXyz> up;
-            up->x = 0.0f;
-            up->y = 1.0f;
-            up->z = 0.0f;
-            StartShock_reg(5, -0x21, up.get());
-        }
+        dr2_fall(i_this, btd);
         break;
     }
     case DR2_ROCK_RIDE_GOHMA: {
@@ -587,15 +633,15 @@ static inline void iwa_move(dr2_class* i_this) {
 
 /* move (inlined) */
 /* inlined into daDr2_Execute / daDr2_Draw */
-static inline void move(dr2_class* i_this) {
+static inline void move(dr2_class* i_this, bool half = false) {
     fopAc_ac_c* a_this = i_this;
     fopAc_ac_c* player = dComIfGp_getPlayer(0);
     fopAc_ac_c* foundActor = fopAcM_SearchByID(i_this->mKuiId);
 
     if (i_this->mTailState == DR2_TAIL_ROCK_SHAKE) {
         for (s32 i = 2; i < 12; i++) {
-            i_this->mJointRotY[i] = (s16)gabi::ftoi(cM_ssin(i_this->mFrameCounter * 2800 + i * 3000) * i_this->mShakeAmplitude);
-            i_this->mJointRotZ[i] = (s16)gabi::ftoi(cM_scos(i_this->mFrameCounter * 2300 + i * 2000) * i_this->mShakeAmplitude);
+            i_this->mJointRotY[i] = (s16)gabi::ftoi(cM_ssin(i_this->mFrameCounter * 2800 + (half ? 1400 : 0) + i * 3000) * i_this->mShakeAmplitude);
+            i_this->mJointRotZ[i] = (s16)gabi::ftoi(cM_scos(i_this->mFrameCounter * 2300 + (half ? 1150 : 0) + i * 2000) * i_this->mShakeAmplitude);
         }
     } else {
         i_this->mTailState = DR2_TAIL_IDLE;
@@ -636,7 +682,7 @@ static inline void move(dr2_class* i_this) {
                 cLib_addCalc2(&i_this->mPullScaleX, 1.04f, 0.1f, REG0_F(14) + 0.005f);
             }
         } else {
-            f32 t = i_this->mSwayPhaseY + 0.04f;
+            f32 t = i_this->mSwayPhaseY + (half ? .02f : .04f);
             i_this->current.angle.y = i_this->home.angle.y;
             i_this->mPullScaleX = 0.98f;
             i_this->mSwayPhaseY = t;
@@ -644,7 +690,7 @@ static inline void move(dr2_class* i_this) {
                 i_this->mSwayRotY = i_this->mSwayRotY - 6.2831855f;
             }
 
-            t = i_this->mSwayPhaseZ + 0.05f;
+            t = i_this->mSwayPhaseZ + (half ? .025f : .05f);
             i_this->mSwayPhaseZ = t;
             if (t > 6.2831855f) {
                 i_this->mSwayRotZ = i_this->mSwayRotZ - 6.2831855f;
@@ -655,13 +701,22 @@ static inline void move(dr2_class* i_this) {
 
             if (foundActor != nullptr && foundActor->health == 1) {
                 cLib_addCalc2(&i_this->mSwayAmplitude, 0.0f, 0.5f, 0.001f);
-                i_this->mShakeStepTimer = 20;
+                if (!half) i_this->mShakeStepTimer = 20;
             } else {
                 cLib_addCalc2(&i_this->mSwayAmplitude, 0.048f, 0.5f, 0.001f);
             }
         }
     }
 
+    if (half) {
+        auto* model = i_this->mpMorf1->getModel();
+        J3DModel_setBaseScale(model, &a_this->scale);
+        mDoMtx_stack_c::transS(a_this->current.pos.x, a_this->current.pos.y, a_this->current.pos.z);
+        mDoMtx_stack_c::YrotM(a_this->current.angle.y);
+        J3DModel_setBaseTRMtx(model, mDoMtx_stack_c::get());
+        fork60::forest::pose(i_this->mpMorf1.get(), &a_this->eyePos);
+        return;
+    }
     i_this->mpMorf1->play(&a_this->eyePos, 0, 0);
     i_this->mpMorf1->calc();
 }
@@ -715,9 +770,11 @@ static inline void yuka_move(dr2_class* i_this) {
     }
 
     J3DModel_setBaseTRMtx(i_this->mpFloorModel, calc_mtx());
-    dr2_concat(calc_mtx(), sp08.get(), &i_this->mFloorMtx);
-
-    dBgW_Move(i_this->mpBgW1);
+    const bool replace = fork60::gohma::paired() && i_this->mFloorBroken;
+    if (!replace && i_this->mpBgW1 && i_this->mpBgW1->ChkUsed()) {
+        dr2_concat(calc_mtx(), sp08.get(), &i_this->mFloorMtx);
+        dBgW_Move(i_this->mpBgW1);
+    }
     if (!i_this->mFloorBroken) {
         MtxTrans(0.0f, -10000.0f, 0.0f, false);
     } else {
@@ -728,15 +785,134 @@ static inline void yuka_move(dr2_class* i_this) {
 
     J3DModel_setBaseTRMtx(i_this->mpBrokenFloorModel, calc_mtx());
     dr2_concat(calc_mtx(), sp08.get(), &i_this->mBrokenFloorMtx);
-    dBgW_Move(i_this->mpBgW2);
+    if (i_this->mpBgW2 && i_this->mpBgW2->ChkUsed())
+        dBgW_Move(i_this->mpBgW2);
+    // The death script replaces the intact floor permanently. Retire its
+    // registration only once the replacement is live. This invalidates old
+    // poly handles before Typical can carry a rider down by 10000.
+    if (replace && i_this->mpBgW1 && i_this->mpBgW1->ChkUsed() &&
+        i_this->mBrokenFloorMtx.m[1][3] == 0.f && i_this->mBrokenFloorMtx.m[1][1] > 0.f &&
+        fork60::gohma::installed(i_this->mpBgW2, i_this->mBrokenFloorMtx)) {
+        // No incoming passenger owes the displacement from the parking
+        // position either. Seed Typical's old matrix at the new surface.
+        *gabi::at<Mtx34>(gabi::ea(i_this->mpBgW2.get()) + 0x0c) = i_this->mBrokenFloorMtx;
+        cBgS_Release(dComIfG_Bgsp(), i_this->mpBgW1);
+    }
+    fork60::gohma::floor(i_this);
+}
+
+static void dr2RockPose(dr2_class* i_this) {
+    mDoMtx_stack_c::transS(i_this->mRockPos.x, i_this->mRockPos.y, i_this->mRockPos.z);
+
+    mDoMtx_stack_c::YrotM(i_this->mRockAngle.y);
+    mDoMtx_XrotM(mDoMtx_stack_c::get(), i_this->mRockAngle.x);
+    mDoMtx_stack_c::YrotM(i_this->home.angle.y);
+    mDoMtx_ZrotM(mDoMtx_stack_c::get(), i_this->mRockAngle.z);
+    mDoMtx_stack_c::YrotM((s16)-i_this->mRockAngle.y);
+
+    J3DModel_setBaseTRMtx(i_this->mpRockModel, mDoMtx_stack_c::get());
+    J3DModel_setBaseTRMtx(i_this->mpMagmaModel, mDoMtx_stack_c::get());
+
+}
+
+// FORK: return and shake ease from the last decision. Ride follows
+// the current spine. Never draw a shake target or begin a demo here.
+struct RockFollow : fork60::forest::Pair {
+    int state;
+    float tail, stone, tailHalf, stoneHalf;
+    short x, y, z, hx, hy, hz;
+
+    void advance(dr2_class* a, Dr2Btd* body) {
+        using namespace fork60::forest;
+        auto& angle = a->mRockAngle;
+        state = a->mRockState;
+        valid = false;
+        const bool returning = state == DR2_ROCK_RETURN;
+        const bool attached = returning || state == DR2_ROCK_ATTACHED;
+        if (!attached && (!body || (state != DR2_ROCK_RIDE_GOHMA && state != DR2_ROCK_RISE))) return;
+        begin(a->mBsPcId);
+        tail = a->current.pos.y;
+        stone = a->mRockPos.y;
+        x = angle.x; y = angle.y; z = angle.z;
+        const float home = a->home.pos.y;
+        if (state == DR2_ROCK_RIDE_GOHMA) {
+            auto& p = body->mJointPos[3];
+            auto& q = body->mJointPos[4];
+            a->mRockPos.y = p.y + REG0_F(3);
+            angle.y = a->mpBtd->current.angle.y;
+            const float lim = REG0_F(6) + 100.f;
+            const float offset = p.y < lim ? (lim - p.y)*(REG0_F(7)+.3f) : float(a->mRockRideOffsetY);
+            const float dx = p.x-q.x, dz = p.z-q.z;
+            const float dy = (p.y-q.y) + (REG0_F(5)-330.f+offset);
+            angle.x = turn(x, -cM_atan2s(dy, std_sqrtf(gabi::fmadds(dx,dx,dz*dz))), 1, 0x200);
+        } else {
+            angle.x = turn(x, 0, 1, 0x100);
+            angle.y = turn(y, 0, 1, 0x100);
+            if (attached) {
+                if (returning && a->mRockReturnWait == 0)
+                    a->current.pos.y = ease(tail, home, .5f, 30.f);
+                const bool shake = a->mTailState == DR2_TAIL_PULLED || a->mRockFallTimer > 1;
+                angle.z = turn(z, shake ? short(a->mRockShakeAngleZ) : 0, 1, REG0_S(6)+0x100);
+                const float offset = shake ? float(a->mRockShakeOffsetY) : 0.f;
+                a->mRockPos.y = ease(stone, offset+home-50.f, .5f, 50.f);
+            } else {
+                const float h = body->mJointPos[8].y + 100.f + REG0_F(9);
+                a->mRockPos.y = h > home-50.f ? home-50.f : h;
+                if (h > home-1200.f) a->current.pos.y = tail + .5f*(100.f+REG0_F(9));
+            }
+        }
+        hx = angle.x; hy = angle.y; hz = angle.z;
+        tailHalf = a->current.pos.y;
+        stoneHalf = a->mRockPos.y;
+    }
+
+    void resume(dr2_class* a) {
+        if (!finish(a->mBsPcId) || state != a->mRockState) return;
+        a->current.pos.y = tail + (a->current.pos.y - tailHalf);
+        a->mRockPos.y = stone + (a->mRockPos.y - stoneHalf);
+        auto& angle = a->mRockAngle;
+        angle.x = short(x + (angle.x - hx));
+        angle.y = short(y + (angle.y - hy));
+        angle.z = short(z + (angle.z - hz));
+    }
+};
+static RockFollow rockFollow{};
+
+// The peg reads the joint callback, not the rendered tail. Keep the
+// original oscillator phase for the native closing solve, never roll
+// back a rope command, rock impact or the target it published.
+static void dr2TailHalf(dr2_class* a) {
+    unsigned char joints[0x518 - 0x4d8], scales[12];
+    memcpy(joints, a->mJointRotY, sizeof joints);
+    memcpy(scales, &a->mPullScaleX, sizeof scales);
+    rockFollow.advance(a, reinterpret_cast<Dr2Btd*>(dr2_live_boss(a)));
+    move(a, true);
+    memcpy((void*)a->mJointRotY, joints, sizeof joints);
+    memcpy((void*)&a->mPullScaleX, scales, sizeof scales);
+    dr2RockPose(a);
+    hahen_move(a);
 }
 
 /* 0212B3D0 */
 static BOOL daDr2_Execute(dr2_class* i_this) {
+    if (!fork60::step()) return TRUE;
     /* true60: the whole frame on the tick30 step (the whole-frame form rule; end at the return) */
-    t60w::Guard<dr2_class> t60g(i_this, dr2_t60::ops());
-    if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
+    if (fork60::gohma::paired() && !t60::tick30()) {
+        fork60::gohma::floor(i_this);
+        if (i_this->mRockState == DR2_ROCK_FALL)
+            dr2Fall.midpoint(i_this, dr2_live_boss(i_this), -(REG0_F(2) + 10.f), REG0_F(3));
+        dr2TailHalf(i_this);
         return TRUE;
+    }
+    auto decision = fork60::forest::Decision{};
+    if (decision.split) rockFollow.resume(i_this);
+    t60w::Guard<dr2_class> t60g(i_this, dr2_t60::ops());
+    if (t60g.skip) {
+        fork60::gohma::floor(i_this);
+        if (fork60::gohma::paired() && i_this->mRockState == DR2_ROCK_FALL)
+            dr2Fall.midpoint(i_this, dr2_live_boss(i_this), -(REG0_F(2) + 10.f), REG0_F(3));
+        return TRUE;
+    }
     i_this->mFrameCounter = (s16)(i_this->mFrameCounter + 1);
 
     for (s32 i = 0; i < 5; i++) {
@@ -763,18 +939,9 @@ static BOOL daDr2_Execute(dr2_class* i_this) {
     J3DModel_setBaseTRMtx(model, mDoMtx_stack_c::get());
 
     iwa_move(i_this);
+    dr2Fall.actor = 0;
 
-    mDoMtx_stack_c::transS(i_this->mRockPos.x, i_this->mRockPos.y, i_this->mRockPos.z);
-
-    mDoMtx_stack_c::YrotM(i_this->mRockAngle.y);
-    mDoMtx_XrotM(mDoMtx_stack_c::get(), i_this->mRockAngle.x);
-    mDoMtx_stack_c::YrotM(i_this->home.angle.y);
-    mDoMtx_ZrotM(mDoMtx_stack_c::get(), i_this->mRockAngle.z);
-    mDoMtx_stack_c::YrotM((s16)-i_this->mRockAngle.y);
-
-    J3DModel_setBaseTRMtx(i_this->mpRockModel, mDoMtx_stack_c::get());
-    J3DModel_setBaseTRMtx(i_this->mpMagmaModel, mDoMtx_stack_c::get());
-
+    dr2RockPose(i_this);
     dr_move(i_this);
     yuka_move(i_this);
     return TRUE;
@@ -787,15 +954,19 @@ static BOOL daDr2_IsDelete(dr2_class*) {
 
 /* 0212CD10 */
 static BOOL daDr2_Delete(dr2_class* i_this) {
+    fork60::surface_rate::publish(gabi::ea(i_this), false);
+    if (dr2Fall.actor == gabi::ea(i_this)) dr2Fall.actor = 0;
     dComIfG_resDelete(&i_this->mPhase, "Dr2");
     mDoHIO_deleteChild(l_HIO.mNo);
     i_this->mDripCb.remove();
     dr2_removeSmoke(&i_this->mSmokeCb); /* mSmokeCb.remove() */
     mDoAud_seDeleteObject(&i_this->mRockPos);
     dBgS* bgs = dComIfG_Bgsp();
-    cBgS_Release(bgs, i_this->mpBgW1);
+    if (i_this->mpBgW1 && i_this->mpBgW1->ChkUsed())
+        cBgS_Release(bgs, i_this->mpBgW1);
     bgs = dComIfG_Bgsp();
-    cBgS_Release(bgs, i_this->mpBgW2);
+    if (i_this->mpBgW2 && i_this->mpBgW2->ChkUsed())
+        cBgS_Release(bgs, i_this->mpBgW2);
     return TRUE;
 }
 

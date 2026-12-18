@@ -7,6 +7,7 @@
  * cking.rpx. "HD:" marks where WWHD's code differs from the GameCube source.
  */
 #include "d/actor/d_a_ks.h"
+#include "d/actor/d_a_mini_hybrid.h"
 
 #include <cmath>
 #include "gc_api/d/d_com_inf_game.h"
@@ -90,8 +91,23 @@ static inline void clear_m2F0(ks_class* i_this) {
     }
 }
 
+struct KsThrow {
+    float drag, swayX, swayZ;
+    bool turn, roll;
+};
+
+// Sample the one native cap on the command clock. Split the resulting
+// change in speed, including the proportional part near rest.
+static void ks_damp(ks_class* a, KsThrow& cmd, float limit) {
+    gabi::Local<be<f32>> end;
+    *end = a->speedF;
+    cLib_addCalc0(end.get(), .3f, limit);
+    cmd.drag = float(*end) - a->speedF;
+    cmd.roll = true;
+}
+
 /* inlined into daKS_Execute: action_dousa_move */
-static inline void action_dousa_move(ks_class* i_this) {
+static inline void action_dousa_move(ks_class* i_this, KsThrow* cmd = nullptr) {
     fopAc_ac_c* actor = i_this;
     dComIfGp_get(); /* player (unused) */
     fopAc_ac_c* link = dComIfGp_getLinkPlayer();
@@ -170,9 +186,10 @@ static inline void action_dousa_move(ks_class* i_this) {
             /* true60 (first-step AI-timer catch-up addendum, 2026-11-19): the frame's earlier steps ran: the stop decided here
              * moves the whole frame from the frame-start position */
             if (ks_t60_c2_late(i_this, KS_T60_C2_RUN)) ks_t60_catch_begin(i_this, &actor->current.pos, false);
-            cLib_addCalc0(&actor->speedF, 0.3f, (t60c::end() ? cM_rndF(1.0f) : 0.5f) + 0.3f);
+            if (cmd) ks_damp(i_this, *cmd, cM_rndF(1.f) + .3f);
+            else cLib_addCalc0(&actor->speedF, 0.3f, (t60c::end() ? cM_rndF(1.0f) : 0.5f) + 0.3f);
             if (!t60c::end()) t60c::mark(KS_T60_C2_DAMP, i_this); /* true60: the frame's draw is owed (taken on the tick30 step) */ /* true60 (the per-step chance rule visual draw): the branch is the tick30 step's decision on Link's frame-end speed, so the frame's draw is taken on the tick30 step (one draw per frame from the branch A takes), the mean between */
-            cLib_addCalcAngleS2(&actor->shape_angle.z, 0, 1, 0x1000);
+            if (!cmd) cLib_addCalcAngleS2(&actor->shape_angle.z, 0, 1, 0x1000);
             i_this->mMoveAngleOffset = 0;
             break;
         }
@@ -189,7 +206,13 @@ static inline void action_dousa_move(ks_class* i_this) {
         const bool ksCatch = ks_t60_c2_late(i_this, KS_T60_C2_DAMP);
         if (ksCatch) ks_t60_catch_begin(i_this, &actor->current.pos, false);
         const f32 ksSx = actor->current.pos.x, ksSz = actor->current.pos.z;
-        speed_keisan(i_this, actor->current.angle.y);
+        if (cmd) {
+            const float dt = t60_set_dt(.5f);
+            speed_keisan(i_this, actor->current.angle.y);
+            t60_set_dt(dt);
+            cmd->swayX = actor->current.pos.x - ksSx;
+            cmd->swayZ = actor->current.pos.z - ksSz;
+        } else speed_keisan(i_this, actor->current.angle.y);
         if ((ksCatch || ksAimLate) && t60c::marked(KS_T60_CATCH, i_this)) {
             const f32 r = gabi::fsubs_ppc(1.0f / t60::dt(), 1.0f); /* the earlier steps' share of the shift */
             actor->current.pos.x = gabi::fadds_ppc(actor->current.pos.x, gabi::fmuls_ppc(gabi::fsubs_ppc(actor->current.pos.x, ksSx), r));
@@ -221,7 +244,8 @@ static inline void action_dousa_move(ks_class* i_this) {
     }
 
     if (i_this->mMode == 2 || i_this->mMode == 3) {
-        cLib_addCalcAngleS2(&actor->shape_angle.y, actor->current.angle.y, 1, 0x1000);
+        if (cmd) cmd->turn = true;
+        else cLib_addCalcAngleS2(&actor->shape_angle.y, actor->current.angle.y, 1, 0x1000);
     }
 
     if (body_atari_check(i_this) != 0) {
@@ -230,7 +254,7 @@ static inline void action_dousa_move(ks_class* i_this) {
 }
 
 /* inlined into daKS_Execute: action_kougeki_move */
-static inline void action_kougeki_move(ks_class* i_this) {
+static inline void action_kougeki_move(ks_class* i_this, bool split = false) {
     fopAc_ac_c* actor = i_this;
     f32 head_top_y = (f32)ksPlayer(dComIfGp_getPlayer(0))->mHeadTopPos.y; /* getHeadTopPos().y */
 
@@ -302,7 +326,10 @@ static inline void action_kougeki_move(ks_class* i_this) {
         break;
     }
 
+    const float dt = t60::dt();
+    if (split) t60_set_dt(.5f);
     cLib_addCalcAngleS2(&actor->shape_angle.y, actor->current.angle.y, 1, 0x1000);
+    if (split) t60_set_dt(dt);
 
     if (body_atari_check(i_this)) {
         if (t60c::first()) fopAcM_seStart_nn(actor, JA_SE_LK_LAST_HIT, 0); /* true60: a per-frame start, once per 30 Hz frame on the first step (a held dispatch skips the later steps) */
@@ -438,8 +465,46 @@ static inline void action_dead_move(ks_class* i_this) {
     }
 }
 
+struct KsRide {
+    float x, y, z, linkX, linkY, linkZ;
+    s16 remaining;
+};
+
+// Follow the current joint and carry Link's translation once per leg.
+// Keep the pre-travel position for the joint-selection random draw.
+static void ks_rideBegin(ks_class* a, KsRide& s) {
+    auto* player = dComIfGp_getPlayer(0);
+    auto& p = a->current.pos;
+    auto& q = player->current.pos;
+    s.x=p.x; s.y=p.y; s.z=p.z;
+    s.linkX=q.x; s.linkY=q.y; s.linkZ=q.z;
+    a->current.roomNo = player->current.roomNo;
+    const s16 yaw = a->shape_angle.y;
+    const float rate = a->mSpinSpeed;
+    const s16 end = s16(gabi::ftoi((fopAcM_GetID(a) & 1) ?
+        gabi::fnmsubs(rate, .25f, float(yaw)) : gabi::fmadds(rate, .25f, float(yaw))));
+    a->shape_angle.y = s16(yaw + s16(end - yaw) / 2);
+    s.remaining = s16(end - a->shape_angle.y);
+    auto* m = ksAttachedMatrix(a);
+    const bool joint = m && (m->m[0][3] != 0.f || m->m[1][3] != 0.f || m->m[2][3] != 0.f);
+    const auto& v = player->speed;
+    const bool slow = std_sqrtf(gabi::fmadds(v.z,v.z,gabi::fmadds(v.x,v.x,v.y*v.y))) < REG12_F(17)+8.f;
+    auto chase = [&](be<float>& pos, float now, float old, float speed, int axis) {
+        float cap = std::fabs(speed*10.f);
+        if (cap < REG12_F(16)+10.f) cap = REG12_F(16)+10.f;
+        if (slow) cap = REG12_F(18)+8.f;
+        pos += now-old;
+        cLib_addCalc2(&pos, joint ? float(m->m[axis][3]) : now, 1.f, cap);
+    };
+    chase(p.x,q.x,player->old.pos.x,v.x,0);
+    chase(p.y,q.y,player->old.pos.y,v.y,1);
+    chase(p.z,q.z,player->old.pos.z,v.z,2);
+    a->eyePos.copy(p);
+    a->attention_info.position.copy(p);
+}
+
 /* inlined into daKS_Execute: action_omoi */
-static inline void action_omoi(ks_class* i_this) {
+static inline void action_omoi(ks_class* i_this, const KsRide* ride = nullptr) {
     fopAc_ac_c* actor = i_this;
 
     fopAc_ac_c* player = dComIfGp_getPlayer(0);
@@ -506,7 +571,8 @@ static inline void action_omoi(ks_class* i_this) {
     case 0x29: {
         actor->current.roomNo = player->current.roomNo; /* fopAcM_SetRoomNo */
 
-        if (t60c::first()) { /* true60 (the 30 Hz timer rule): the stuck Morth's turn, once per 30 Hz frame on the first step (a share
+        if (ride) actor->shape_angle.y += ride->remaining;
+        else if (t60c::first()) { /* true60 (the 30 Hz timer rule): the stuck Morth's turn, once per 30 Hz frame on the first step (a share
                               * would stay incomplete when the state ends on an earlier step of the frame) */
             const s16 a0 = (s16)actor->shape_angle.y;
             s16 a1;
@@ -560,9 +626,9 @@ static inline void action_omoi(ks_class* i_this) {
             ly = l;
             lz = l;
 
-            f32 dy = actor->current.pos.y - y;
-            f32 dx = actor->current.pos.x - x;
-            f32 dz = actor->current.pos.z - z;
+            f32 dy = (ride ? ride->y : float(actor->current.pos.y)) - y;
+            f32 dx = (ride ? ride->x : float(actor->current.pos.x)) - x;
+            f32 dz = (ride ? ride->z : float(actor->current.pos.z)) - z;
 
             if (std_sqrtf(gabi::fmadds(dz, dz, gabi::fmadds(dx, dx, dy * dy))) < 2.0f && i_this->mTimers[1] == 0) {
                 i_this->mTimers[1] = (s16)gabi::ftoi(cM_rndF(10.0f) + 10.0f);
@@ -598,12 +664,17 @@ static inline void action_omoi(ks_class* i_this) {
 
         // HD: the morth follows the player's movement; no status0 0x800000 / status1 0x10 test
         cXyz move;
-        cXyz_mi(&player->current.pos, &move, &player->old.pos);
+        if (ride) move.set(player->current.pos.x-ride->linkX, player->current.pos.y-ride->linkY,
+                           player->current.pos.z-ride->linkZ);
+        else cXyz_mi(&player->current.pos, &move, &player->old.pos);
         PSVECAdd(&actor->current.pos, &move, &actor->current.pos);
 
+        const float dt = t60::dt();
+        if (ride) t60_set_dt(.5f);
         cLib_addCalc2(&actor->current.pos.x, x, 1.0f, lx);
         cLib_addCalc2(&actor->current.pos.y, y, 1.0f, ly);
         cLib_addCalc2(&actor->current.pos.z, z, 1.0f, lz);
+        if (ride) t60_set_dt(dt);
 
         u8 cut = ksPlayer(link)->mCutType; /* getCutType() */
         if ((ksPlayer(link)->mStateFlags & 0x2000) /* checkFrontRollCrash() */ ||
@@ -872,8 +943,159 @@ static inline void action_kb_birth_check(ks_class* i_this) {
     }
 }
 
+// Issue a launch or hop once. Only physical contacts can replace it
+// before the second leg. Attachment 43 still uses action_omoi at close.
+struct KsJump { KsThrow cmd; float dv, vy; bool released, thrown, supported, attack, wind; float lift; s16 spin; };
+static void ks_jumpLeg(ks_class* a, KsJump& step, bool first) {
+    const float dt = t60_set_dt(.5f);
+    if (step.wind) {
+        a->shape_angle.z += step.spin;
+        if (!first) {
+            a->current.pos.x += step.cmd.swayX;
+            a->current.pos.z += step.cmd.swayZ;
+        }
+        a->speedF += .5f * step.cmd.drag;
+    }
+    if (step.thrown) {
+        if (step.cmd.turn) cLib_addCalcAngleS2(&a->shape_angle.y, a->current.angle.y, 1, 0x1000);
+        if (step.cmd.roll) cLib_addCalcAngleS2(&a->shape_angle.z, 0, 1, 0x1000);
+        if (!first) {
+            a->current.pos.x += step.cmd.swayX;
+            a->current.pos.z += step.cmd.swayZ;
+        }
+        a->speedF += .5f * step.cmd.drag;
+    }
+    const float vy = a->speed.y;
+    if (first || vy != step.vy) {
+        const float start = (first && step.wind) ? vy + step.lift : vy;
+        const float end = step.supported ? start : start + a->gravity;
+        step.dv = (end < -20.f ? -20.f : end) - vy;
+    }
+    a->speed.y = step.vy = vy + .5f * step.dv;
+    cMtx_YrotS(calc_mtx(), a->current.angle.y);
+    gabi::Local<cXyz> local, world;
+    local->set(0.f, 0.f, a->speedF + .25f * step.cmd.drag);
+    MtxPosition(local.get(), world.get());
+    a->speed.x = world->x;
+    a->speed.z = world->z;
+    fopAcM_posMove(a, nullptr);
+    if (step.cmd.drag) {
+        local->z = a->speedF;
+        MtxPosition(local.get(), world.get());
+        a->speed.x = world->x;
+        a->speed.z = world->z;
+    }
+    if ((step.thrown || step.wind) && !first && (a->mSph.mObjCo.mSPrm & 1))
+        PSVECAdd(&a->current.pos, &a->mStts.m_cc_move, &a->current.pos);
+    a->current.pos.y += .125f * step.dv;
+    BG_check(a);
+    a->eyePos.copy(a->current.pos);
+    a->attention_info.position.copy(a->current.pos);
+    if (step.attack)
+        a->mSphRadius = ksPlayer(dComIfGp_getPlayer(0))->mHeadTopPos.y > a->current.pos.y ? 60.f : 20.f;
+    a->mSph.SetC(&a->current.pos);
+    a->mSph.SetR(a->mSphRadius);
+    // A released Morth has no attachment reader until landing.
+    if (!first || (!step.released && !a->mSph.ChkTgHit() && !a->mSph.ChkAtHit() &&
+                   !(a->mSph.mGObjAt.mRPrm & 1))) dComIfG_Ccsp_Set(&a->mSph);
+    t60_set_dt(dt);
+}
+
+static bool ks_jumpBegin(ks_class* a, KsJump& step) {
+    if ((a->mType != 4 && a->mType != 5) || a->mFrozen || a->mEnemyIce.mFreezeDuration ||
+        a->mEnemyIce.mLightShrinkTimer || a->mEnemyIce.mFreezeTimer) return false;
+    step.released = a->mAction == KS_ATTACHED && a->mMode == 43;
+    step.thrown = a->mAction == KS_MOVE && a->mMode <= 2;
+    step.attack = a->mAction == KS_ATTACK && a->mMode >= 10 && a->mMode <= 12;
+    step.wind = a->mAction == KS_WIND && a->mMode >= 20 && a->mMode <= 22;
+    step.supported = a->mAcch.ChkGroundHit() || a->mAcch.ChkWaterIn();
+    if (step.thrown || step.attack || step.wind) {
+        for (int i = 0; i < 4; ++i)
+            if (a->mTimers[i]) a->mTimers[i] -= 1;
+        const float dt = t60_set_dt(1.f);
+        if (step.wind) {
+            // FORK: one launch/steering command. Split rise and drag on
+            // the same velocity-first curve as gravity. Launch speed is
+            // an impulse and must already be present on the first leg.
+            const float y=a->speed.y, f=a->speedF, x=a->current.pos.x, z=a->current.pos.z;
+            const s16 roll=a->shape_angle.z;
+            const bool drifting=a->mMode==22;
+            action_kaze_move(a);
+            if (a->mAction==KS_WIND || a->mAction==KS_MOVE) {
+                step.spin=s16(a->shape_angle.z-roll)/2;
+                a->shape_angle.z=roll;
+                if (drifting) {
+                    step.cmd.swayX=.5f*(a->current.pos.x-x);
+                    step.cmd.swayZ=.5f*(a->current.pos.z-z);
+                    a->current.pos.x=x+step.cmd.swayX;
+                    a->current.pos.z=z+step.cmd.swayZ;
+                    step.cmd.drag=a->speedF-f;
+                    a->speedF=f;
+                } else {
+                    step.lift=a->speed.y-y;
+                    a->speed.y=y;
+                }
+            }
+        } else if (step.thrown) {
+            action_dousa_move(a, &step.cmd);
+            if (a->mAction == KS_MOVE) ks_kuttuki_check(a);
+        } else action_kougeki_move(a, true);
+        t60_set_dt(dt);
+    } else {
+        if (!step.released || step.supported || a->mSph.ChkTgHit() || a->mSph.ChkAtHit() ||
+            (a->mSph.mGObjAt.mRPrm & 1)) return false;
+    }
+    if (step.released || (step.wind && a->mAction == KS_WIND) || a->mAction == KS_MOVE || a->mAction == KS_ATTACK)
+        ks_jumpLeg(a, step, true);
+    draw_SUB(a);
+    a->mDrawSubDone = 1;
+    return true;
+}
+
+static void ks_jumpContact(ks_class* a, KsJump& jump) {
+    if (jump.wind && a->mAction==KS_WIND) {
+        if (a->mSph.ChkTgHit() && body_atari_check(a)) fopAcM_seStart_nn(a, JA_SE_LK_LAST_HIT, 0);
+        return;
+    }
+    if (a->mAction != KS_MOVE && a->mAction != KS_ATTACK) return;
+    const float dt = t60_set_dt(1.f);
+    if (jump.attack && a->mMode == 11 && !a->m2F0[1] && a->speedF > 0.f &&
+        (a->mSph.mGObjAt.mRPrm & 1)) {
+        a->gravity = -4.f;
+        a->speed.y = 25.f;
+        a->speedF *= -.5f;
+        a->m2F0[1] = 1;
+        jump.supported = false;
+    } else if (a->mSph.ChkAtHit() && !a->m2F0[1] && ks_kuttuki_check(a)) {
+        t60_set_dt(dt);
+        return;
+    }
+    if (a->mSph.ChkTgHit() && body_atari_check(a)) fopAcM_seStart(a, JA_SE_LK_LAST_HIT, 0);
+    if (jump.attack) {
+        t60_set_dt(.5f);
+        cLib_addCalcAngleS2(&a->shape_angle.y, a->current.angle.y, 1, 0x1000);
+    }
+    t60_set_dt(dt);
+}
+
 /* 021A7F94 */
 static BOOL daKS_Execute(ks_class* i_this) {
+    if (!fork60::step()) return TRUE;
+    KsJump jump{};
+    KsRide ride{};
+    if (hybridMini::middle() && (i_this->mType == 4 || i_this->mType == 5)) {
+        if (i_this->mAction == KS_ATTACHED && i_this->mMode == 41 && !i_this->mFrozen &&
+            !i_this->mEnemyIce.mFreezeDuration && !i_this->mEnemyIce.mLightShrinkTimer &&
+            !i_this->mEnemyIce.mFreezeTimer) {
+            ks_rideBegin(i_this, ride);
+            hybridMini::pair(i_this, ride, true);
+            draw_SUB(i_this);
+            i_this->mDrawSubDone = 1;
+        } else if (ks_jumpBegin(i_this, jump)) hybridMini::pair(i_this, jump, true);
+        return TRUE;
+    }
+    const bool split = hybridMini::pair(i_this, jump);
+    const bool attached = hybridMini::pair(i_this, ride);
     /* true60 (the whole-frame form rule addendum): the whole frame on the tick30 step
      * (d_a_ks_exec_t60.h; end at every return) */
     t60w::Guard<ks_class> t60g(i_this, ks_t60w::ops());
@@ -896,7 +1118,7 @@ static BOOL daKS_Execute(ks_class* i_this) {
         return TRUE;
     }
 
-    for (int i = 0; i < 4; i++) {
+    if (!split || jump.released) for (int i = 0; i < 4; i++) {
         if (i_this->mTimers[i]) {
             if (t60c::first()) { i_this->mTimers[i] -= 1; } /* true60 (t60conv): counted on the frame's first step */
         }
@@ -947,14 +1169,18 @@ static BOOL daKS_Execute(ks_class* i_this) {
     (void)t60c::heldInt((s16)i_this->mMoveAngleOffset, KS_T60_AIM_OFS, i_this); /* true60: and its frame-start offset */
     const s32 ksState = (s32)((u32)(u8)i_this->mAction | ((u32)(u8)i_this->mMode << 8));
     const bool ksHeld = t60c::heldInt(ksState, 3, i_this) != ksState;
-    if (!ksHeld)
+    if (split && !jump.released) {
+        // Do not reissue the movement command or spend another random
+        // draw. A short contact on the first leg still interrupts travel.
+        ks_jumpContact(i_this, jump);
+    } else if (!ksHeld)
     switch (i_this->mAction) {
     case KS_MOVE:
         action_dousa_move(i_this);
         ks_kuttuki_check(i_this);
         break;
     case KS_ATTACK:
-        action_kougeki_move(i_this);
+        action_kougeki_move(i_this, split);
         break;
     case KS_WIND:
         action_kaze_move(i_this);
@@ -963,7 +1189,7 @@ static BOOL daKS_Execute(ks_class* i_this) {
         action_dead_move(i_this);
         break;
     case KS_ATTACHED:
-        action_omoi(i_this);
+        action_omoi(i_this, attached ? &ride : nullptr);
         break;
     case KS_POT_SEARCH:
         action_tubo_search(i_this);
@@ -993,6 +1219,13 @@ static BOOL daKS_Execute(ks_class* i_this) {
         i_this->mEyeBtkFrame = 1;
     }
 
+    if (split) {
+        if ((jump.wind && i_this->mAction==KS_WIND) || (!jump.released && (i_this->mAction == KS_MOVE || i_this->mAction == KS_ATTACK)) ||
+            (jump.released && i_this->mAction == KS_ATTACHED && i_this->mMode == 43))
+            ks_jumpLeg(i_this, jump, false);
+        // An attachment, death or landing already ended this leap. Do
+        // not carry the old velocity through the new contact.
+    } else {
     cMtx_YrotS(calc_mtx(), actor->current.angle.y);
 
     cXyz local_18;
@@ -1069,9 +1302,10 @@ static BOOL daKS_Execute(ks_class* i_this) {
         if (ksCatchY) actor->speed.y = ksCy;
     }
     if (ksArc != 0.0f) actor->speed.y = ksVy;
+    }
 
     if (i_this->mMode != 41) {
-        BG_check(i_this);
+        if (!split) BG_check(i_this);
 
         /* naraku_check (inlined). HD: falling out of the map is detected by a missing ground
          * (GetGroundH() == -G_CM3D_F_INF) for 50 frames; no ground-code / y < -500 test */

@@ -244,10 +244,13 @@ s32 daObjTrap_c::_create() {
     set_co_pos();
     TrapGameInfo* p = trapGameInfo();
     trapRegisterBackground(&p->mBgS, mpBgW.get(), this);
+    objtrap_t60::motions().erase(gabi::ea(this));
     return cPhs_COMPLEATE_e;
 }
 /* 023A7184 */
 BOOL daObjTrap_c::_delete() {
+    fork60::surface_rate::publish(gabi::ea(this), false);
+    objtrap_t60::motions().erase(gabi::ea(this));
     if (heap) {
         dBgW* bg = mpBgW;
         if (bg && bg->m_id < 256) {
@@ -303,6 +306,7 @@ void daObjTrap_c::set_co_pos() {
 BOOL daObjTrap_c::circle_search() {
     TrapGameInfo* p = trapGameInfo();
     fopAc_ac_c* player = p->mpPlayer;
+    if (!player && fork60::enabled()) return FALSE;
     gabi::Local<cXyz> delta;
     minus(&player->current.pos, delta.get(), &current.pos);
     f64 distance = lengthXZ(delta.get());
@@ -371,7 +375,9 @@ void daObjTrap_c::check_wall(cXyz* output) {
         copy(hit.get(), &line->mEnd);
         trapSubtractVector(hit.get(), start.get(), hit.get());
         bool replace = trapEqual(best.get(), &sZero) != 0;
-        if (!replace) {
+        if (objtrap_t60::probe().active)
+            replace = objtrap_t60::probe().accept(*hit);
+        else if (!replace) {
             f64 current = lengthXZ(best.get());
             f64 next = lengthXZ(hit.get());
             replace = current > next;
@@ -460,7 +466,9 @@ void daObjTrap_c::check_block(cXyz* output, cXyz* input) {
         copy(hit.get(), &line->mEnd);
         trapSubtractVector(hit.get(), start.get(), hit.get());
         bool replace = trapEqual(best.get(), &sZero) != 0;
-        if (!replace) {
+        if (objtrap_t60::probe().active)
+            replace = objtrap_t60::probe().accept(*hit);
+        else if (!replace) {
             f64 current = lengthXZ(best.get());
             f64 next = lengthXZ(hit.get());
             replace = current > next;
@@ -542,11 +550,186 @@ static void impactSound(daObjTrap_c* a, u32 sound) {
     s32 reverb = trapReverb((s8)a->current.roomNo);
     trapStartSound(sound, &a->current.pos, 0, reverb);
 }
+// FORK: keep velocity in original-frame units. The line checks alone
+// need the actual displacement of this half, clipped at the endpoint.
+static bool trapTravel(daObjTrap_c* a, objtrap_t60::Stroke& stroke, bool chase) {
+    bool arrived;
+    gabi::Local<cXyz> full, wall, block;
+    if (stroke.resumes(a, chase)) {
+        stroke.end.write(a->mSavedPosition);
+        stroke.velocity = stroke.finalSpeed;
+        arrived = stroke.arrived;
+        stroke.open = false;
+    } else {
+        stroke.chase = chase;
+        stroke.speed = a->mMoveSpeed;
+        stroke.target.read(a->mTarget);
+        stroke.direction.read(a->mDirection);
+        stroke.command.read(a->mSearchVelocity);
+        const float dt = t60_set_dt(1.f);
+        if (chase) {
+            copy(full.get(), &a->mDisplacement);
+            trapAddCalcPosition(full.get(), &a->mSearchVelocity, .06f, 100.f, 1.f);
+            stroke.finalSpeed.read(*full);
+            add(&a->current.pos, full.get(), full.get());
+        } else {
+            copy(full.get(), &a->current.pos);
+            stroke.arrived = trapChasePosition(full.get(), &a->mTarget, stroke.speed);
+        }
+        t60_set_dt(dt);
+        stroke.end.read(*full);
+        if (chase) {
+            stroke.halfChase(a);
+            stroke.arrived = false;
+            arrived = false;
+        } else {
+            arrived = trapChasePosition(&a->mSavedPosition, &a->mTarget, stroke.speed);
+            minus(full.get(), &a->mDisplacement, &a->current.pos);
+            stroke.finalSpeed.read(a->mDisplacement);
+            stroke.velocity = stroke.finalSpeed;
+        }
+        stroke.midpoint.read(a->mSavedPosition);
+        stroke.open = true;
+    }
+    if (chase && a->check_arrival()) {
+        copy(&a->mSavedPosition, &a->mTarget);
+        arrived = true;
+    }
+    minus(&a->mSavedPosition, &a->mDisplacement, &a->current.pos);
+    auto& probe = objtrap_t60::probe();
+    probe = {true, false, 0};
+    a->check_wall(wall.get());
+    a->check_block(block.get(), wall.get());
+    probe.active = false;
+    stroke.velocity.write(a->mDisplacement);
+    if (probe.hit) copy(&a->mSavedPosition, block.get());
+    return probe.hit || arrived;
+}
+
+// FORK: impact consumes sample 16/6 immediately. Sample the intervening
+// sine phases from the last amplitude and the next one. Keep the native
+// integer samples, truncation and decay clock anchored to the impact.
+static void trapRecoil(daObjTrap_c* a, objtrap_t60::Motion& m) {
+    if (m.half) {
+        m.base.read(a->mSavedPosition);
+        m.offset.read(a->mBounceOffset);
+        if (a->mVibrationTimer) {
+            const u32 phase = ((2u * a->mVibrationTimer + 1) * 0x5555u >> 1) & 65535;
+            a->shape_angle.x = (s16)gabi::ftoi(288.f * sTrig.mEntries[phase / 8].mSin);
+        }
+        if (a->mBounceTimer) {
+            const u32 phase = ((2u * a->mBounceTimer + 1) << 13) & 65535;
+            const float diff = m.amplitude - a->mBounceAmplitude;
+            const float amplitude = m.amplitude - diff / (1.f + (diff > 1.f ? std::sqrt(.83f) : 1.f));
+            const float amount = std::fabs((f32)(s16)gabi::ftoi(amplitude * sTrig.mEntries[phase / 8].mSin));
+            trapSubtractVector(&a->mSavedPosition, &a->mBounceOffset, &a->mSavedPosition);
+            trapScaleVector(&a->mDirection, &a->mBounceOffset, -amount);
+            add(&a->mSavedPosition, &a->mBounceOffset, &a->mSavedPosition);
+        }
+        m.recoil.read(a->mSavedPosition);
+        return;
+    }
+    if (m.recoil.matches(a->mSavedPosition)) {
+        m.base.write(a->mSavedPosition);
+        m.offset.write(a->mBounceOffset);
+    }
+    if (a->mVibrationTimer) {
+        a->vibrate();
+        a->mVibrationTimer = (u16)(a->mVibrationTimer - 1);
+    }
+    if (a->mBounceTimer) {
+        m.amplitude = a->mBounceAmplitude;
+        a->bound();
+        a->mBounceTimer = (u16)(a->mBounceTimer - 1);
+    }
+    if (!a->mVibrationTimer) {
+        a->shape_angle.x = (s16)a->mSavedAngle;
+        if (!a->mBounceTimer) {
+            a->mWaitTimer = (s16)a->mWaitDuration;
+            a->mMode = daObjTrap_c::MODE_WAIT;
+        }
+    }
+}
+
+static void trapPhysical(daObjTrap_c* a) {
+    auto& m = objtrap_t60::motion(a);
+    copy(&a->mSavedPosition, &a->current.pos);
+    fopAc_ac_c* link = trapGameInfo()->mpPlayer;
+    if (a->mMode == daObjTrap_c::MODE_MOVE && m.search.pending) {
+        // The move sound also depends on the closing sensor decision.
+        const bool sound = t60::first_step() && m.search.valid(a, link);
+        if (m.search.complete(a, link)) a->mMode = daObjTrap_c::MODE_CHASE;
+        else if (sound) impactSound(a, daObjTrap_c::SE_TRAP_MOVE);
+    }
+    const bool chase = a->mMode == daObjTrap_c::MODE_CHASE;
+    if (chase || a->mMode == daObjTrap_c::MODE_MOVE) {
+        if (trapTravel(a, m.stroke, chase)) {
+            // No patrol beyond a stop. A crossing on the preceding half
+            // has already affected this stroke, even for a later Link.
+            m = {};
+            m.id = a->mBsPcId;
+            copy(&a->current.pos, &a->mSavedPosition);
+            const float dt = t60_set_dt(1.f);
+            a->set_vib_mode();
+            t60_set_dt(dt);
+            m.amplitude = 35.f;
+            a->set_shine();
+            impactSound(a, daObjTrap_c::SE_TRAP_HIT);
+        } else if (!chase && m.search.sample(a, link)) {
+            a->mMode = daObjTrap_c::MODE_CHASE;
+        } else if (t60::tick30() && !m.search.pending) {
+            impactSound(a, daObjTrap_c::SE_TRAP_MOVE);
+        }
+    } else {
+        m.half = !m.half;
+        const float dt = t60_set_dt(1.f);
+        if (a->mMode == daObjTrap_c::MODE_VIBRATE) {
+            trapRecoil(a, m);
+        } else if (!m.half && a->mMode == daObjTrap_c::MODE_WAIT && a->mWaitTimer >= 0) {
+            if (a->mWaitTimer > 0) a->mWaitTimer = (s16)(a->mWaitTimer - 1);
+            if (!a->mWaitTimer) {
+                a->mPathPoint = ((u8)a->mPathPoint + 1) & 1;
+                a->set_move_info();
+                a->mMode = daObjTrap_c::MODE_MOVE;
+                if (link) m.search.remember(a, link);
+            }
+        }
+        t60_set_dt(dt);
+    }
+    copy(&a->current.pos, &a->mSavedPosition);
+    if (!m.half) {
+        const float dt = t60_set_dt(1.f);
+        a->shine_move();
+        t60_set_dt(dt);
+    }
+}
+
+static void trapGeometry(daObjTrap_c* a) {
+    a->init_mtx();
+    a->set_co_pos();
+    trapSetCollision(trapGameInfo()->mCollision, &a->mCyl);
+    if (a->heap) {
+        dBgW* bg = a->mpBgW;
+        if (bg && bg->m_id < 256)
+            trapMoveBackground(bg);
+    }
+}
+
 /* 023A7FC0 */
 BOOL daObjTrap_c::_execute() {
-    t60w::Guard<daObjTrap_c> t60g(this, objtrap_t60::ops()); /* true60: the whole frame on the tick30 step */
-    if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
+    if (!fork60::step()) return TRUE;
+    if (hybridPuzzle::pair() && t60::dt() == .5f) {
+        dBgW* bg = mpBgW;
+        fork60::surface_rate::publish(gabi::ea(this), heap && bg && bg->m_id < 256);
+        wwhd_t60_latch_set(t60wc::keyWhole(gabi::ea(this)), ~u32(mBsPcId));
+        trapPhysical(this);
+        trapGeometry(this);
         return TRUE;
+    }
+    fork60::surface_rate::publish(gabi::ea(this), false);
+    objtrap_t60::motions().erase(gabi::ea(this));
+    t60w::Guard<daObjTrap_c> t60g(this, objtrap_t60::ops());
+    if (t60g.skip) return TRUE;
     t60g.model = true;
     copy(&mSavedPosition, &current.pos);
     u32 mode = mMode;
@@ -633,15 +816,7 @@ BOOL daObjTrap_c::_execute() {
     if (!positionCommitted)
         copy(&current.pos, &mSavedPosition);
     shine_move();
-    init_mtx();
-    set_co_pos();
-    TrapGameInfo* p = trapGameInfo();
-    trapSetCollision(p->mCollision, &mCyl);
-    if (heap) {
-        dBgW* bg = mpBgW;
-        if (bg && bg->m_id < 256)
-            trapMoveBackground(bg);
-    }
+    trapGeometry(this);
     return 1;
 }
 /* 023A85D4 */

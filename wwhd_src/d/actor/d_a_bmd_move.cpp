@@ -8,6 +8,7 @@
  * cking.rpx. "HD:" marks where WWHD's code differs from the GameCube source.
  */
 #include "d/actor/d_a_bmd.h"
+#include "d/fork_hybrid.h"
 
 #define ARC_BMD "Bmd" /* "Bmd" */
 
@@ -333,11 +334,22 @@ static inline void damage(bmd_class* i_this) {
     MtxPosition(local_40, local_4c);
     actor->current.pos.x = actor->current.pos.x + local_4c->x;
     actor->current.pos.z = actor->current.pos.z + local_4c->z;
-    actor->current.pos.y = actor->current.pos.y + actor->speed.y;
-    actor->speed.y = actor->speed.y + actor->gravity;
-    if (actor->current.pos.y < i_this->mGroundY) {
-        actor->current.pos.y = i_this->mGroundY;
-        if (actor->speed.y < -20.0f) {
+    // FORK: the first terrain check can already have bounced the body.
+    const bool landed = fork60::mode() == 1 && t60::steps() == 2 &&
+        wwhd_t60_latch_pending(gabi::ea(&i_this->mGroundY), t60_step_counter() ^ actor->mBsPcId);
+    const bool bounce = landed && actor->speed.y > 0;
+    if (landed) {
+        if (bounce) {
+            actor->current.pos.y += .5f * actor->speed.y - .125f * actor->gravity;
+            actor->speed.y += .5f * actor->gravity;
+        }
+    } else {
+        actor->current.pos.y = actor->current.pos.y + actor->speed.y;
+        actor->speed.y = actor->speed.y + actor->gravity;
+    }
+    if (landed || actor->current.pos.y < i_this->mGroundY) {
+        if (!landed) actor->current.pos.y = i_this->mGroundY;
+        if (bounce || actor->speed.y < -20.0f) {
             gabi::Local<cXyz> shock;
             shock->x = 0.0f;
             shock->y = 1.0f;
@@ -348,7 +360,7 @@ static inline void damage(bmd_class* i_this) {
                 mDoAud_seStart(JA_SE_CM_BKM_BODY_FALL, &actor->eyePos, 0,
                                dComIfGp_getReverb(fopAcM_GetRoomNo(actor)));
             }
-            actor->speed.y = 10.0f;
+            if (!landed) actor->speed.y = 10.0f;
             dComIfGp_particle_set(dPa_name::ID_AK_SN_BKMDROPDOWNSOIL00, &actor->current.pos);
             s8 room = fopAcM_GetRoomNo(actor);
             particle_setToon(dPa_name::ID_AK_ST_BKMDROPDOWNSMOKE00, &actor->current.pos, 0xB9,

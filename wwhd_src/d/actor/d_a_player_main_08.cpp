@@ -741,9 +741,9 @@ BOOL daPy_lk_c::procCutExMJ() {
         !(mFrameCtrlUnder[Link08::UNDER_MOVE0_e].getFrame() < m35A0)) { /* NaN: in the window */
         if (!(mNoResetFlg0 & 0x40)) {
             setResetFlg0(resetFlg0() | 1);
-            /* true60 (sound form; glue-sound check: 2 starts over 2 steps): the cut window's per-frame
-             * start, once per frame on the tick30 step */
-            if (t60::dt() == 1.0f || t60::tick30())
+            // FORK: setCollision consumes this start at the midpoint too.
+            // Waiting for tick30 loses the sound once CUT_AT_FLG is set.
+            if (t60::dt() == 1.0f || t60::tick30() || hybridLink::split())
                 seStartSwordCut(0x2800);
         }
         setResetFlg0(resetFlg0() | 2);
@@ -761,6 +761,22 @@ BOOL daPy_lk_c::procCutKesa() {
     m35EC = frameCtrl->getFrame();
     link08CutHoldFlag(this);
     return lk_procCutExA(this, frameCtrl, 2, 32.0f, 16.0f, 31, 22.0f, 26.0f);
+}
+
+// FORK: unlike a speed feeding posMove, the radius itself is sampled by
+// collision. cLib_chaseF already multiplies its step by dt. A turn starting
+// at frame 2 plays 2.6 (inactive), then 3.2 (first active sample). That
+// closing sample owes the entire original increment. A turn starting at 5
+// and the roll's paired count branch have two active samples from the start.
+static inline void lk08_spinRadius(daPy_lk_c* self, int site, J3DFrameCtrl* turn) {
+    auto* radius = &self->mAtCyl.mCyl.mRadius;
+    if (hybridLink::split()) {
+        const bool openingClose = turn && t60::tick30() &&
+                                  turn->getFrame() - turn->getRate() * 0.5f < 3.0f;
+        cLib_chaseF(radius, self->m35A4, openingClose ? 36.0f : 18.0f);
+    } else {
+        LKT60_CHASE_S(site, radius, &self->mCurProc, cLib_chaseF(radius, self->m35A4, 18.0f));
+    }
 }
 
 /* 02441750 */
@@ -808,7 +824,7 @@ BOOL daPy_lk_c::procCutTurn() {
             seStartSwordCut(Link08::JA_SE_LK_KAITENGIRI);
         }
         setResetFlg0(resetFlg0() | 2);
-        LKT60_CHASE_S(8, &mAtCyl.mCyl.mRadius, &mCurProc, cLib_chaseF(&mAtCyl.mCyl.mRadius, m35A4, 18.0f)); /* true60: the spin cylinder's radius once a frame, whole on the first step (one-sweep-per-frame attack: one volume per frame) */
+        lk08_spinRadius(this, 8, frameCtrl);
     }
     /* mCutTurnEcallBack0/mCutTurnEcallBack1/mCutTurnEcallBack2 (dPa_cutTurnEcallBack_c) alpha at +4 */
     /* true60 (the one-emitter-per-event rule): the flash is cleared one 30 Hz frame after it was set (the particle calc runs on
@@ -963,7 +979,7 @@ BOOL daPy_lk_c::procCutRoll() {
                 setResetFlg0(resetFlg0() | 1);
             }
             setResetFlg0(resetFlg0() | 2);
-            LKT60_CHASE_S(9, &mAtCyl.mCyl.mRadius, &mCurProc, cLib_chaseF(&mAtCyl.mCyl.mRadius, m35A4, 18.0f)); /* true60: the spin cylinder's radius once a frame, whole on the first step (one-sweep-per-frame attack: one volume per frame) */
+            lk08_spinRadius(this, 9, nullptr);
             if (frameStep) {
                 seStartMapInfo(Link08::JA_SE_LK_V_KAITEN_S);
             }

@@ -9,6 +9,8 @@
  * written in the form the code tests (NaN behaviour).
  */
 #include "d/actor/d_a_bwds.h"
+#include "d/actor/d_a_bwd_hybrid.h"
+#include "d/actor/d_a_bwd_bpw_step.h"
 #include "d/actor/d_a_bwds_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule) */
 
 /* fopAcM_seStart inlined: HD tests &eyePos only */
@@ -133,7 +135,7 @@ static inline void body_control(bwds_class* i_this) {
             mDoMtx_stack_c::transS(p032c->x, p032c->y, p032c->z);
             mDoMtx_stack_c::YrotM(p03e0->y);
             mDoMtx_XrotM(mDoMtx_stack_c::get(), p03e0->x);
-            f32 s = cM_ssin(i_this->mFrameCounter * (REG0_S(5) + 3500) + i * (REG0_S(6) + 10000));
+            f32 s = cM_ssin(sandStep::phase(i_this->mFrameCounter,REG0_S(5) + 3500) + i * (REG0_S(6) + 10000));
             f32 fVar4 = gabi::fmadds(s, REG0_F(4) + 0.1f, 1.0f);
             f32 fVar5 = fVar4 * l_HIO.mBodyScale;
             mDoMtx_stack_c::scaleM(fVar5, fVar5, l_HIO.mBodyScale);
@@ -142,7 +144,8 @@ static inline void body_control(bwds_class* i_this) {
         if (i >= 3) {
             i_this->mBodySph[i].SetC(p032c);
             i_this->mBodySph[i].SetR((REG0_F(9) + 10.0f) * l_HIO.mBodyScale);
-            dComIfG_Ccsp_Set(&i_this->mBodySph[i]);
+            if (!sandStep::middle() || !sandStep::pending(i_this->mBodySph[i]))
+                dComIfG_Ccsp_Set(&i_this->mBodySph[i]);
         }
     }
     bw_GndChk_dt(gndChk);
@@ -572,77 +575,23 @@ static inline void move(bwds_class* i_this) {
     }
 }
 
-/* 0210602C */
-static BOOL daBwds_Execute(bwds_class* i_this) {
-    /* true60: the whole frame on the tick30 step (the whole-frame form rule; end at the return) */
-    t60w::Guard<bwds_class> t60g(i_this, bwds_t60::ops());
-    if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
-        return TRUE;
-    fopAc_ac_c* actor = i_this;
-    dComIfGp_get(); /* HD: an unused player lookup */
-
+static void bwdsPose(bwds_class* i_this) {
+    fopAc_ac_c* actor=i_this;
     gabi::Local<cXyz> local_bc;
     gabi::Local<cXyz> cStack_c8;
-
-    i_this->mFrameCounter = i_this->mFrameCounter + 1;
-    for (s32 i = 0; i < 5; i++) {
-        if (i_this->mTimers[i] != 0) {
-            i_this->mTimers[i] = i_this->mTimers[i] - 1;
-        }
-    }
-    if (i_this->mNoDamageTimer != 0) {
-        i_this->mNoDamageTimer = i_this->mNoDamageTimer - 1;
-    }
-    if (i_this->mHitShakeTimer != 0) {
-        i_this->mHitShakeTimer = i_this->mHitShakeTimer - 1;
-    }
-
-    if (l_HIO.mNoMove == 0) {
-        i_this->mBodySph[0].OffAtSPrmBit(1); /* OffAtSetBit */
-        i_this->mBodySph[0].OffCoSPrmBit(1); /* OffCoSetBit */
-        move(i_this);
-        easy_bg_check2(i_this);
-
-        i_this->mMoveSmokePos.x = (f32)actor->current.pos.x;
-        i_this->mMoveSmokePos.z = (f32)actor->current.pos.z;
-        gabi::Local<dBgS_GndChk> gndChk;
-        dBgS_GndChk_ct(gndChk, BW_GNDCHK_VT, false);
-        {
-            cXyz* pos = &gndChk->m_pos;
-            f32 off = REG0_F(13) + 2500.0f;
-            f32 x = actor->current.pos.x;
-            f32 y = actor->current.pos.y + off;
-            f32 z = actor->current.pos.z;
-            pos->x = x;
-            pos->y = y;
-            pos->z = z;
-        }
-        f32 fVar11 = cBgS_GroundCross(dComIfG_Bgsp(), gndChk);
-        if (fVar11 < 850.0f && fVar11 != -1000000000.0f /* -G_CM3D_F_INF */) {
-            i_this->mSandSplashPos.y = fVar11;
-            i_this->mMoveSmokePos.y = fVar11;
-            /* HD: -90 folded (GameCube (fVar11 - 60) - 30) */
-            i_this->mSandY = (f32)gabi::ftoi((fVar11 + -90.0f) + REG0_F(16));
-        }
-
-        i_this->mpMorf->play(&actor->eyePos, 0, 0);
-        bw_GndChk_dt(gndChk);
-    }
-
     actor->shape_angle.y = (s16)actor->current.angle.y;
     actor->shape_angle.x = (s16)actor->current.angle.x;
     J3DModel* pJVar8 = i_this->mpMorf->getModel();
     mDoMtx_stack_c::transS(actor->current.pos.x, actor->current.pos.y, actor->current.pos.z);
 
     f32 fVar3 = (f32)(s32)i_this->mHitShakeTimer * 500.0f;
-    s16 s1 = ftos(cM_ssin(i_this->mFrameCounter * 0x2100) * fVar3);
-    s16 s2 = ftos(cM_scos(i_this->mFrameCounter * 0x2300) * fVar3);
+    s16 s1 = ftos(cM_ssin(sandStep::phase(i_this->mFrameCounter,0x2100)) * fVar3);
+    s16 s2 = ftos(cM_scos(sandStep::phase(i_this->mFrameCounter,0x2300)) * fVar3);
     mDoMtx_stack_c::YrotM((s16)(actor->shape_angle.y + s1));
     mDoMtx_XrotM(mDoMtx_stack_c::get(), (s16)(actor->shape_angle.x + s2));
     mDoMtx_ZrotM(mDoMtx_stack_c::get(), actor->shape_angle.z);
     mDoMtx_stack_c::scaleM(l_HIO.mBodyScale, l_HIO.mBodyScale, l_HIO.mBodyScale);
 
-    t60g.model = true; /* true60: the frame reached its model step */
     J3DModel_setBaseTRMtx(pJVar8, mDoMtx_stack_c::get());
     i_this->mpMorf->calc();
     PSMTXCopy(bw_getAnmMtx(pJVar8, 2 /* KOBOSS_HEAD_JNT_HEAD_e */), calc_mtx());
@@ -676,11 +625,235 @@ static BOOL daBwds_Execute(bwds_class* i_this) {
     }
     i_this->mBodySph[0].SetR(r * l_HIO.mBodyScale);
 
-    dComIfG_Ccsp_Set(&i_this->mBodySph[0]);
+    if (!sandStep::middle() || !sandStep::pending(i_this->mBodySph[0]))
+        dComIfG_Ccsp_Set(&i_this->mBodySph[0]);
     i_this->mHsSph.SetR(l_HIO.mHsSphRadius * l_HIO.mBodyScale);
     i_this->mHsSph.SetC(cStack_c8);
-    dComIfG_Ccsp_Set(&i_this->mHsSph);
+    if (!sandStep::middle() || !sandStep::pending(i_this->mHsSph))
+        dComIfG_Ccsp_Set(&i_this->mHsSph);
     body_control(i_this);
+}
+
+struct LarvaStep : sandStep::Motion {
+    sandStep::Operand<cXyz[15]> trail, inertia;
+    sandStep::Operand<be<f32>> turn;
+    bool bounce=false, entered=false;
+    float ground=0;
+};
+
+static void larvaHit(bwds_class* p,bool opening) {
+    auto& a=*p;
+    sandStep::Timer::tick(a.mBsPcId,a.mNoDamageTimer,opening);
+    sandStep::Timer::tick(a.mBsPcId,a.mHitShakeTimer,opening);
+    const bool vulnerable=(a.mAction==ACTION_UG_MOVE && (a.mMode==2 || a.mMode==3)) ||
+                          a.mAction==ACTION_HOOK_CHANCE;
+    if (!a.mNoDamageTimer) {
+        if (a.actor_status & fopAcStts_HOOK_CARRY_e) {
+            damage_check(p);
+            sandStep::Timer::started(a.mBsPcId,a.mNoDamageTimer);
+        } else if (sandStep::receive(a.mBodySph[0],vulnerable,[&] {
+            a.mVulnerable=1;
+            damage_check(p);
+            a.mVulnerable=0;
+        })) {
+            sandStep::Timer::started(a.mBsPcId,a.mNoDamageTimer);
+            sandStep::Timer::started(a.mBsPcId,a.mHitShakeTimer);
+        }
+    }
+}
+
+static void larvaHalf(bwds_class* p,LarvaStep& step) {
+    auto& a=*p;
+    larvaHit(p,true);
+    const int act=p->mAction, mode=p->mMode;
+    const bool jump=act==ACTION_UG_MOVE && (mode==2 || mode==3);
+    const bool loose=act==ACTION_HOOK_CHANCE || act==ACTION_FAIL;
+    a.mBodySph[0].OffAtSPrmBit(1);
+    a.mBodySph[0].OffCoSPrmBit(1);
+    if (jump && mode==2) a.mBodySph[0].OnAtSPrmBit(1);
+    if ((jump && mode==2) || act==ACTION_HOOK_CHANCE) a.mBodySph[0].OnCoSPrmBit(1);
+    step.begin(a);
+    step.turn.begin(a.mTurnSpeedRate);
+    step.trail.begin(a.mBodyPos);
+    step.inertia.begin(a.mBodyMoveVec);
+    const float x=a.current.pos.x,y=a.current.pos.y,z=a.current.pos.z;
+    const s16 yaw=a.current.angle.y;
+    const u8 follow=a.mBodyFollowMode;
+    const bool carried=(a.actor_status & fopAcStts_HOOK_CARRY_e)!=0;
+    if (act==ACTION_UG_MOVE && mode>0 && !carried) {
+        float g=jump ? -(REG0_F(6)+2.7f) : mode==5 ? -(REG0_F(15)+3.f) : 0.f;
+        if (mode==4) a.speed.y=REG0_F(8)-20.f;
+        if (mode==1 || (mode==5 && y<=a.mSandY)) {
+            a.current.pos.y=a.mSandY;
+            a.speed.y=0.f;
+            g=0.f;
+        }
+        s16 sway=0;
+        if (mode==1) {
+            auto* player=dComIfGp_getPlayer(0);
+            a.mTargetPos.copy(player->current.pos);
+            a.mTurnSpeed=REG0_F(3)+3000.f;
+            a.speedF=l_HIO.mMoveSpeed;
+            const float dx=a.mTargetPos.x-x,dy=a.mTargetPos.y-a.current.pos.y,dz=a.mTargetPos.z-z;
+            const float amount=__builtin_fminf(float(l_HIO.mSwayMax),7.f*std_sqrtf(dx*dx+dy*dy+dz*dz));
+            sway=ftos(cM_ssin(sandStep::phase(a.mFrameCounter,REG0_S(3)+0x514))*amount);
+        } else if (mode==5) {
+            a.mTurnSpeed=REG0_F(4)+1000.f;
+            a.speedF=l_HIO.mMoveSpeed;
+        }
+        const float sy=a.current.pos.y, v=a.speed.y;
+        a.speed.y=v+g;
+        const float dt=t60_set_dt(1.f);
+        pos_move(p,sway);
+        t60_set_dt(dt);
+        a.current.angle.y=sandStep::halfTurn(yaw,a.current.angle.y);
+        a.current.pos.set(x+.5f*a.speed.x,sy+sandStep::rise(v,g),z+.5f*a.speed.z);
+        a.speed.y=v+.5f*g;
+        if (a.speed.y<0.f) a.shape_angle.z+=s16(a.m0500)/2;
+    } else if (loose && !carried) {
+        const float g=-(REG0_F(4)+5.f);
+        if (act==ACTION_FAIL && !mode) {
+            gabi::Local<cXyz> impulse;
+            impulse->set(0,REG0_F(19)+60.f,REG0_F(20)-30.f);
+            cMtx_YrotS(calc_mtx(),fopAcM_searchPlayerAngleY(p));
+            MtxPosition(impulse,&a.speed);
+        }
+        a.current.pos.set(x+.5f*a.speed.x,y+sandStep::rise(a.speed.y,g,false),z+.5f*a.speed.z);
+        a.speed.y+=.5f*g;
+        if (act==ACTION_HOOK_CHANCE) {
+            a.current.angle.y+=s16(a.mBounceTurnY)/2;
+            a.mBodyFollowMode=1;
+        }
+    }
+    if (!carried && a.mKnockbackDist>.01f) {
+        gabi::Local<cXyz> v,offset;
+        v->set(0,0,-.5f*a.mKnockbackDist);
+        cMtx_YrotS(calc_mtx(),a.mKnockbackAngleY);
+        MtxPosition(v,offset);
+        PSVECAdd(&a.current.pos,offset,&a.current.pos);
+    }
+    easy_bg_check2(p);
+    gabi::Local<dBgS_GndChk> check;
+    dBgS_GndChk_ct(check,BW_GNDCHK_VT,false);
+    check->m_pos.set(a.current.pos.x,a.current.pos.y+(REG0_F(13)+2500.f),a.current.pos.z);
+    const float h=cBgS_GroundCross(dComIfG_Bgsp(),check);
+    bw_GndChk_dt(check);
+    if (h!=-1.e9f && h<850.f && !carried) {
+        step.ground=float(gabi::ftoi((h-90.f)+REG0_F(16)));
+        const float floor=step.ground+(loose ? 100.f+REG0_F(14) : 0.f);
+        step.bounce=loose && mode>=1 && a.current.pos.y<=floor;
+        step.entered=jump && a.current.pos.y<=floor;
+        if (step.bounce || step.entered || (act==0 && mode==1)) a.current.pos.y=floor;
+        if (step.bounce) a.speed.set(0,0,0);
+    }
+    step.clip.open(gabi::ea(a.mpMorf.get()));
+    a.mpMorf->play(&a.eyePos,0,0);
+    bwdsPose(p);
+    a.mBodyFollowMode=follow;
+    step.turn.end(a.mTurnSpeedRate);
+    step.trail.end(a.mBodyPos);
+    step.inertia.end(a.mBodyMoveVec);
+    step.end(a);
+}
+
+/* 0210602C */
+static BOOL daBwds_Execute(bwds_class* i_this) {
+    LarvaStep* leg=nullptr;
+    if (sandStep::pair() && !l_HIO.mNoMove && !i_this->mDeleteRequest) {
+        leg=sandStep::Pair::take<LarvaStep>(i_this);
+        if (sandStep::middle()) {
+            larvaHalf(i_this,*leg);
+            return TRUE;
+        }
+        if (leg) {
+            auto& a=*i_this;
+            larvaHit(i_this,false);
+            leg->clip.decision(gabi::ea(a.mpMorf.get()));
+            leg->turn.resume(a.mTurnSpeedRate);
+            leg->trail.resume(a.mBodyPos);
+            leg->inertia.resume(a.mBodyMoveVec);
+            leg->angles.resume(a.current.angle);
+            leg->shape.resume(a.shape_angle);
+            if (!(a.actor_status & fopAcStts_HOOK_CARRY_e) && leg->pos.same(a.current.pos)) {
+                if (leg->entered || leg->bounce) a.mSandY=leg->ground;
+                else {
+                    leg->pos.resume(a.current.pos);
+                    leg->speed.resume(a.speed);
+                }
+            } else leg->entered=leg->bounce=false;
+        }
+    }
+    t60w::Guard<bwds_class> t60g(i_this, bwds_t60::ops());
+    if (t60g.skip) return TRUE;
+    fopAc_ac_c* actor = i_this;
+    dComIfGp_get(); /* HD: an unused player lookup */
+
+    gabi::Local<cXyz> local_bc;
+    gabi::Local<cXyz> cStack_c8;
+
+    i_this->mFrameCounter = i_this->mFrameCounter + 1;
+    for (s32 i = 0; i < 5; i++) {
+        if (i_this->mTimers[i] != 0) {
+            i_this->mTimers[i] = i_this->mTimers[i] - 1;
+        }
+    }
+    if (!leg) {
+        sandStep::Timer::tick(actor->mBsPcId,i_this->mNoDamageTimer,false);
+        sandStep::Timer::tick(actor->mBsPcId,i_this->mHitShakeTimer,false);
+    }
+
+    if (l_HIO.mNoMove == 0) {
+        i_this->mBodySph[0].OffAtSPrmBit(1); /* OffAtSetBit */
+        i_this->mBodySph[0].OffCoSPrmBit(1); /* OffCoSetBit */
+        move(i_this);
+        // Native actions choose a bounce or dive at the decision edge.
+        // When the first sweep already reached sand, budget only the
+        // remaining half from that contact, including move-first gravity.
+        if (leg && (leg->bounce || leg->entered) && !(actor->actor_status & fopAcStts_HOOK_CARRY_e)) {
+            actor->current.pos.x=leg->mx+.5f*(actor->current.pos.x-leg->mx);
+            actor->current.pos.z=leg->mz+.5f*(actor->current.pos.z-leg->mz);
+            if (leg->bounce && actor->speed.y>0.f) {
+                const float fall=REG0_F(4)+5.f;
+                actor->current.pos.y=leg->my+sandStep::rise(actor->speed.y+fall,-fall,false);
+                actor->speed.y+=.5f*fall;
+            } else if (leg->entered) {
+                const float fall=REG0_F(6)+2.7f;
+                actor->speed.y+=.5f*fall;
+                actor->current.pos.y=leg->my+.5f*actor->speed.y-.125f*fall;
+            }
+        }
+        easy_bg_check2(i_this);
+
+        i_this->mMoveSmokePos.x = (f32)actor->current.pos.x;
+        i_this->mMoveSmokePos.z = (f32)actor->current.pos.z;
+        gabi::Local<dBgS_GndChk> gndChk;
+        dBgS_GndChk_ct(gndChk, BW_GNDCHK_VT, false);
+        {
+            cXyz* pos = &gndChk->m_pos;
+            f32 off = REG0_F(13) + 2500.0f;
+            f32 x = actor->current.pos.x;
+            f32 y = actor->current.pos.y + off;
+            f32 z = actor->current.pos.z;
+            pos->x = x;
+            pos->y = y;
+            pos->z = z;
+        }
+        f32 fVar11 = cBgS_GroundCross(dComIfG_Bgsp(), gndChk);
+        if (fVar11 < 850.0f && fVar11 != -1000000000.0f /* -G_CM3D_F_INF */) {
+            i_this->mSandSplashPos.y = fVar11;
+            i_this->mMoveSmokePos.y = fVar11;
+            /* HD: -90 folded (GameCube (fVar11 - 60) - 30) */
+            i_this->mSandY = (f32)gabi::ftoi((fVar11 + -90.0f) + REG0_F(16));
+        }
+
+        auto play=[&] { i_this->mpMorf->play(&actor->eyePos,0,0); };
+        if (leg) leg->clip.play(gabi::ea(i_this->mpMorf.get()),play);
+        else play();
+        bw_GndChk_dt(gndChk);
+    }
+
+    t60g.model=true;
+    bwdsPose(i_this);
     i_this->mBodyFollowMode = 0;
 
     local_bc->set(0.0f, 0.0f, 0.0f);

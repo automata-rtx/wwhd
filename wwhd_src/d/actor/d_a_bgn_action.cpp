@@ -8,6 +8,7 @@
  * "HD:" marks where WWHD's code differs from the GameCube source.
  */
 #include "d/actor/d_a_bgn_action.h"
+#include "d/actor/d_a_bgn_hybrid.h"
 
 void start(bgn_class *i_this);
 void tail_attack(bgn_class *i_this);
@@ -36,7 +37,7 @@ static inline void bgn_pose(move_s *m, csXyz *tbl, s32 i) {
 /* inlined into action_main */
 static inline void dance_A(bgn_class *i_this) {
     fopAc_ac_c *actor = i_this;
-    for (s32 i = 0; i < 8; i++) {
+    if (!phantom60::middle()) for (s32 i = 0; i < 8; i++) {
         move_s *tmp = &i_this->mMove[i];
         s16 st = i_this->mDanceStep;
         if ((u32)(s32)st > 2)
@@ -62,8 +63,10 @@ static inline void dance_A(bgn_class *i_this) {
     }
     s16 step = i_this->mDanceAngleSpeed;
     s16 uVar2 = i_this->mDanceAngleY;
-    s16 now = (s16)(uVar2 + step);
+    s16 now = (s16)(uVar2 + phantom60::share(step));
     i_this->mDanceAngleY = now;
+    if (phantom60::middle()) return;
+    if (phantom60::pair()) uVar2 = s16(now-step);
     if ((uVar2 > 0 && now <= i_this->mDanceAngleSpeed) ||
         ((u16)uVar2 > 0x8000 && (u16)now <= (u16)(i_this->mDanceAngleSpeed + 0x8000))) {
         mDoAud_seStart(bgn_action::JA_SE_CM_BGN_D_KAZEKIRI, &i_this->mCorePos, 0,
@@ -77,7 +80,11 @@ static inline void dance_A(bgn_class *i_this) {
         target = l_HIO().mDanceASpin2HP;
     else
         target = l_HIO().mDanceASpin1HP;
-    cLib_addCalcAngleS2(&i_this->mDanceAngleSpeed, target, 1, 0x10);
+        if (!phantom60::middle()) {
+            const float saved = t60_set_dt(1.f);
+            cLib_addCalcAngleS2(&i_this->mDanceAngleSpeed, target, 1, 0x10);
+            t60_set_dt(saved);
+        }
 }
 
 static inline s16 bgn_dance_B_time(fopAc_ac_c *actor) {
@@ -92,9 +99,9 @@ static inline s16 bgn_dance_B_time(fopAc_ac_c *actor) {
 /* inlined into action_main */
 static inline void dance_B(bgn_class *i_this) {
     fopAc_ac_c *actor = i_this;
-    fopAcM_seStart(actor, bgn_action::JA_SE_CM_BGN_D_DANCE, 0);
+    if (!phantom60::middle()) fopAcM_seStart(actor, bgn_action::JA_SE_CM_BGN_D_DANCE, 0);
     s16 st = i_this->mDanceStep;
-    for (s32 i = 0; i < 8; i++) {
+    if (!phantom60::middle()) for (s32 i = 0; i < 8; i++) {
         move_s *tmp = &i_this->mMove[i];
         if ((u32)(s32)st > 1)
             continue;
@@ -120,22 +127,25 @@ static inline void dance_B(bgn_class *i_this) {
 // HD: the head-recovery return exits only this inlined helper.
 static inline bool dance_0(bgn_class *i_this) {
     fopAc_ac_c *actor = i_this;
-    if (i_this->mTimers[1] == 0) {
+    if (!phantom60::middle() && i_this->mTimers[1] == 0) {
         i_this->mTimers[1] = (s16)gabi::ftoi(gabi::fadds_ppc(cM_rndF(150.0f), 50.0f));
         i_this->mTargetPos.x = cM_rndFX(1500.0f);
         i_this->mTargetPos.z = cM_rndFX(1500.0f);
         i_this->mMoveSpeed = 0.0f;
     }
-    cLib_addCalc2(&actor->current.pos.x, i_this->mTargetPos.x, 0.05f, i_this->mMoveSpeed);
-    cLib_addCalc2(&actor->current.pos.z, i_this->mTargetPos.z, 0.05f, i_this->mMoveSpeed);
+    if (!phantom60::middle() || i_this->mTimers[1] > 1) {
+    cLib_addCalc2(&actor->current.pos.x, i_this->mTargetPos.x, 0.05f, bgn60::limit(i_this));
+    cLib_addCalc2(&actor->current.pos.z, i_this->mTargetPos.z, 0.05f, bgn60::limit(i_this));
     cLib_addCalc2(&i_this->mMoveSpeed, gabi::fadds_ppc(REG0_F(19), 20.0f), 1.0f, 0.5f);
+    }
     cLib_addCalc2(&i_this->mBodyOffset.y,
-                  gabi::fmuls_ppc(cM_ssin(i_this->mFrameCounter * (REG0_S(9) + 500)),
+                  gabi::fmuls_ppc(cM_ssin((float(i_this->mFrameCounter)+float(phantom60::middle())) * (REG0_S(9) + 500)),
                                   gabi::fadds_ppc(REG0_F(9), 50.0f)),
                   0.5f, gabi::fadds_ppc(REG0_F(8), 20.0f));
     if (i_this->mMove[0].mCut == 0 || i_this->mMove[1].mCut == 0)
         cLib_addCalcAngleS2(&actor->shape_angle.y, fopAcM_searchPlayerAngleY(actor), 10, 0x400);
     s16 a = i_this->mMode;
+    if (!phantom60::middle()) {
     if (a == 0) {
         if (i_this->mDanceCount == 0) {
             i_this->mDanceType = 0;
@@ -205,11 +215,13 @@ static inline bool dance_0(bgn_class *i_this) {
                 i_this->mDanceCount = n;
         }
     }
+    }
     s16 c = i_this->mDanceType;
     if (c == 0)
         dance_A(i_this);
     else if (c == 1)
         dance_B(i_this);
+    if (phantom60::middle()) return true;
     move_s *pmVar8 = i_this->mMove;
     gabi::Local<cXyz> local_34;
     for (s32 i = 0; i < 8; i++, pmVar8++) {
@@ -300,7 +312,7 @@ static inline void punch_LR(bgn_class *i_this) {
     local_90->x = player->current.pos.x;
     local_90->y = player->current.pos.y;
     local_90->z = player->current.pos.z;
-    if (i_this->mMove[0].mCut != 0 && i_this->mMove[1].mCut != 0) {
+    if (!phantom60::middle() && i_this->mMove[0].mCut != 0 && i_this->mMove[1].mCut != 0) {
         cMtx_YrotS(calc_mtx(), actor->shape_angle.y);
         local_6c->x = cM_rndFX(1000.0f);
         local_6c->y = 0.0f;
@@ -319,7 +331,7 @@ static inline void punch_LR(bgn_class *i_this) {
             bVar3 = true;
             uVar11 = 2;
             i_this->mPoseSpeedTarget = 130.0f;
-            if (i_this->mTimers[0] == 0x14) {
+            if (!phantom60::middle() && i_this->mTimers[0] == 0x14) {
                 bgn_copy_pos(&i_this->mRightPunchPos, &i_this->mRightArmParts[BGN_HAND_MAX()].mPartPos);
                 bgn_punch_aim(i_this, local_90, &i_this->mRightPunchPos, &i_this->mRightPunchSpeed);
             }
@@ -338,7 +350,8 @@ static inline void punch_LR(bgn_class *i_this) {
             OnAtSetBit(&bgn_rhand(i_this)->mPartSph);
         }
         uVar11 = 2;
-        PSVECAdd(&i_this->mRightPunchPos, &i_this->mRightPunchSpeed, &i_this->mRightPunchPos);
+        phantom60::travel(i_this->mRightPunchPos, i_this->mRightPunchSpeed,
+                          (a & 1) ? 1.f : t60::dt());
         i_this->mMove[4].m2E8 = 100.0f;
         if (i_this->mTimers[0] == 0 ||
             bgn_rhand(i_this)->mPartPos.y < gabi::fadds_ppc(i_this->mGroundY, 30.0f)) {
@@ -358,7 +371,7 @@ static inline void punch_LR(bgn_class *i_this) {
             i_this->mPoseSpeed = 200.0f;
             bVar3 = true;
             uVar11 = 1;
-            if (i_this->mTimers[0] == 0x14) {
+            if (!phantom60::middle() && i_this->mTimers[0] == 0x14) {
                 bgn_copy_pos(&i_this->mLeftPunchPos, &bgn_lhand(i_this)->mPartPos);
                 bgn_punch_aim(i_this, local_90, &i_this->mLeftPunchPos, &i_this->mLeftPunchSpeed);
             }
@@ -371,7 +384,8 @@ static inline void punch_LR(bgn_class *i_this) {
         }
         uVar11 = 1;
         OnAtSetBit(&bgn_lhand(i_this)->mPartSph);
-        PSVECAdd(&i_this->mLeftPunchPos, &i_this->mLeftPunchSpeed, &i_this->mLeftPunchPos);
+        phantom60::travel(i_this->mLeftPunchPos, i_this->mLeftPunchSpeed,
+                          (a & 1) ? 1.f : t60::dt());
         i_this->mPoseSpeedTarget = 200.0f;
         if (i_this->mTimers[0] == 0 ||
             bgn_lhand(i_this)->mPartPos.y < gabi::fadds_ppc(i_this->mGroundY, 30.0f)) {
@@ -390,7 +404,7 @@ static inline void punch_LR(bgn_class *i_this) {
             i_this->mPoseSpeedTarget = 50.0f;
             bVar3 = true;
             uVar11 = 3;
-            if (i_this->mTimers[0] == 0x14) {
+            if (!phantom60::middle() && i_this->mTimers[0] == 0x14) {
                 bgn_copy_pos(&i_this->mLeftPunchPos, &bgn_lhand(i_this)->mPartPos);
                 bgn_copy_pos(&i_this->mRightPunchPos, &bgn_rhand(i_this)->mPartPos);
                 bgn_punch_aim(i_this, local_90, &i_this->mLeftPunchPos, &i_this->mLeftPunchSpeed);
@@ -407,8 +421,10 @@ static inline void punch_LR(bgn_class *i_this) {
         uVar11 = 3;
         OnAtSetBit(&bgn_rhand(i_this)->mPartSph);
         OnAtSetBit(&bgn_lhand(i_this)->mPartSph);
-        PSVECAdd(&i_this->mLeftPunchPos, &i_this->mLeftPunchSpeed, &i_this->mLeftPunchPos);
-        PSVECAdd(&i_this->mRightPunchPos, &i_this->mRightPunchSpeed, &i_this->mRightPunchPos);
+        phantom60::travel(i_this->mLeftPunchPos, i_this->mLeftPunchSpeed,
+                          (a & 1) ? 1.f : t60::dt());
+        phantom60::travel(i_this->mRightPunchPos, i_this->mRightPunchSpeed,
+                          (a & 1) ? 1.f : t60::dt());
         i_this->mPoseSpeedTarget = 200.0f;
         i_this->mPoseSpeed = 200.0f;
         if (i_this->mTimers[0] == 0 ||
@@ -487,6 +503,7 @@ static inline void body_attack(bgn_class *i_this) {
     bool bVar2 = false;
     switch (i_this->mMode) {
     case 0:
+        if (phantom60::middle()) break;
         i_this->mMoveSpeed = 0.0f;
         bgn_copy_pos(&i_this->mTargetPos, &player->current.pos);
         i_this->mTargetPos.y = 0.0f;
@@ -496,7 +513,7 @@ static inline void body_attack(bgn_class *i_this) {
         break;
     case 1:
         bVar2 = true;
-        if (fVar10 < 200.0f) {
+        if (!phantom60::middle() && fVar10 < 200.0f) {
             i_this->mMode = 2;
             i_this->mTimers[0] = 0x1E;
         }
@@ -504,7 +521,7 @@ static inline void body_attack(bgn_class *i_this) {
     case 2:
         bVar2 = true;
         i_this->mTargetPos.y = 500.0f;
-        if (i_this->mTimers[0] == 0) {
+        if (!phantom60::middle() && i_this->mTimers[0] == 0) {
             i_this->mMode = 3;
             actor->speed.y = 0.0f;
             i_this->mShakeTimer = (s16)(REG0_S(0) + 0x14);
@@ -512,8 +529,7 @@ static inline void body_attack(bgn_class *i_this) {
         }
         break;
     case 3:
-        i_this->mBodyOffset.y = gabi::fadds_ppc(i_this->mBodyOffset.y, actor->speed.y);
-        actor->speed.y = gabi::fsubs_ppc(actor->speed.y, gabi::fadds_ppc(REG0_F(4), 10.0f));
+        phantom60::fall(i_this->mBodyOffset.y,actor->speed.y,-(REG0_F(4)+10.f),t60::dt());
         OnAtSetBit(&i_this->mBodyAtSph);
         OnAtSetBit(&i_this->mPelvisParts[0].mPartSph);
         if (!(i_this->mBodyOffset.y > -1000.0f)) {
@@ -532,8 +548,7 @@ static inline void body_attack(bgn_class *i_this) {
         }
         break;
     case 4:
-        i_this->mBodyOffset.y = gabi::fadds_ppc(i_this->mBodyOffset.y, actor->speed.y);
-        actor->speed.y = gabi::fsubs_ppc(actor->speed.y, gabi::fadds_ppc(REG0_F(4), 10.0f));
+        phantom60::fall(i_this->mBodyOffset.y,actor->speed.y,-(REG0_F(4)+10.f),t60::dt());
         if (!(i_this->mBodyOffset.y > -1000.0f)) {
             i_this->mBodyOffset.y = -1000.0f;
             actor->speed.y = 0.0f;
@@ -545,7 +560,7 @@ static inline void body_attack(bgn_class *i_this) {
                 cLib_addCalc2(&i_this->mMove[i].mSwayAmplitude, gabi::fadds_ppc(REG0_F(9), 250.0f), 1.0f,
                               gabi::fadds_ppc(REG0_F(10), 50.0f));
         }
-        if (i_this->mTimers[0] == 0) {
+        if (!phantom60::middle() && i_this->mTimers[0] == 0) {
             i_this->mAction = 0;
             i_this->mMode = 0;
             bgn_strings_wave(i_this, 0x32);
@@ -553,8 +568,8 @@ static inline void body_attack(bgn_class *i_this) {
         break;
     }
     if (bVar2) {
-        cLib_addCalc2(&actor->current.pos.x, i_this->mTargetPos.x, 0.1f, i_this->mMoveSpeed);
-        cLib_addCalc2(&actor->current.pos.z, i_this->mTargetPos.z, 0.1f, i_this->mMoveSpeed);
+        cLib_addCalc2(&actor->current.pos.x, i_this->mTargetPos.x, 0.1f, bgn60::limit(i_this));
+        cLib_addCalc2(&actor->current.pos.z, i_this->mTargetPos.z, 0.1f, bgn60::limit(i_this));
         cLib_addCalc2(&i_this->mMoveSpeed, gabi::fadds_ppc(REG0_F(19), 30.0f), 1.0f, 0.5f);
         cLib_addCalc2(&i_this->mBodyOffset.y, i_this->mTargetPos.y, 0.1f, 50.0f);
         cLib_addCalcAngleS2(&actor->shape_angle.y, i_this->mC764, 10, 0x400);
@@ -578,7 +593,7 @@ void action_main(bgn_class *i_this) {
         f32 s = cM_ssin(cM_rad2s(gabi::fmuls_ppc((f32)i, 0.053247336f)));
         f32 dVar9 = gabi::fmuls_ppc(gabi::fmuls_ppc(s, i_this->mRedRopeSway),
                                     gabi::fmuls_ppc((f32)(59 - i), 0.01666667f));
-        s16 c746 = i_this->mFrameCounter;
+        float c746 = float(i_this->mFrameCounter)+(phantom60::middle()?.5f:0.f);
         local_90->x =
             gabi::fmuls_ppc(cM_ssin(c746 * (REG0_S(3) + 300) + i * (REG0_S(4) + 2000)), dVar9);
         local_90->z =
@@ -596,23 +611,23 @@ void action_main(bgn_class *i_this) {
         switch (mode) {
         case 0:
             dance_0(i_this); /* (an early return of dance_0 also continues with move_se_set) */
-            move_se_set(i_this);
+            if (!phantom60::middle()) move_se_set(i_this);
             break;
         case 1:
             punch_LR(i_this);
-            move_se_set(i_this);
+            if (!phantom60::middle()) move_se_set(i_this);
             break;
         case 2:
             body_attack(i_this);
-            move_se_set(i_this);
+            if (!phantom60::middle()) move_se_set(i_this);
             break;
         case 3:
             tail_attack(i_this);
-            move_se_set(i_this);
+            if (!phantom60::middle()) move_se_set(i_this);
             break;
         case 4:
             head_recover(i_this);
-            move_se_set(i_this);
+            if (!phantom60::middle()) move_se_set(i_this);
             break;
         case 5:
             damage(i_this);

@@ -10,6 +10,7 @@
 #include "d/actor/d_a_tn_t60.h"
 #include "d/actor/d_a_bk_hybrid.h"
 #include "d/actor/fork_enemy_attack.h"
+#include "d/fork_contact.h"
 #include <cmath>
 #include <cstdlib>
 #include <unordered_map>
@@ -449,6 +450,8 @@ static bool tn_processAirborneAttack(tn_class* actor, f32 zero) {
     actor->mWeponSph.mObjCo.mSPrm = static_cast<u32>(attackFlags | 1u);
     const u32 collider = base + 0x127Cu;
     const u32 registration = gabi::ea(dComIfGp_get()) + 0x26A4u;
+    if (fork60::enemy::pair() && !actor->mDemoMode)
+        fork60::enemy::mark(actor->mWeponSph);
     tn_abi::setCollision(gabi::at<u8>(registration), gabi::at<dCcD_Sph>(collider));
     const u32 collisionManager = gabi::ea(dComIfGp_get()) + 0x4EF8u;
     tn_abi::setCollisionMass(gabi::at<u8>(collisionManager), gabi::at<dCcD_Sph>(collider), 3);
@@ -1241,6 +1244,11 @@ static bool tn_combatDefensiveReaction(tn_class* actor, fopAc_ac_c* player, f32 
     actor->mDamageReaction.mAction = ACTION_FIGHT;
     actor->mDamageReaction.mMode = -20;
     actor->mNoDamageTimer = static_cast<s16>(10);
+    // FORK: this closing decision follows the damage reader's HitWindow.
+    // The first elapsed tick ends on the next close, even on a refresh.
+    if (fork60::enemy::pair())
+        fork60::enemy::lateHits[&actor->mNoDamageTimer] =
+            {actor->mBsPcId, fork60::hit_clock::stamp(), 10};
     anm_init(actor, pathDriven != 0 ? 0x48 : 0x49, 2.0f, J3DFrameCtrl::EMode_NONE, one, pathDriven != 0 ? 0x1B : 0x1C);
     const f32 forwardTuning = REG0_F(3);
     const f32 forwardBase = -60.0f;
@@ -2130,6 +2138,23 @@ static void updateDemoCameraAndSmoke(tn_class* actor) {
 }
 
 // Keep the initial player snapshot: native r24 is not the refreshed damage player.
+// One DR cylinder with mass/plant
+// participation, absent from native midpoint Co. No profile substitution
+// in guest memory. DR itself calls contact::extra before ground correction.
+static bool tn_midBody(tn_class* actor, cXyz* center) {
+    if (!fork60::contact::midpoint()) return false;
+    const auto& dr = actor->mDamageReaction;
+    const bool mobile = !actor->mDemoMode && !actor->demoActorID &&
+        dr.mMode > -100 && !dr.mKnockedDown && !dr.mDownTimers[0] &&
+        !dr.mSkipMoveOnce && !actor->mEnemyIce.mFreezeDuration &&
+        !actor->mEnemyIce.mLightShrinkTimer && dr.mAction != ACTION_S_DEMO &&
+        dr.mAction != ACTION_YOGAN_FAIL && dr.mAction != ACTION_D_DOZOU &&
+        dr.mAction != ACTION_FAIL;
+    fork60::contact::body(fork60::contact::Darknut, &actor->mCoCyl,
+                          &actor->mDamageReaction.mStts, center, mobile);
+    return true;
+}
+
 static void updateCollisionShapes(tn_class* actor, u32 initialPlayer) {
     gabi::Local<cXyz> offset;
     gabi::Local<cXyz> coCenter;
@@ -2146,7 +2171,8 @@ static void updateCollisionShapes(tn_class* actor, u32 initialPlayer) {
     MtxPosition(offset.get(), coCenter.get());
     tn_abi::cylinderSetCenter(reinterpret_cast<void*>(&actor->mCoCyl.mCyl), coCenter.get());
     u32 play = gabi::ea(dComIfGp_get());
-    tn_abi::setCollision(gabi::at<void>(play + 0x26A4), reinterpret_cast<void*>(&actor->mCoCyl));
+    if (!tn_midBody(actor, coCenter.get()))
+        tn_abi::setCollision(gabi::at<void>(play + 0x26A4), reinterpret_cast<void*>(&actor->mCoCyl));
     play = gabi::ea(dComIfGp_get());
     tn_abi::setCollisionMass(gabi::at<void>(play + 0x4EF8), reinterpret_cast<void*>(&actor->mCoCyl), 3);
     *headCenter = *&actor->mHeadPos;
@@ -2491,6 +2517,27 @@ struct DamageInfo {
 };
 static_assert(sizeof(DamageInfo) == 0x1C);
 struct DamageSetup { u32 player; int hitPart; bool defenceHit; };
+// Like wepon_hit_check, guard placement reads the last completed
+// model, one native interval behind. On the closing step the current
+// matrix already belongs to this interval's midpoint. Save it for the
+// next opening and use the frame-start joint for this close.
+struct TnGuardSample {
+    u32 id, stamp;
+    bool closing;
+    Vec3f joint;
+};
+static std::unordered_map<u32, TnGuardSample> tnGuardSamples;
+static void tn_guardSample(tn_class* actor) {
+    if (!fork60::enemy::pair() || actor->mDemoMode) return;
+    auto& sample = tnGuardSamples[gabi::ea(actor)];
+    const u32 stamp = fork60::hit_clock::stamp();
+    const auto current = actor->mDefenceSphPos.get();
+    if (sample.id == actor->mBsPcId && stamp - sample.stamp == 1 &&
+        sample.closing != bool(t60::tick30()))
+        actor->mDefenceSphPos = sample.joint;
+    sample = {actor->mBsPcId, stamp, bool(t60::tick30()), current};
+}
+
 static DamageSetup prepareDamage(tn_class* actor, DamageInfo* info) {
     const u32 a = gabi::ea(actor);
     const u32 brk = gabi::ea(static_cast<mDoExt_brkAnm*>(actor->mpBrkAnm));
@@ -2518,6 +2565,7 @@ static DamageSetup prepareDamage(tn_class* actor, DamageInfo* info) {
         copyBodyJointToCalc(actor, 0x2D0);
         origin->x = origin->y = origin->z = 0.0f;
         MtxPosition(origin.get(), &actor->mDefenceSphPos);
+        tn_guardSample(actor);
         tn_abi::sphereSetRadius(reinterpret_cast<void*>(&actor->mDefenceSph.mSph), 70.0f);
         tn_abi::sphereSetCenter(reinterpret_cast<void*>(&actor->mDefenceSph.mSph), &actor->mDefenceSphPos);
     } else {
@@ -2533,8 +2581,11 @@ static DamageSetup prepareDamage(tn_class* actor, DamageInfo* info) {
      * a later step reads its predecessor's Move (guard, then body, as the first step would) when it holds a hit and no
      * hit was read this frame (frame latch keyed by the guard sphere; as cckP2_4's ChuChu;).
      *dt = 1: no extra query (the original's call order). */
+    // A guard does not grant body invulnerability. Allow a new exposed
+    // body hit on the next Move while retaining the one-guard limit.
     if (!bk_t60_first()) {
-        if (bk_t60_pending(&actor->mDefenceSph)) return state;
+        if (bk_t60_pending(&actor->mDefenceSph) && (!fork60::enemy::pair() ||
+            tn_abi::checkTargetHit(reinterpret_cast<void*>(&actor->mDefenceSph)))) return state;
         const bool t60Def = tn_abi::checkTargetHit(reinterpret_cast<void*>(&actor->mDefenceSph)) != 0;
         const bool t60Body = static_cast<s16>(actor->mNoDamageTimer) == 0 &&
                              (tn_abi::checkTargetHit(reinterpret_cast<void*>(&actor->mHeadSph)) != 0 ||
@@ -4726,9 +4777,18 @@ void Tn_move(tn_class* i_this) {
     }
     cLib_addCalcAngleS2(&i_this->m1404, 0, 2, 0x800);
     const f32 zero = 0.0f;
-    if (t60Held && i_this->mDamageReaction.mMode <= -100) return;
+    if (t60Held && i_this->mDamageReaction.mMode <= -100 &&
+        (!fork60::enemy::pair() || i_this->mDemoMode)) return;
     if (tn_processAirborneAttack(i_this, zero)) return;
     const f32 blend = 10.0f;
+    if (t60Held && fork60::enemy::pair() && !i_this->mDemoMode &&
+        i_this->mDamageReaction.mHitStunTimer > 1 && !i_this->mDamageReaction.mKnockedDown) {
+        // A fresh impact can arrive after the opening AI changed mode.
+        // Apply the stun velocity without dispatching the new AI state.
+        tn_prepareNormalMovement(i_this, player);
+        tn_finishMovement(i_this, i_this->mDamageReaction.mAction, zero, blend, true);
+        return;
+    }
     if (t60Held) {
         tn_t60_sense_end(i_this, player); /* true60: the frame's sensing as A ends it */
         /* true60: ... and the combat prelude's turn toward it, which A's call made before its mode switch
@@ -4990,7 +5050,9 @@ static inline void tn_t60_co_mask(tn_class* i) {
     if (t60::dt() == 1.0f || t60::tick30())
         return;
     u8 masked = 0;
-    for (int k = 0; k < 5; ++k) {
+    // The solver tests the live Co bit after execute. Only the body
+    // skipped native Set. Keep masking all other native Co volumes.
+    for (int k = fork60::contact::midpoint() ? 1 : 0; k < 5; ++k) {
         be<u32>& prm = *tn_t60_co_prm(i, k);
         if ((static_cast<u32>(prm) & 1u) == 0)
             continue;

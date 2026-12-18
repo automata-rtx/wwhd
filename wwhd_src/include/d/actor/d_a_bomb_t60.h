@@ -16,6 +16,8 @@
  * so the fuse trail history (mFusePos2 / 3) is the original's. Nothing is shown while Link carries the bomb (he places
  * it on every step). dt 1: the original. Negative control: T60C_NEGCTRL runs execute on every step at dt. */
 #pragma once
+#include "d/actor/d_a_tower_hybrid.h"
+#include <vector>
 #include "d/t60_whole.h"
 #include "d/t60_held_pic.h" /* the held picture */
 #include "d/t60_carry_step.h" /* the carriables' step form (t60cs) */
@@ -144,6 +146,67 @@ static inline void explodeLight(daBomb_c* a, f32 l) {
     bomb_dKy_bg_addcol_amb_set(180, 160, 60, l * factor);
     bomb_dKy_bg_addcol_dif_set(255, 225, 120, l * factor);
 }
+// Gohdan incoming bombs bypass PIC and its TICK restore. Both users
+// (execute and procWait) belong to d_a_bomb.cpp.
+struct Throw : fork60::tower::Sample {
+    fork60::tower::Point end,velocity,mid,half,wind;
+    float forward,halfForward;
+    short yaw;
+    bool impact;
+    void advance(daBomb_c* b,bool first) {
+        if (!first && !impact && mid.same(b->current.pos) && half.same(b->speed) &&
+            b->speedF==halfForward && b->current.angle.y==yaw && wind.same(b->mWindVec) &&
+            !b->mSph.ChkCoHit()) {
+            end.put(b->current.pos);
+            velocity.put(b->speed);
+            b->speedF=forward;
+            return;
+        }
+        // A terrain bounce, wind hit or push changes the remaining arc.
+        fork60::tower::Point p,v;
+        p.get(b->current.pos);
+        v.get(b->speed);
+        float f=b->speedF;
+        int suspended=b->mNoGravityTime;
+        b->posMoveF();
+        if (!first) b->mNoGravityTime=suspended;
+        end.get(b->current.pos);
+        velocity.get(b->speed);
+        forward=b->speedF;
+        b->current.pos.x=p.x+(end.x-p.x)*.5f;
+        b->current.pos.y=p.y+(end.y-p.y)*.5f-(velocity.y-v.y)*.125f;
+        b->current.pos.z=p.z+(end.z-p.z)*.5f;
+        b->speed.x=v.x+(velocity.x-v.x)*.5f;
+        b->speed.y=v.y+(velocity.y-v.y)*.5f;
+        b->speed.z=v.z+(velocity.z-v.z)*.5f;
+        b->speedF=halfForward=f+(forward-f)*.5f;
+        mid.get(b->current.pos);
+        half.get(b->speed);
+        yaw=b->current.angle.y;
+        wind.get(b->mWindVec);
+    }
+};
+static std::vector<Throw> gohdanThrows;
+static inline Throw* continuation(daBomb_c* b) {
+    if (fork60::boss::paired() && t60::tick30())
+        for (auto& path : gohdanThrows) if (path.follows(b)) return &path;
+    return nullptr;
+}
+static inline Throw& startThrow(daBomb_c* b) {
+    for (auto& path : gohdanThrows) if (path.step!=fork60::hit_clock::stamp()) {
+        path.mark(b);
+        return path;
+    }
+    auto& path=gohdanThrows.emplace_back();
+    path.mark(b);
+    return path;
+}
+static inline bool incoming(daBomb_c* b) {
+    return fork60::boss::middle() && fork60::tower::inFight() && b->mType==0 &&
+        !b->mDeleteReq && !b->mNoHit && !carried(b) && b->mFunc.i!=0 &&
+        (b->mFunc.f==kProcWait || b->mFunc.f==kProcCarry);
+}
+
 /* an earlier step's picture (t60cs PIC) */
 static inline void picture(daBomb_c* a) {
     const bool released = static_cast<u32>(a->mFunc.f) == kProcCarry && (s16)a->mFunc.i != 0 &&

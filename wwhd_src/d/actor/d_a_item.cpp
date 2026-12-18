@@ -507,9 +507,9 @@ cPhs_State daItem_c::_daItem_create() {
 
 /* 0217F5B0 */
 BOOL daItem_c::_daItem_execute() {
-    if (fork60::pickup::active()) {
+    {
         auto* boom = hybridItem::readClaims(this);
-        if (boom && !t60::tick30()) {
+        if (boom && fork60::pickup::active() && !t60::tick30()) {
             current.pos.copy(boom->current.pos);
             hybridItem::publish(this);
             set_mtx();
@@ -802,6 +802,9 @@ void daItem_c::execWaitMain() {
         hybridItem::publish(this);
     } else if (!(dItemDataView::getFlag(m_itemNo) & 2)) {
         if (mCollideSwitchNo == 0xFF || fopAcM_isSwitch(this, mCollideSwitchNo)) {
+            // Passive handoff only. Do not change native collision eligibility.
+            if (hybridItem::field(this) && !hybridItem::carrier(this) && checkPlayerGet())
+                hybridItem::mark(this);
             mCyl.SetC(&current.pos);
             dComIfG_Ccsp_Set(&mCyl);
         }
@@ -884,7 +887,7 @@ void daItem_c::setTevStr() {
 
 /* 0217F898 */
 BOOL daItem_c::_daItem_delete() {
-
+    hybridItem::registrations.erase(this);
     dPa_rippleEcallBack_end((dPa_rippleEcallBack *)mPtclRippleCb);
     removeItemCallback(&mPtclFollowCb);
     removeItemCallback(mPtclSmokeCb);

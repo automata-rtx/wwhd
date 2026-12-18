@@ -100,6 +100,10 @@ static inline void at_cps_set(daArrow_c *a, cXyz *end, cXyz *start = nullptr, bo
         fork60::projectile::mark(gabi::ea(&a->mAtCps), paired ? fork60::projectile::Continue : fork60::projectile::First);
     }
     cM3dGCps_Set(a->mAtCps.mCps, start ? start : &a->current.pos, end, 5.0f);
+    if (!start) {
+        // A native Move may be the last one before Hybrid takes over.
+        if (auto* f = hybridArrow::find(a)) f->remember(a, hybridArrow::Surface::None, true);
+    }
     ArrowCapsuleGeometry *capsule = gabi::at<ArrowCapsuleGeometry>(gabi::ea(a->mAtCps.mCps));
     PSVECSubtract(&capsule->mEnd, &capsule->mStart, &a->mAtCps.mGObjAt.mVec); /* CalcAtVec() */
     dComIfG_Ccsp_Set(&a->mAtCps);
@@ -113,13 +117,13 @@ static inline bool proc_is(daArrow_c *a, u32 fn) {
     return a->mCurrProcFunc.i == -1 && a->mCurrProcFunc.d == 0 && a->mCurrProcFunc.f == fn;
 }
 /* bounce off: speed *= -0.1f; speed.y += speed.absXZ(); current.pos = old.pos */
-static inline void rebound(daArrow_c *a) {
+static inline void rebound(daArrow_c *a, bool clipped) {
     a->setProc(A_procReturn);
     a->mParameters = 3; /* fopAcM_SetParam(this, 3) */
     PSVECScale(&a->speed, &a->speed, -0.1f);
     f32 xz = absXZ(a->speed.x, a->speed.z);
     f32 sy = gabi::fadds_ppc(a->speed.y, xz);
-    if (!hybridProjectile::split())
+    if (!clipped)
         a->current.pos.copy(a->old.pos);
     a->mSpinSpeedX = 0x2C00;
     a->speed.y = sy;
@@ -423,7 +427,7 @@ void daArrow_c::ShieldReflect() {
 /* 020532B8 */
 bool daArrow_c::check_water_in() {
     u8 prev_field_0x699 = mWaterEffect;
-    auto* flight = hybridProjectile::split() ? hybridArrow::find(this) : nullptr;
+    auto* flight = hybridArrow::find(this);
     const bool entered = flight && flight->surface == hybridArrow::Surface::Water && flight->previous(this);
     gabi::Local<be<f32>> waterY;
     if (entered) {
@@ -731,10 +735,38 @@ BOOL daArrow_c::procWait() {
 
 /* 02054040 */
 BOOL daArrow_c::procMove() {
-    const bool physical = hybridProjectile::split();
-    if (physical) {
-        if (t60::first_step()) t60c::unmark(56, this);
-        else if (t60c::marked(56, this)) return TRUE; // pending joint deletion
+    using hybridArrow::Surface;
+    const bool split = hybridProjectile::split();
+    // A last Hybrid impact can request deletion on the first execute
+    // of a legacy frame. Its later picture steps cannot rearm the shot.
+    if (t60::first_step()) t60c::unmark(56, this);
+    else if (t60c::marked(56, this)) return TRUE;
+    auto* flight = hybridArrow::find(this);
+    const bool prior = flight && flight->previous(this);
+    const bool tip = prior && flight->surface == Surface::WetTip && flight->sameHeading(this);
+    const bool wall = prior && flight->surface == Surface::Wall;
+    const bool water = tip || (prior && flight->surface == Surface::Water);
+    const bool stopped = wall || water;
+    // Resolve a completed Hybrid sweep before a native frame overwrites
+    // its line. A shield hit can already own the very first return move.
+    const bool leaving = !split && prior && !flight->native;
+    const bool shield = leaving && !mbHitActor &&
+                        (mAtCps.mGObjAt.mRPrm & 1) && hybridArrow::reached(this) &&
+                        ArrowAtHitActor(&mAtCps.mGObjAt);
+    const bool handoff = leaving && (shield ? mArrowType != TYPE_LIGHT : stopped);
+    const bool physical = split || handoff;
+    const bool previous = physical && prior;
+    // Hand the native reader a valid hit on its first turn. Later
+    // visual steps must neither age it out nor revive a skipped sweep.
+    if (!physical && flight && flight->actor == this && !flight->native) {
+        if (!prior || !hybridArrow::reached(this)) {
+            // Only the collision pass should age the effect cooldown.
+            const s8 effects = mAtCps.mGObjAt.mEffCounter;
+            mAtCps.ClrAtHit();
+            mAtCps.mGObjAt.mEffCounter = effects;
+            hybridArrow::resetTarget(this);
+        }
+        *flight = {};
     }
     /* true60 (hand, rules 14 / one-sweep-per-frame attack / 6): the in-between steps show the frame's flight (visual only); the tick30 step
      * restores the frame start and runs the original frame: hit reads, the BG line check over the whole frame segment,
@@ -769,12 +801,6 @@ BOOL daArrow_c::procMove() {
     }
     speedF = 100.0f;
     bool falling = false;
-    auto* flight = physical ? hybridArrow::find(this) : nullptr;
-    const bool previous = flight && flight->previous(this);
-    using hybridArrow::Surface;
-    const bool wall = previous && flight->surface == Surface::Wall;
-    const bool water = previous && flight->surface == Surface::Water;
-    const bool stopped = wall || water;
     const bool deferred = stopped && flight->waiting;
     bool reflected = false;
     auto fly = [&] {
@@ -934,7 +960,7 @@ BOOL daArrow_c::procMove() {
 
         if (hitType == 1) { // Blocked hit
             if (physical) hybridArrow::stopAt(this, *hitPos);
-            rebound(this);
+            rebound(this, physical);
             set_model_mtx(this);
             seStartCurrent(this, 0x287A /* JA_SE_LK_ARROW_REBOUND */, 0x20);
         } else if (hitType == 2) { // Hit a joint
@@ -971,17 +997,8 @@ BOOL daArrow_c::procMove() {
             return TRUE;
         }
         at_cps_set(this, crossP, start, paired);
-        if (flight) {
-            *flight = {};
-            flight->actor = this;
-            flight->id = mBsPcId;
-            flight->step = t60_step_counter();
-            flight->x = current.pos.x;
-            flight->y = current.pos.y;
-            flight->z = current.pos.z;
-            flight->surface = surface;
-        }
-        if (surface != Surface::None && flight) {
+        if (flight) flight->remember(this, surface, false);
+        if ((surface == Surface::Water || surface == Surface::Wall) && flight) {
             if (surface == Surface::Wall && cBgS_ChkPolySafe(dComIfG_Bgsp(), poly) && dBgS_ChkMoveBG(dComIfG_Bgsp(), poly))
                 fork60::passengers::attach(gabi::ea(poly), gabi::ea(&mImpactPos));
             // Position stops now. Resolve the first actor vs. surface once
@@ -991,8 +1008,18 @@ BOOL daArrow_c::procMove() {
         }
         bg_check = surface == Surface::Wall;
     }
-    if (bg_check && stopped && !reflected) {
-        if (!deferred && t60::tick30()) {
+    if (physical && bg_check && stopped && !reflected) {
+        if (tip) {
+            // The origin now traverses the last quarter tick already
+            // swept by the tip. Both new endpoints may be dry. Keep the
+            // actual crossing unless an earlier actor took the shot.
+            current.pos.copy(hybridArrow::geometry(this)->mEnd);
+            flight->x = current.pos.x;
+            flight->y = current.pos.y;
+            flight->z = current.pos.z;
+            flight->surface = Surface::Water;
+        }
+        if (split && !deferred && t60::tick30()) {
             // Midpoint Move saw only fast receivers. Submit exactly
             // the clipped segment to the closing Move, with no new
             // flight, then read its result before any surface effects.
@@ -1086,7 +1113,7 @@ BOOL daArrow_c::procMove() {
                     (attribCode == 3 /* dBgS_Attr_STONE_e */ || attribCode == 9 /* METAL */ ||
                      attribCode == 0xF /* ICE */ ||
                      (attribCode >= 0x14 && attribCode <= 0x15) /* DAMAGE, FREEZE */)) {
-                    rebound(this);
+                    rebound(this, physical);
                     gabi::Local<csXyz> temp9;
                     cM3d_CalcVecZAngle(triPla, temp9); /* *triPla->GetNP() */
 
@@ -1105,16 +1132,18 @@ BOOL daArrow_c::procMove() {
         }
     }
 
-    // Both halves finish arbitration at closing Move. A return resolved
-    // on the next execute already owes this half of motion. Likewise the
-    // water timer must be able to run at the next closing execute.
-    if (previous && !reflected && t60::first_step() &&
-        (deferred || proc_is(this, A_procReturn) || proc_is(this, A_procWater))) {
-        t60c::procBegin(1, this, t60c::procWord(mCurrProcFunc));
+    // Fast shields can resolve on either execute. Spend the first return
+    // step immediately. Only a first-step transition needs a new latch.
+    if (previous && !reflected) {
+        if (t60::first_step() && (deferred || proc_is(this, A_procReturn) ||
+                                  (!tip && proc_is(this, A_procWater))))
+            t60c::procBegin(1, this, t60c::procWord(mCurrProcFunc));
         if (proc_is(this, A_procReturn)) {
             old.pos.copy(current.pos);
             return procReturn();
         }
+        if (handoff && !tip && t60::tick30() && proc_is(this, A_procWater))
+            return procWater();
     }
     // The procedure latch holds a midpoint impact through the second
     // execute. Never arm another forward capsule after sticking or bouncing.

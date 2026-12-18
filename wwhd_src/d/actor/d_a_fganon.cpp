@@ -1,5 +1,6 @@
 // Phantom Ganon, reconstructed locally from WWHD.
 #include "d/actor/d_a_fganon.h"
+#include "d/fork_blade.h"
 #include "d/actor/d_a_fganon_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule addendum) */
 // HD: checked collision source records and matrix-stack addresses.
 static const u32 l_weponSphSrc[] = {
@@ -89,6 +90,23 @@ static FganonDebugRegisters l_reg18;
 
 void pos_move(fganon_class *, u8);
 void fly_se_set(fganon_class *);
+
+// Command speed is in units per original frame. Keep the same bounded
+// terminal speed for a constant command and integrate the velocity curve.
+static inline void chaseFlight(fganon_class *actor, float target, float limit) {
+    const bool mid = phantom60::middle();
+    float dt = mid ? t60_set_dt(1.f) : t60::dt();
+    if (target == 0.f)
+        fg_cLib_addCalc0(gabi::ea(&actor->speedF), 1.f, limit);
+    else
+        fg_cLib_addCalc2(gabi::ea(&actor->speedF), target, 1.f, limit);
+    if (mid) {
+        t60_set_dt(dt);
+        auto& f = fganon_t60::motions[actor];
+        f.speed = actor->speedF;
+        actor->speedF = .5f*(f.baseSpeed+f.speed);
+    }
+}
 
 /* 02134108 */
 void anm_init(fganon_class *actor, s32 index, f32 blend, u8 loop, f32 speed, s32 soundIndex) {
@@ -242,6 +260,7 @@ void start(fganon_class *actor) {
     s16 mode = (s16)actor->mMode;
     actor->attention_info.flags = (u32)(0);
     actor->mNoDamageTimer = (s16)(3);
+    phantom60::started(actor->mNoDamageTimer,actor->mBsPcId);
     switch (mode) {
     case 0: {
         gabi::Local<cXyz> offset;
@@ -306,6 +325,7 @@ void end(fganon_class *actor) {
     actor->attention_info.flags = (u32)(0);
     u32 morf = (u32)actor->mpMorf.v;
     actor->mNoDamageTimer = (s16)(3);
+    phantom60::started(actor->mNoDamageTimer,actor->mBsPcId);
     s32 frame = gabi::ftoi((f32)fgView<mDoExt_McaMorf>(morf)->mFrameCtrl.mFrame);
     switch ((s16)actor->mMode) {
     case 0:
@@ -363,16 +383,18 @@ static bool animationStopped(fganon_class *actor) {
 void down(fganon_class *actor) {
     fg_dComIfGp_getGameInfoDiscard();
     s16 mode = (s16)actor->mMode;
-    switch (mode) {
+    if (!phantom60::middle()) switch (mode) {
     case 0:
         anm_init(actor, dRes_INDEX_FGANON_BCK_DAMAGE1_e, 2, 0, 1, -1);
         mode = (s16)((s16)actor->mMode + 1);
-        actor->speed.y = (f32)(0);
+        if (!phantom60::pair() || !fganon_t60::motions[actor].follows(actor) ||
+            fganon_t60::motions[actor].action != ACT_DOWN) actor->speed.y = (f32)(0);
         actor->mMode = (s16)(mode);
         [[fallthrough]];
     case 1: {
         u32 ground = (u32)actor->mAcch.m_flags;
         actor->mNoDamageTimer = (s16)(5);
+        phantom60::started(actor->mNoDamageTimer,actor->mBsPcId);
         if ((ground & 0x20) && animationStopped(actor)) {
             actor->mMode = (s16)((s16)((s16)actor->mMode + 1));
             anm_init(actor, dRes_INDEX_FGANON_BCK_TYAKUTI1_e, 2, 0, 1, -1);
@@ -397,11 +419,17 @@ void down(fganon_class *actor) {
     }
     f32 speed = (f32)actor->speed.y;
     f32 y = (f32)actor->current.pos.y;
+    if (phantom60::pair()) {
+        if (phantom60::middle() && mode == 0) actor->speed.y = 0.f;
+        phantom60::fall(actor->current.pos.y, actor->speed.y, actor->speed.y <= -15.f ? 0.f : -.5f, .5f);
+        if (actor->speed.y < -15.f) actor->speed.y = -15.f;
+    } else {
     f32 nextSpeed = speed - 0.5f;
     actor->current.pos.y = (f32)(y + speed);
     if (nextSpeed < -15)
         nextSpeed = -15;
     actor->speed.y = (f32)(nextSpeed);
+    }
     gabi::Local<dBgS_GndChk> ground;
 
     dBgS_GndChk_ct(ground.get(), l_groundCheckVtables, true);
@@ -416,7 +444,7 @@ void down(fganon_class *actor) {
     f32 height = fg_cBgS_GroundCross(gabi::ea(&fgView<dComIfG_inf_c>(play)->play.mBgS),
                                      gabi::ea(ground.get()));
     bool below = height != -1000000000.0f && !((f32)actor->current.pos.y > height);
-    if (below || (s16)actor->mTimers[0] == 0) {
+    if (below || (!phantom60::middle() && (s16)actor->mTimers[0] == 0)) {
         u8 variant = (u8)actor->mType;
         actor->mAction = ACT_KIERU;
         actor->mMode = (s16)(0);
@@ -439,7 +467,17 @@ void spinattack2(fganon_class *actor) {
     u32 morf = (u32)actor->mpMorf.v;
     s16 mode = (s16)actor->mMode;
     s32 frame = gabi::ftoi((f32)fgView<mDoExt_McaMorf>(morf)->mFrameCtrl.mFrame);
-    switch (mode) {
+    if (phantom60::middle()) {
+        if (mode == 2) {
+            actor->current.angle.y = (s16)actor->shape_angle.y;
+            actor->current.angle.x = (s16)0;
+            actor->speedF = (f32)l_reg8.f[4]+5.f;
+            pos_move(actor, 1);
+        } else if (mode == 3) {
+            actor->mWeponAtOn = 1;
+            actor->mWeponSph.mAtp = 8;
+        }
+    } else switch (mode) {
     case 0: {
         u8 copy = (u8)actor->mCloneNo;
         s16 playerYaw = (s16)fgView<fopAc_ac_c>(player)->shape_angle.y;
@@ -528,6 +566,7 @@ void last_end(fganon_class *actor) {
     fg_dComIfGp_getGameInfoDiscard();
     s16 mode = (s16)actor->mMode;
     actor->mNoDamageTimer = (s16)(3);
+    phantom60::started(actor->mNoDamageTimer,actor->mBsPcId);
     actor->attention_info.flags = (u32)(0);
     switch (mode) {
     case 0:
@@ -678,7 +717,7 @@ static void tama_set(fganon_class *actor) {
     actor->mDarkBallPos.x = (f32)(x);
     actor->mDarkBallPos.y = (f32)(y);
     actor->mDarkBallPos.z = (f32)(z);
-    switch (state) {
+    if (!phantom60::middle()) switch (state) {
     case 1: {
         invalidateEmitter(actor, 4);
         invalidateEmitter(actor, 5);
@@ -755,7 +794,10 @@ void shot2(fganon_class *actor) {
     fg_cLib_addCalcAngleS2(gabi::ea(&actor->shape_angle.y), angle, 10, 0x400);
     s16 mode = (s16)actor->mMode;
     s32 frame = gabi::ftoi((f32)actor->mpMorf->mFrameCtrl.mFrame);
-    switch (mode) {
+    if (phantom60::middle() && mode == 3 && frame >= (s16)l_reg8.s[5]+15)
+        fg_cLib_addCalc2(gabi::ea(&actor->mDarkBallDist), (f32)l_reg8.f[6]+250.f, 1.f,
+                         (f32)l_reg8.f[7]+50.f);
+    if (!phantom60::middle()) switch (mode) {
     case 0: {
         anm_init(actor, dRes_INDEX_FGANON_BCK_TAME_S1_e, 5, 0, 1, -1);
         invalidateEmitter(actor, 2);
@@ -845,9 +887,9 @@ void shot2(fganon_class *actor) {
         break;
     }
     f32 max = (f32)l_reg0.f[14] + 1;
-    fg_cLib_addCalc0(gabi::ea(&actor->speedF), 1.0f, max);
+    chaseFlight(actor, 0.f, max);
     pos_move(actor, 0);
-    fly_se_set(actor);
+    if (!phantom60::middle()) fly_se_set(actor);
     tama_set(actor);
 }
 
@@ -898,12 +940,17 @@ void damage_check(fganon_class *actor) {
     u32 play = (unsigned int)fg_dComIfGp_getGameInfo();
     u32 player = (u32)fgView<dComIfG_inf_c>(play)->play.mPlayerInfo[0].mpPlayer.v;
     fg_dCcD_GStts_Move(gabi::ea(&actor->mStts.__vtbl_gstts));
+    const bool pair = phantom60::pair();
+    const bool body = pair && fg_dCcD_GObjInf_ChkTgHit(gabi::ea(&actor->mCyl));
+    const auto bodyHit = [&]() {
+        return pair ? body : !!fg_dCcD_GObjInf_ChkTgHit(gabi::ea(&actor->mCyl));
+    };
     if ((s16)actor->mNoDamageTimer != 0)
         return;
     // HD: attack information includes the callee-written result word at +0x18.
     gabi::Local<FganonAttackInfo> info;
     info->pParticlePos = (u32)(0);
-    if ((int)fg_dCcD_GObjInf_ChkTgHit(gabi::ea(&actor->mCyl))) {
+    if (bodyHit()) {
         u32 hit = (unsigned int)fg_dCcD_GObjInf_GetTgHitObj(gabi::ea(&actor->mCyl));
         info->mpObj = (u32)(hit);
         if (hit) {
@@ -957,7 +1004,7 @@ void damage_check(fganon_class *actor) {
         }
     }
     if ((u8)actor->mCloneNo) {
-        if ((int)fg_dCcD_GObjInf_ChkTgHit(gabi::ea(&actor->mCyl)) ||
+        if (bodyHit() ||
             (s16)fgView<fganon_class>(master)->mAction == ACT_DOWN) {
             u32 emitter = createParticle(0x826B, &actor->current.pos);
             if (emitter)
@@ -966,10 +1013,10 @@ void damage_check(fganon_class *actor) {
         }
         return;
     }
-    if (!(int)fg_dCcD_GObjInf_ChkTgHit(gabi::ea(&actor->mCyl)) && (s8)actor->mBallHitSelf == 0)
+    if (!bodyHit() && (s8)actor->mBallHitSelf == 0)
         return;
     actor->mNoDamageTimer = (s16)(6);
-    if ((int)fg_dCcD_GObjInf_ChkTgHit(gabi::ea(&actor->mCyl))) {
+    if (bodyHit()) {
         s16 action = (s16)actor->mAction;
         if (action != 8 && action != 7 && action != 10)
             return;
@@ -1085,6 +1132,7 @@ static void deru(fganon_class *actor) {
     // This accessor call is retained even when the selected mode does no work.
     fg_dComIfGp_getGameInfoDiscard();
     actor->mNoDamageTimer = 3;
+    phantom60::started(actor->mNoDamageTimer,actor->mBsPcId);
     if (actor->mMode != 0)
         return;
     u8 choice = (u8)l_HIO.mDebugAppearAction;
@@ -1120,6 +1168,7 @@ static void deru(fganon_class *actor) {
 static void kieru(fganon_class *actor) {
     fg_dComIfGp_getGameInfoDiscard();
     actor->mNoDamageTimer = 3;
+    phantom60::started(actor->mNoDamageTimer,actor->mBsPcId);
     switch ((s16)actor->mMode) {
     case 0:
         if (actor->mBallState == 1 || actor->mBallState == 2)
@@ -1143,6 +1192,7 @@ static void standby(fganon_class *actor) {
     u32 player =
         (u32)fgView<dComIfG_inf_c>(fg_dComIfGp_getGameInfo())->play.mPlayerInfo[0].mpPlayer.v;
     actor->mNoDamageTimer = 3;
+    phantom60::started(actor->mNoDamageTimer,actor->mBsPcId);
     switch ((s16)actor->mMode) {
     case -1: {
         if ((actor->mType == 2 && !(int)fg_dComIfGs_checkGetItem(0x36)) ||
@@ -1179,6 +1229,7 @@ static void standby(fganon_class *actor) {
 static void fail(fganon_class *actor) {
     fg_dComIfGp_getGameInfoDiscard();
     actor->mNoDamageTimer = 3;
+    phantom60::started(actor->mNoDamageTimer,actor->mBsPcId);
     switch ((s16)actor->mMode) {
     case 0:
         kieru_brk(actor, 1);
@@ -1227,12 +1278,17 @@ static void fail(fganon_class *actor) {
         break;
     }
     case 2:
-        if (actor->mTimers[0] == 0) {
+        if (actor->mTimers[0] <= int(phantom60::middle())) {
             s16 step = (s16)((s16)gabi::ftoi(actor->mSwordFallAccel) + (s16)actor->mSwordTiltStep);
             fg_cLib_addCalcAngleS2(gabi::ea(&actor->mSwordTilt), (s16)actor->mSwordFallDir, 1, step);
-            actor->mSwordFallAngle = (f32)actor->mSwordFallAngle + (f32)actor->mSwordFallSpeed;
-            actor->mSwordFallSpeed = (f32)actor->mSwordFallSpeed + (f32)actor->mSwordFallAccel;
-            actor->mSwordFallAccel = (f32)actor->mSwordFallAccel + ((f32)l_reg12.f[10] + 3.0f);
+            if (phantom60::pair())
+                phantom60::fall(actor->mSwordFallAngle,actor->mSwordFallSpeed,actor->mSwordFallAccel,.5f);
+            else {
+                actor->mSwordFallAngle = (f32)actor->mSwordFallAngle + (f32)actor->mSwordFallSpeed;
+                actor->mSwordFallSpeed = (f32)actor->mSwordFallSpeed + (f32)actor->mSwordFallAccel;
+            }
+            if (!phantom60::middle())
+                actor->mSwordFallAccel = (f32)actor->mSwordFallAccel + ((f32)l_reg12.f[10] + 3.0f);
             f32 limit = (f32)l_reg12.f[3] + 1000.0f;
             if (actor->mSwordFallAccel > limit)
                 actor->mSwordFallAccel = limit;
@@ -1249,7 +1305,7 @@ static void fail(fganon_class *actor) {
                 } else {
                     actor->mSwordFallSpeed = 0;
                     actor->mTimers[0] = 0;
-                    actor->mMode = 3;
+                    if (!phantom60::middle()) actor->mMode = 3;
                 }
             }
         }
@@ -1297,9 +1353,9 @@ static void fly_common(fganon_class *actor, bool second) {
     gabi::Local<dBgS_LinChk> line;
 
     dBgS_LinChk_ct(line.get(), l_lineCheckVtables, false);
-    if (((actor->mFrameCounter & 15) == 0 && fg_cM_rndF(1.0f) < 0.5f) || actor->mMode == -10)
+    if (!phantom60::middle() && (((actor->mFrameCounter & 15) == 0 && fg_cM_rndF(1.0f) < 0.5f) || actor->mMode == -10))
         actor->mTargetAngleY = (s16)fgView<fopAc_ac_c>(player)->shape_angle.y;
-    switch ((s16)actor->mMode) {
+    switch (phantom60::middle() ? 1 : (s16)actor->mMode) {
     case -10: {
         deru_brk(actor);
         for (u32 i = 0; i < 3; ++i)
@@ -1321,7 +1377,7 @@ static void fly_common(fganon_class *actor, bool second) {
         actor->mTimers[1] = (s16)gabi::ftoi(fg_cM_rndF(50.0f) + 50.0f);
         [[fallthrough]];
     case 1: {
-        if (actor->mLaughTimer == 1)
+        if (!phantom60::middle() && actor->mLaughTimer == 1)
             anm_init(actor, dRes_INDEX_FGANON_BCK_WAIT1_e, 10.0f, 2, 1.0f, -1);
         fg_mDoMtx_YrotS((u32)l_calcMtx, (s16)actor->mTargetAngleY);
         gabi::Local<cXyz> offset, transformed, temporary;
@@ -1337,10 +1393,9 @@ static void fly_common(fganon_class *actor, bool second) {
         *offset.get() = *temporary.get();
         f32 length = fg_sqrtf(fg_PSVECSquareMag(gabi::ea(offset.get())));
         if (length > (f32)l_reg0.f[12] + 300.0f)
-            fg_cLib_addCalc2(gabi::ea(&actor->speedF), (f32)l_reg0.f[15] + 30.0f, 1.0f,
-                             (f32)l_reg0.f[13] + 2.0f);
+            chaseFlight(actor, (f32)l_reg0.f[15] + 30.f, (f32)l_reg0.f[13] + 2.f);
         else
-            fg_cLib_addCalc0(gabi::ea(&actor->speedF), 1.0f, (f32)l_reg0.f[14] + 1.0f);
+            chaseFlight(actor, 0.f, (f32)l_reg0.f[14] + 1.f);
         actor->mTurnSpeed = (f32)l_reg0.f[5] + 1500.0f;
         u32 play = (unsigned int)fg_dComIfGp_getGameInfo();
         s16 yaw = (short)fg_fopAcM_searchActorAngleY(
@@ -1351,7 +1406,8 @@ static void fly_common(fganon_class *actor, bool second) {
     }
     }
     pos_move(actor, 0);
-    fly_se_set(actor);
+    if (!phantom60::middle()) fly_se_set(actor);
+    if (phantom60::middle()) { destroyMovementLine(line.get()); return; }
     if (actor->mTimers[1] == 0) {
         actor->mAction = second ? ACT_SHOT2 : ACT_SHOT;
         actor->mMode = 0;
@@ -1368,7 +1424,10 @@ static void shot(fganon_class *actor) {
     s16 yaw = (short)fg_fopAcM_searchActorAngleY(
         gabi::ea(actor), (u32)fgView<dComIfG_inf_c>(play)->play.mPlayerInfo[0].mpPlayer.v);
     fg_cLib_addCalcAngleS2(gabi::ea(&actor->shape_angle.y), yaw, 10, 0x400);
-    switch ((s16)actor->mMode) {
+    if (phantom60::middle()) {
+        const int frame = gabi::ftoi((f32)actor->mpMorf->mFrameCtrl.mFrame);
+        if (actor->mMode == 4 && frame >= 5 && frame <= 15) actor->mBallSwing = 1;
+    } else switch ((s16)actor->mMode) {
     case 0:
         if (actor->mBallState != 0)
             break;
@@ -1441,9 +1500,10 @@ static void shot(fganon_class *actor) {
         break;
     }
     }
-    fg_cLib_addCalc0(gabi::ea(&actor->speedF), 1.0f, (f32)l_reg0.f[14] + 1.0f);
+    chaseFlight(actor, 0.f, (f32)l_reg0.f[14] + 1.f);
     pos_move(actor, 0);
-    fly_se_set(actor);
+    if (!phantom60::middle()) fly_se_set(actor);
+    if (phantom60::middle()) return;
     if (actor->mMode >= 2 && actor->mBallState == 0) {
         actor->mAction = ACT_FLY;
         actor->mMode = 0;
@@ -1459,7 +1519,7 @@ static void spinattack(fganon_class *actor) {
 
     dBgS_LinChk_ct(line.get(), l_lineCheckVtables, false);
     s32 frame = gabi::ftoi((f32)actor->mpMorf->mFrameCtrl.mFrame);
-    switch ((s16)actor->mMode) {
+    if (!phantom60::middle() || actor->mMode == 3) switch ((s16)actor->mMode) {
     case 0:
         actor->mMode = 1;
         actor->shape_angle.y = (s16)((s16)fgView<fopAc_ac_c>(player)->shape_angle.y);
@@ -1498,18 +1558,17 @@ static void spinattack(fganon_class *actor) {
         }
         break;
     case 3:
-        if (frame == 14)
+        if (!phantom60::middle() && frame == 14)
             sound(actor, 0x5951);
         actor->mWeponAtOn = 1;
         actor->mWeponSph.mAtp = (u8)(8);
-        if (frame == (s16)l_HIO.mSwingHitFrame)
+        if (!phantom60::middle() && frame == (s16)l_HIO.mSwingHitFrame)
             actor->mBtAttackTimer = (s16)l_HIO.mSwingHitEndFrame - (s16)l_HIO.mSwingHitFrame;
-        fg_cLib_addCalc2(gabi::ea(&actor->speedF), (u32)(frame - 13) < 12 ? 20.0f : 0.0f, 1.0f,
-                         4.0f);
+        chaseFlight(actor, (u32)(frame - 13) < 12 ? 20.f : 0.f, 4.f);
         actor->current.angle.y = (s16)((s16)actor->shape_angle.y);
         actor->current.angle.x = (s16)(0);
         pos_move(actor, 1);
-        if (animationStopped(actor)) {
+        if (!phantom60::middle() && animationStopped(actor)) {
             actor->mAction = ACT_KIERU;
             actor->mMode = 0;
         }
@@ -1520,7 +1579,8 @@ static void spinattack(fganon_class *actor) {
 /* 0213B3AC */
 s32 move(fganon_class *actor) {
     u32 play = (unsigned int)fg_dComIfGp_getGameInfo();
-    if (!((u32)fgView<dComIfG_inf_c>(play)->play.mPlayerStatus[0][0] & 0x10000)) {
+    const bool mid = phantom60::middle();
+    if (!mid && !((u32)fgView<dComIfG_inf_c>(play)->play.mPlayerStatus[0][0] & 0x10000)) {
         play = (unsigned int)fg_dComIfGp_getGameInfo();
         if (!((u32)fgView<dComIfG_inf_c>(play)->play.mPlayerStatus[0][0] & 0x100000) &&
             actor->mAction != ACT_STANDBY) {
@@ -1531,7 +1591,7 @@ s32 move(fganon_class *actor) {
             fg_dCamera_c_SetTypeForce(camera, type, 0);
         }
     }
-    if (actor->mType == 0 && actor->mAction < ACT_START) {
+    if (!mid && actor->mType == 0 && actor->mAction < ACT_START) {
         play = (unsigned int)fg_dComIfGp_getGameInfo();
         u32 player = (u32)fgView<dComIfG_inf_c>(play)->play.mPlayerInfo[0].mpPlayer.v;
         if (actor->mAction == ACT_STANDBY &&
@@ -1543,19 +1603,28 @@ s32 move(fganon_class *actor) {
             actor->mMode = 0;
         }
     }
+    if (mid) {
+        auto& track = fganon_t60::motions[actor];
+        track.open(actor);
+        track.action = actor->mAction;
+        track.speed = actor->speedF;
+        track.recoil = 0;
+        track.previous.read(actor->mHdPreviousPos);
+        track.sway = actor->mSwayAmplitude;
+    }
     s32 result = 0;
     switch ((s16)actor->mAction) {
     case ACT_STANDBY:
-        standby(actor);
+        if (!mid) standby(actor);
         break;
     case ACT_DERU:
-        deru(actor);
+        if (!mid) deru(actor);
         break;
     case ACT_KIERU:
-        kieru(actor);
+        if (!mid) kieru(actor);
         break;
     case ACT_FAIL:
-        fail(actor);
+        if (!mid || actor->mMode == 2) fail(actor);
         result = 1;
         break;
     case ACT_FLY:
@@ -1586,16 +1655,23 @@ s32 move(fganon_class *actor) {
         result = 1;
         break;
     case ACT_START:
-        start(actor);
-        break;
     case ACT_END:
-        end(actor);
-        break;
     case ACT_LAST_END:
-        last_end(actor);
+        // These are demo scripts. Keep their rates and one-shot cues,
+        // then restore the physical clock before reaction and pose.
+        if (!mid) {
+            const float saved = t60_set_dt(1.f);
+            if (actor->mAction == ACT_START) start(actor);
+            else if (actor->mAction == ACT_END) end(actor);
+            else last_end(actor);
+            t60_set_dt(saved);
+        }
         break;
     }
+    const s16 beforeDamage = actor->mNoDamageTimer;
     damage_check(actor);
+    if (actor->mNoDamageTimer != beforeDamage)
+        phantom60::started(actor->mNoDamageTimer, actor->mBsPcId);
     actor->mBallHitSelf = 0;
     if (gabi::ea(&actor->mStts)) {
         for (u32 i = 0; i < 3; ++i)
@@ -1606,13 +1682,19 @@ s32 move(fganon_class *actor) {
         gabi::Local<cXyz> offset, transformed;
         offset->x = 0;
         offset->y = 0;
-        offset->z = actor->mKnockbackDist;
+        float impulse = actor->mKnockbackDist;
+        if (phantom60::pair()) {
+            auto& frame = fganon_t60::motions[actor];
+            impulse = frame.kick(actor, impulse);
+        }
+        offset->z = impulse;
         fg_mDoMtx_YrotS((u32)l_calcMtx, (s16)actor->mKnockbackAngleY);
         fg_mDoMtx_XrotM((u32)l_calcMtx, (s16)actor->mKnockbackAngleX);
         fg_MtxPosition(gabi::ea(offset.get()), gabi::ea(transformed.get()));
         fg_PSVECAdd(gabi::ea(&actor->current.pos), gabi::ea(transformed.get()),
                     gabi::ea(&actor->current.pos));
-        fg_cLib_addCalc0(gabi::ea(&actor->mKnockbackDist), 1.0f, 7.0f);
+        if (!phantom60::pair())
+            fg_cLib_addCalc0(gabi::ea(&actor->mKnockbackDist), 1.0f, 7.0f);
     }
     return result;
 }
@@ -1642,6 +1724,11 @@ static void execute_model(fganon_class *actor) {
     zero->x = 0;
     zero->y = 0;
     zero->z = 0;
+    const bool mid = phantom60::middle();
+    if (!mid) {
+    if (phantom60::pair() && actor->mLaughRequest && wwhd_t60_latch_pending(
+            gabi::ea(&actor->mLaughRequest), (fork60::hit_clock::stamp()-1) ^ u32(actor->mBsPcId)))
+        actor->mTimers[1] = (s16)gabi::ftoi(fg_cM_rndF(30.f)+70.f);
     if (actor->mBgmStartTimer >= 2) {
         actor->mBgmStartTimer = (s8)((s8)actor->mBgmStartTimer - 1);
         if (actor->mBgmStartTimer == 1)
@@ -1665,10 +1752,11 @@ static void execute_model(fganon_class *actor) {
             actor->mTimers[i] = (s16)((s16)actor->mTimers[i] - 1);
     if (actor->mLaughTimer != 0)
         actor->mLaughTimer = (s8)((s8)actor->mLaughTimer - 1);
-    if (actor->mNoDamageTimer != 0)
-        actor->mNoDamageTimer = (s16)((s16)actor->mNoDamageTimer - 1);
+
     if (actor->mHitShakeTimer != 0)
         actor->mHitShakeTimer = (s16)((s16)actor->mHitShakeTimer - 1);
+    }
+    phantom60::count(actor->mNoDamageTimer, actor->mBsPcId);
     if ((u8)l_HIO.mNoMove == 0) {
         actor->attention_info.flags = (u32)(actor->mbIsMaterialized ? 4 : 0);
         if (move(actor) != 0) {
@@ -1680,17 +1768,32 @@ static void execute_model(fganon_class *actor) {
         fg_mDoExt_baseAnm_play((u32)actor->mpBrkAnm1.v);
         fg_mDoExt_baseAnm_play((u32)actor->mpBrkAnm2.v);
     }
-    s16 phase = actor->mFrameCounter;
+    float phase = float(actor->mFrameCounter) + (mid ? .5f : 0.f);
     s16 adjustment = regShort(6);
     f32 amplitude = actor->mSwayAmplitude;
+    gabi::Local<cXyz> previous;
+    auto* reference = &actor->mHdPreviousPos;
+    if (phantom60::pair() && !mid && !l_HIO.mNoMove) {
+        auto& frame = fganon_t60::motions[actor];
+        if (frame.follows(actor)) {
+            frame.previous.put(*previous.get());
+            reference = previous.get();
+            if (amplitude == frame.halfSway) amplitude = frame.sway;
+        }
+    }
     offset->x = angleSine(phase * (adjustment + 700)) * amplitude;
     offset->y = angleSine(phase * (adjustment + 1000)) * amplitude;
     offset->z = angleCosine(phase * (adjustment + 800)) * amplitude;
     fg_cLib_addCalc0(gabi::ea(&actor->mSwayAmplitude), 1.0f, 1.0f);
     fg_cXyz___pl(gabi::ea(&actor->current.pos), gabi::ea(temporary.get()), gabi::ea(offset.get()));
-    fg_cXyz___mi(gabi::ea(&actor->mHdPreviousPos), gabi::ea(delta.get()),
+    if (mid) fganon_t60::motions[actor].halfSway = actor->mSwayAmplitude;
+    fg_cXyz___mi(gabi::ea(reference), gabi::ea(delta.get()),
                  gabi::ea(temporary.get()));
     *zero.get() = *delta.get();
+    if (mid) {
+        zero->x = float(zero->x)*2.f;
+        zero->z = float(zero->z)*2.f;
+    }
     fg_mDoMtx_YrotS((u32)l_calcMtx, (s16) - (s16)actor->shape_angle.y);
     fg_MtxPosition(gabi::ea(zero.get()), gabi::ea(relative.get()));
     actor->mHdNodeY = (s16)((s16)gabi::ftoi((f32)relative->x * ((f32)l_reg18.f[0] - 60.0f)));
@@ -1703,7 +1806,7 @@ static void execute_model(fganon_class *actor) {
     fg_cXyz___pl(gabi::ea(&actor->current.pos), gabi::ea(temporary.get()), gabi::ea(offset.get()));
     *&actor->mHdPreviousPos = *temporary.get();
     fg_PSMTXTrans(l_mtxStack, (f32)temporary->x, (f32)temporary->y, (f32)temporary->z);
-    phase = actor->mFrameCounter;
+    // The joint wobble shares the half-frame phase with the body.
     f32 wobble = (f32)(s16)actor->mHitShakeTimer * (regFloat(14) + 500.0f);
     s16 yaw =
         (s16)((s16)actor->shape_angle.y + (s16)gabi::ftoi(angleSine(phase * 0x2100) * wobble));
@@ -1737,7 +1840,7 @@ static void execute_model(fganon_class *actor) {
             s16 countdown = actor->mSwordShakeTimer;
             f32 displacement = angleSine(countdown * (regShort(2) + 0x1800)) * (f32)countdown;
             rotation = (s16)gabi::ftoi(displacement * (regFloat(14) + 400.0f));
-            actor->mSwordShakeTimer = (s16)(countdown - 1);
+            if (!mid) actor->mSwordShakeTimer = (s16)(countdown - 1);
         }
         fg_mDoMtx_ZrotM((u32)l_calcMtx, (s16)((s16)actor->mSwordTilt + rotation));
         fg_MtxTrans(1, -regFloat(12), -regFloat(13), -(regFloat(14) + 90.0f));
@@ -1831,12 +1934,18 @@ static void energy_ball_move(fganon_class *actor) {
             delta->y = (f32)delta->y - (regFloat(18) + 50.0f);
             aimEnergyBall(actor, delta.get(), offset.get(), true);
             actor->mBallNoHitTimer = 5;
+            phantom60::started(actor->mBallNoHitTimer, actor->mBsPcId);
             fg_dCcD_GObjInf_ClrAtHit(gabi::ea(&actor->mBallAtSph));
         }
     }
     if (actor->mBallState >= 3) {
         actor->mBallPosOld = actor->mBallPos;
-        fg_PSVECAdd(gabi::ea(&actor->mBallPos), gabi::ea(&actor->mBallVelocity), gabi::ea(&actor->mBallPos));
+        const bool splitBall = phantom60::pair();
+        const bool parked = splitBall && actor->mBallTgSph.mSph.mCenter.x == -20000.f;
+        if (splitBall && actor->mBallState != 3)
+            phantom60::travel(actor->mBallPos, actor->mBallVelocity, .5f);
+        else
+            fg_PSVECAdd(gabi::ea(&actor->mBallPos), gabi::ea(&actor->mBallVelocity), gabi::ea(&actor->mBallPos));
         fg_PSMTXTrans(l_mtxStack, (f32)actor->mBallPos.x, (f32)actor->mBallPos.y, (f32)actor->mBallPos.z);
         for (u32 i = 0; i < 2; ++i)
             emitterMatrix((u32)actor->mEmitters2[i].v, l_mtxStack);
@@ -1861,19 +1970,25 @@ static void energy_ball_move(fganon_class *actor) {
             }
         }
         if (actor->mBallState == 4) {
+            // The actual incoming position and eye are now simultaneous.
+            // The old extra target and bottle latch would lead by another half.
             u32 vt = (u32)fgView<fopAc_ac_c>(player)->__vtbl;
-            if (gabi::call_ptr<s32>((u32)fgView<FganonPlayerVirtuals>(vt)->checkBottleSwing,
-                                    player)) {
+            const bool swing = gabi::call_ptr<s32>((u32)fgView<FganonPlayerVirtuals>(vt)->checkBottleSwing,
+                                                    player);
+            if (splitBall) {
+                bottle = fganon_t60::inBottleRange(actor,player,swing,regFloat(2)+100.f);
+            } else if (swing) {
                 fg_cXyz___mi(gabi::ea(&fgView<fopAc_ac_c>(player)->eyePos),
                              gabi::ea(temporary.get()), gabi::ea(&actor->mBallPos));
                 *delta.get() = *temporary.get();
                 delta->y = (f32)delta->y - 30.0f;
-                bottle = vectorLength(delta.get()) < regFloat(2) + 100.0f;
+                bottle = bottle || vectorLength(delta.get()) < regFloat(2) + 100.0f;
             }
         }
-        if (((int)fg_dCcD_GObjInf_ChkTgHit(gabi::ea(&actor->mBallTgSph)) || sword || bottle) &&
-            actor->mBallNoHitTimer == 0) {
-            if ((int)fg_dCcD_GObjInf_ChkTgHit(gabi::ea(&actor->mBallTgSph))) {
+        const bool targetHit = fg_dCcD_GObjInf_ChkTgHit(gabi::ea(&actor->mBallTgSph));
+        const bool attackHit = splitBall && fg_dCcD_GObjInf_ChkAtHit(gabi::ea(&actor->mBallAtSph));
+        if ((targetHit || sword || bottle) && actor->mBallNoHitTimer == 0) {
+            if (splitBall ? targetHit : fg_dCcD_GObjInf_ChkTgHit(gabi::ea(&actor->mBallTgSph))) {
                 info->mpObj =
                     (u32)((unsigned int)fg_dCcD_GObjInf_GetTgHitObj(gabi::ea(&actor->mBallTgSph)));
                 fg_at_power_check2(gabi::ea(info.get()));
@@ -1934,36 +2049,48 @@ static void energy_ball_move(fganon_class *actor) {
                 fg_mDoAud_seStart(0x28A5, gabi::ea(&actor->mBallPos), 0, reverb);
                 fg_PSVECAdd(gabi::ea(&actor->mBallPos), gabi::ea(&actor->mBallVelocity), gabi::ea(&actor->mBallPos));
                 actor->mBallNoHitTimer = 5;
+                phantom60::started(actor->mBallNoHitTimer, actor->mBsPcId);
             }
         }
         *collisionPosition.get() = actor->mBallPos;
         if (actor->mBallNoHitTimer != 0) {
-            actor->mBallNoHitTimer = (s8)((s8)actor->mBallNoHitTimer - 1);
+            phantom60::count(actor->mBallNoHitTimer, actor->mBsPcId);
             collisionPosition->x = -20000;
             collisionPosition->y = -20000;
             collisionPosition->z = 20000;
         }
-        if (actor->mBallState == 3) {
+        // The original decrement parks the sphere for that whole tick.
+        // Do not expose it at the intervening half or sweep from offstage.
+        if (splitBall && parked && !actor->mBallNoHitTimer &&
+            !phantom60::due(actor->mBallNoHitTimer, actor->mBsPcId)) {
+            collisionPosition->x = -20000;
+            collisionPosition->y = -20000;
+            collisionPosition->z = 20000;
+        }
+        if (actor->mBallState == 3 || (splitBall && parked && collisionPosition->x != -20000.f)) {
             fg_dCcD_Sph_StartCAt(gabi::ea(&actor->mBallAtSph), gabi::ea(collisionPosition.get()));
-            actor->mBallState = 4;
+            if (actor->mBallState == 3) actor->mBallState = 4;
         } else
             fg_dCcD_Sph_MoveCAt(gabi::ea(&actor->mBallAtSph), gabi::ea(collisionPosition.get()));
         fg_cM3dGSph_SetR(gabi::ea(&actor->mBallAtSph.mSph), regFloat(6) + 25.0f);
         fg_cM3dGSph_SetC(gabi::ea(&actor->mBallTgSph.mSph), gabi::ea(collisionPosition.get()));
         fg_cM3dGSph_SetR(gabi::ea(&actor->mBallTgSph.mSph), regFloat(7) + 100.0f);
-        u32 play = (unsigned int)fg_dComIfGp_getGameInfo();
-        fg_cCcS_Set(gabi::ea(&fgView<dComIfG_inf_c>(play)->play.mCcS),
-                    gabi::ea(&actor->mBallTgSph));
-        play = (unsigned int)fg_dComIfGp_getGameInfo();
-        fg_cCcS_Set(gabi::ea(&fgView<dComIfG_inf_c>(play)->play.mCcS),
-                    gabi::ea(&actor->mBallAtSph));
-        if (actor->mBallHitSelf != 0 || ball_bg_check(actor) ||
-            (int)fg_dCcD_GObjInf_ChkAtHit(gabi::ea(&actor->mBallAtSph))) {
+        const bool spent = splitBall && (actor->mBallHitSelf || attackHit || ball_bg_check(actor));
+        if (!spent) {
+            u32 play = (unsigned int)fg_dComIfGp_getGameInfo();
+            fg_cCcS_Set(gabi::ea(&fgView<dComIfG_inf_c>(play)->play.mCcS),
+                        gabi::ea(&actor->mBallTgSph));
+            play = (unsigned int)fg_dComIfGp_getGameInfo();
+            fg_cCcS_Set(gabi::ea(&fgView<dComIfG_inf_c>(play)->play.mCcS),
+                        gabi::ea(&actor->mBallAtSph));
+        }
+        if (splitBall ? spent : (actor->mBallHitSelf != 0 || ball_bg_check(actor) ||
+            (int)fg_dCcD_GObjInf_ChkAtHit(gabi::ea(&actor->mBallAtSph)))) {
             if (actor->mRallyCount != 0) {
                 s32 status =
                     actor->mBallHitSelf != 0
                         ? 10
-                        : ((int)fg_dCcD_GObjInf_ChkAtHit(gabi::ea(&actor->mBallAtSph)) ? 9 : 8);
+                        : ((splitBall ? attackHit : fg_dCcD_GObjInf_ChkAtHit(gabi::ea(&actor->mBallAtSph))) ? 9 : 8);
                 fg_mDoAud_changeSubBgmStatus(status);
                 actor->mRallyCount = 0;
             }
@@ -1978,7 +2105,7 @@ static void energy_ball_move(fganon_class *actor) {
             createParticle(0x81EF, &actor->mBallPos, angles.get());
             s32 reverb = (int)fg_dComIfGp_getReverb((s8)actor->current.roomNo);
             fg_mDoAud_seStart(0x6A35, gabi::ea(&actor->mBallPos), 100, reverb);
-            if ((int)fg_dCcD_GObjInf_ChkAtHit(gabi::ea(&actor->mBallAtSph))) {
+            if (splitBall ? attackHit : fg_dCcD_GObjInf_ChkAtHit(gabi::ea(&actor->mBallAtSph))) {
                 u32 hit = (unsigned int)fg_dCcD_GObjInf_GetAtHitObj(gabi::ea(&actor->mBallAtSph));
                 u32 status = hit ? (u32)fgView<dCcD_GObjInf>(hit)->mStts.v : 0;
                 u32 source = status ? (u32)fgView<dCcD_Stts>(status)->mp_actor.v : 0;
@@ -1988,7 +2115,10 @@ static void energy_ball_move(fganon_class *actor) {
                     actor->mLaughRequest = 1;
                     actor->mAction = ACT_FLY;
                     actor->mMode = 1;
-                    actor->mTimers[1] = (s16)gabi::ftoi(fg_cM_rndF(30.0f) + 70.0f);
+                    if (phantom60::middle())
+                        wwhd_t60_latch_set(gabi::ea(&actor->mLaughRequest), fork60::hit_clock::stamp() ^ u32(actor->mBsPcId));
+                    else
+                        actor->mTimers[1] = (s16)gabi::ftoi(fg_cM_rndF(30.f) + 70.f);
                 }
             }
         }
@@ -2090,6 +2220,7 @@ static void execute_collision(fganon_class *actor) {
         fg_cLib_addCalc2(gabi::ea(&fgView<fopAc_ac_c>(cape)->scale.y), target, 1.0f,
                          regFloat(8) + 0.1f);
     }
+    if (phantom60::middle()) return;
     if (actor->mBtAttackTimer != 0) {
         actor->mBtAttackTimer = (s8)((s8)actor->mBtAttackTimer - 1);
         actor->mBtStartFrame = (f32)(0);
@@ -2390,22 +2521,37 @@ static void demo_camera(fganon_class *actor) {
 }
 /* 02134B28 */
 BOOL daFganon_Execute(fganon_class *actor) {
-    /* true60: the whole frame on the tick30 step (end at every return) */
-    t60w::Guard<fganon_class> t60g(actor, fganon_t60::ops());
-    if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
+    return phantom60::execute(actor, fganon_t60::ops(), [&]() -> BOOL {
+        execute_model(actor);
+        if (!phantom60::middle()) {
+            const float dt = t60_set_dt(1.f);
+            demo_camera(actor);
+            t60_set_dt(dt);
+        }
+        energy_ball_move(actor);
+        execute_collision(actor);
         return TRUE;
-    t60g.model = true;
-    execute_model(actor);
-    demo_camera(actor);
-    energy_ball_move(actor);
-    execute_collision(actor);
-    return TRUE;
+    });
 }
 
 /* 02134840 */
 void pos_move(fganon_class *actor, u8 direct) {
     gabi::Local<cXyz> delta;
-    if (direct == 0) {
+    const bool mid = phantom60::middle();
+    fganon_t60::Motion scratch{};
+    auto& track = phantom60::pair() ? fganon_t60::motions[actor] : scratch;
+    const bool follow = track.clear(actor) && track.action == actor->mAction &&
+                        (direct || track.target.same(actor->mTargetPos));
+    const s16 oldYaw = actor->current.angle.y, oldPitch = actor->current.angle.x;
+    if (mid) {
+        track.target.read(actor->mTargetPos);
+        if (actor->mAction == ACT_SPIN2) track.speed = actor->speedF;
+    }
+    if (follow && !direct) {
+        actor->current.angle.y = track.yaw;
+        actor->current.angle.x = track.pitch;
+    } else if (direct == 0) {
+        const float dt = mid ? t60_set_dt(1.f) : t60::dt();
         gabi::Local<cXyz> result;
         fg_cXyz___mi(gabi::ea(&actor->mTargetPos), gabi::ea(result.get()), gabi::ea(&actor->current.pos));
         delta->x = result->x;
@@ -2422,14 +2568,25 @@ void pos_move(fganon_class *actor, u8 direct) {
         scale = (s16)((s16)l_reg0.s[3] + 5);
         fg_cLib_addCalcAngleS2(gabi::ea(&actor->current.angle.x), pitch, scale,
                                (s16)gabi::ftoi(max));
+        if (mid) t60_set_dt(dt);
     }
     fg_cLib_addCalc2(gabi::ea(&actor->mTurnSpeedRate), 1.0f, 1.0f, 0.05f);
     delta->y = 0.0f;
     delta->x = 0.0f;
-    delta->z = (f32)actor->speedF;
+    delta->z = mid ? track.speed : (f32)actor->speedF;
     fg_mDoMtx_YrotS((u32)l_calcMtx, (s16)actor->current.angle.y);
     fg_mDoMtx_XrotM((u32)l_calcMtx, (s16)actor->current.angle.x);
     fg_MtxPosition(gabi::ea(delta.get()), gabi::ea(&actor->speed));
+    if (phantom60::pair()) {
+        if (mid && !direct) {
+            track.yaw = actor->current.angle.y;
+            track.pitch = actor->current.angle.x;
+            actor->current.angle.y = s16(oldYaw + s16(track.yaw-oldYaw)/2);
+            actor->current.angle.x = s16(oldPitch + s16(track.pitch-oldPitch)/2);
+        }
+        track.advance(actor,follow);
+        return;
+    }
     fg_PSVECAdd(gabi::ea(&actor->current.pos), gabi::ea(&actor->speed),
                 gabi::ea(&actor->current.pos));
 }
@@ -2470,6 +2627,7 @@ BOOL daFganon_IsDelete(fganon_class *actor) {
 
 /* 02137810 */
 BOOL daFganon_Delete(fganon_class *actor) {
+    fganon_t60::motions.erase(actor);
     if ((u8)actor->mResLoadState != 0) {
         fg_dComIfG_resDelete(gabi::ea(&actor->mPhs2),
                              gabi::ea(fgView<const char>(gabi::ea(l_archiveSwordDelete))));

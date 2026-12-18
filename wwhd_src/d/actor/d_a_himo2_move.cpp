@@ -12,6 +12,7 @@
  */
 #include <cstdlib>
 #include "d/actor/d_a_himo2.h"
+#include "d/actor/d_a_himo2_hybrid.h"
 #include "port_hooks.h"
 
 enum {
@@ -242,6 +243,15 @@ static inline void mv_spin(himo2_class* i_this, fopAc_ac_c* player, cXyz* sp100,
     i_this->mRootSegment = l_himo2Regs.mChild[0].mShortRegs[5] + 0x60;
 }
 
+static fork60::tail::Aim tailAim{};
+static fork60::tail::Jump tailJump{};
+
+static inline bool himo2_tailPeg(fopAc_ac_c* target) {
+    return fork60::tail::split() && target && himo2_dr && himo2_btd &&
+           mv_searchByID(himo2_dr->mKuiId) == target &&
+           fpcM_GetName(target) == fpcNm_KUI_e && fopAcM_GetParam(target) == 0x511;
+}
+
 /* 0216F7FC */
 static void new_himo2_move(himo2_class* i_this) {
     daPy_py_c* player = (daPy_py_c*)mv_player();
@@ -262,13 +272,15 @@ static void new_himo2_move(himo2_class* i_this) {
     /* true60: perFrame = the step that ends a 30 Hz frame (always at dt 1): the five timers count 30 Hz
      * frames (the 30 Hz timer rule), per-call sounds start once a frame, the `== N` timer gates fire on the step that reached N */
     const bool perFrame = himo2_perFrame();
+    const bool jumpAtEntry = i_this->mDemoState == HIMO2_DEMO_JUMP;
+    const bool pendingJump = jumpAtEntry && tailJump.pending(i_this, player, himo2_dr);
     const f32 share = himo2_stepShare(s_himo2MoveStep);
     if (perFrame) {
     if (i_this->mStateTimer != 0)
         i_this->mStateTimer = i_this->mStateTimer - 1;
     if (i_this->mHitWait != 0)
         i_this->mHitWait = i_this->mHitWait - 1;
-    if (i_this->mDemoTimer != 0)
+    if (i_this->mDemoTimer != 0 && !(pendingJump && tailJump.started))
         i_this->mDemoTimer = i_this->mDemoTimer - 1;
     if (i_this->mHideTimer != 0)
         i_this->mHideTimer = i_this->mHideTimer - 1;
@@ -430,6 +442,16 @@ static void new_himo2_move(himo2_class* i_this) {
         i_this->mRootSegment = l_himo2Regs.mChild[0].mShortRegs[0];
         f32 f27, f26, f25;
         fopAc_ac_c* t = i_this->mpTarget;
+        bool tail = himo2_tailPeg(t);
+        // KUI parks the hook target during the drop. Losing it must also
+        // reach the ordinary free throw's wall and max-length checks.
+        if ((tail && ((himo2_dr->mRockState != 0 && himo2_dr->mRockState < 10) ||
+                      t->current.pos.y == -10000.f)) ||
+            (!tail && fork60::tail::split() && tailAim.lost(i_this, t))) {
+            i_this->mpTarget = nullptr;
+            t = nullptr;
+            tail = false;
+        }
         if (t != nullptr) {
             /* HD: always the target's position (GameCube: mTargetPos for plain kui) */
             f32 tz = t->current.pos.z, tx = t->current.pos.x;
@@ -459,7 +481,8 @@ static void new_himo2_move(himo2_class* i_this) {
         s16 lim = (s16)(l_himo2Regs.mChild[0].mShortRegs[2] + -3000);
         if (r31 < lim)
             r31 = lim;
-        if (i_this->mpTarget != nullptr || f22 > i_this->speedF * 10.0f) {
+        if (!(tail && tailAim.resume(i_this, t, r31)) &&
+            (i_this->mpTarget != nullptr || f22 > i_this->speedF * 10.0f)) {
             i_this->current.angle.y = cM_atan2s(f27, f25);
             i_this->current.angle.x = (s16)-cM_atan2s(f26, f27_2);
         }
@@ -467,10 +490,16 @@ static void new_himo2_move(himo2_class* i_this) {
         mDoMtx_YrotS(calc_mtx(), i_this->current.angle.y);
         mDoMtx_XrotM(calc_mtx(), (s16)(i_this->current.angle.x + r31));
         mv_posMove(i_this);
-        mv_pl_pos_add(i_this);
+        if (!(tail && t60::first_step() && t60_held(player->mBsPcId)))
+            mv_pl_pos_add(i_this);
+        if (tail && t60::first_step()) tailAim.remember(i_this, t, r31);
         if (i_this->mpTarget != nullptr) {
             /* HD: also when mStateTimer <= 10 (GameCube: mStateTimer == 0) */
-            if (himo2_catchTest(f22, i_this->speedF * 10.0f, i_this->mStateTimer)) { /* true60: the frame's test */
+            const bool caught = tail
+                ? f22 < i_this->speedF * 10.f || i_this->mStateTimer <= 10
+                : himo2_catchTest(f22, i_this->speedF * 10.0f, i_this->mStateTimer);
+            if (caught) {
+                if (tail && t60::first_step()) s_himo2CatchStep = t60_step_counter();
                 i_this->mState = HIMO2_HOOKED;
                 i_this->mDemoState = HIMO2_DEMO_REQUEST;
                 i_this->mWrapDrawMode = 1;
@@ -926,8 +955,20 @@ static void new_himo2_move(himo2_class* i_this) {
         break;
     }
     case HIMO2_DEMO_JUMP: {
-        if (!((u32)player->mResetFlg0 & daPy_py_c::daPyRFlg0_ROPE_JUMP_LAND) &&
-            i_this->mDemoTimer != 0) { /* !getRopeJumpLand() */
+        bool landed = ((u32)player->mResetFlg0 & daPy_py_c::daPyRFlg0_ROPE_JUMP_LAND) != 0;
+        if (fork60::tail::split() && !perFrame && himo2_dr) {
+            tailJump.sample(i_this, player, himo2_dr, !jumpAtEntry, landed);
+            // Keep event order, the 90-tick refresh and reset transition
+            // together. A midpoint write can otherwise undo DR2's decrement.
+            if (!landed && i_this->mDemoTimer) {
+                cLib_addCalc2(&i_this->mCamFovyTarget, l_himo2Regs.mChild[0].mFloatRegs[8] + 20.0f, 1.0f,
+                              l_himo2Regs.mChild[0].mFloatRegs[9] + 2.0f);
+                stickBlock = true;
+            }
+            break;
+        }
+        landed |= pendingJump && tailJump.landed;
+        if (!landed && i_this->mDemoTimer != 0) {
             if (!i_this->eventInfo.checkCommandDemoAccrpt()) {
                 mv_orderPotentialEvent(i_this, 2 /* dEvtFlag_STAFF_ALL_e */);
                 i_this->eventInfo.onCondition(dEvtCnd_UNK2_e);

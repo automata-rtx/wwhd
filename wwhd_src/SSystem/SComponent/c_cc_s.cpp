@@ -6,6 +6,7 @@
 #include "d/fork_enemy_server.h"
 #include "d/fork_pickup_server.h"
 #include "d/fork_projectile_server.h"
+#include "d/fork_boss_contact.h" // FORK
 using gabi::call_ptr;
 static const f32 zero = 0.0f;
 static const f32 rangeMin = -100000000000000000000000000000000.0f;
@@ -55,9 +56,10 @@ void cCcSState::ClrTgHitInf() {
     for (s32 i = 0; i < end; ++i) {
         cCcD_Obj *obj = mpObjTg[i].get();
         if (obj != NULL) {
-            // FORK: the midpoint lesson probe only registers a clear
-            // guard. Its effect timer and status still age at the close.
-            if (fork60::blade::extraLessonGuard(obj)) continue;
+            // FORK: the lesson guard and rally ball only submit clear
+            // targets. Their effect timers and status age at the close.
+            if (fork60::blade::extraSwordTarget(obj)) continue;
+            fork60::trap::clear(gabi::ea(obj));
             cCcD_GObjInf *info = getGObjInf(obj, obj->__vtbl.get());
             call_ptr<void>(info->__vtbl->ClrTgHit, info);
             obj = mpObjTg[i].get();
@@ -172,6 +174,7 @@ void cCcSState::ChkAtTg() {
     gptr<cCcD_Obj> *objTgEnd = mpObjTg + (u32)mObjTgCount;
     ClrAtHitInf();
     ClrTgHitInf();
+    const fork60::boss::Interval bosses{this}; // FORK
     fork60::beam::sample(this, [&](cCcD_Obj* ray, cCcD_Obj* tri) {
         auto* a = getShapeAttr(ray);
         auto* b = getShapeAttr(tri);
@@ -179,6 +182,32 @@ void cCcSState::ChkAtTg() {
         if (!crossState.initialized) crossState.initialized = 1;
         return call_ptr<u32>(a->__vtbl->CrossAtTg, a, b, &crossState.cross) != 0;
     });
+    // FORK: handle a natural end of the swing without extending its
+    // window or putting an inactive weapon in the ordinary attack list.
+    if (bosses.paired && fork60::boss::previous.tg.count) {
+        fork60::boss::ending(this, [&](cCcD_Obj* at, cCcD_Obj* tg, const fork60::boss::Pair& pair) {
+            if (ChkNoHitAtTg(at,tg)) return;
+            auto* a=getShapeAttr(at);
+            auto* b=getShapeAttr(tg);
+            if (!a || !b) return;
+            if (!crossState.initialized) crossState.initialized=1;
+            if (!pair.cross([&] {
+                return call_ptr<u32>(a->__vtbl->CrossAtTg,a,b,&crossState.cross);
+            },false,crossState.cross)) return;
+            const unsigned address=gabi::ea(at)+fork60::blade::Sweep::vec;
+            float saved[3];
+            for (unsigned i=0;i<3;++i) {
+                saved[i]=gabi::load<float>(address+4*i);
+                gabi::store<float>(address+4*i,2.f*fork60::blade::history.spinMove[i]);
+            }
+            pair.deliver([&] { SetAtTgCommonHitInf(at,tg,&crossState.cross); });
+            for (unsigned i=0;i<3;++i) gabi::store<float>(address+4*i,saved[i]);
+        });
+    }
+    // FORK: all first-half candidates precede every closing capsule.
+    // The first pass exists only for paired boss interactions. Ordinary
+    // collision order and final native rejection stay unchanged.
+    for (int early = bosses.paired ? 1 : 0; early >= 0; --early) {
     gptr<cCcD_Obj> *end = mpObjAt + (u32)mObjAtCount;
     for (gptr<cCcD_Obj> *pObjAt = mpObjAt; pObjAt < end; ++pObjAt) {
         cCcD_Obj *at = pObjAt->get();
@@ -191,10 +220,14 @@ void cCcSState::ChkAtTg() {
         fork60::stalfos::prepare(gabi::ea(at)); // FORK: publish reaction after both actors ran
         auto attack = fork60::combat::Attack(at);
         auto projectile = fork60::projectile::Sweep(at);
+        // FORK: tagged attacks already use the combat server's own hit history.
+        const bool directAt = !attack.tagged && fork60::boss::live.attack(pObjAt-mpObjAt);
+        if (early && directAt) continue;
         for (gptr<cCcD_Obj> *pObjTg = mpObjTg; pObjTg < objTgEnd; ++pObjTg) {
             cCcD_Obj *tg = pObjTg->get();
             if (!tg || !((u32)tg->mObjTg.mSPrm & cCcD_TgSPrm_Set_e))
                 continue;
+            if (bosses.paired && fork60::boss::won[pObjTg-mpObjTg]==gabi::ea(tg)) continue;
             // FORK: extra body targets have no midpoint consumer for
             // arbitrary attacks. Keep those sources on their full sweep.
             if (!blade.base && !t60::tick30() && fork60::blade::active()) {
@@ -203,9 +236,16 @@ void cCcSState::ChkAtTg() {
                 if (!projectile.base &&
                     fork60::blade::splitTarget(id, profile, tg, true)) continue;
             }
-            if (!blade.allow(tg) || !attack.allow(tg) || !projectile.allow(tg) ||
+            fork60::boss::Pair pair{}; // FORK: compare both participants at the same time
+            const bool directTg = fork60::boss::live.target(pObjTg-mpObjTg);
+            if (directAt && fork60::boss::live.spent(at,tg)) continue;
+            const bool sample = bosses.paired && !attack.tagged && !directAt && !directTg &&
+                                pair.prepare(at,tg,blade,projectile);
+            if (early && !pair.ready) continue;
+            if (!blade.allow(tg,directTg || pair.splitBlade) || !attack.allow(tg) ||
+                !projectile.allow(tg,directTg || pair.splitShot,early) ||
                 !fork60::pickup::allowTg(at, tg, blade.middle, projectile.base != 0)) continue; // FORK
-            if (!blade.secondArc() && !projectile.secondArc() &&
+            if (!sample && !blade.secondArc() && !projectile.secondArc() &&
                 !cCcD_DivideInfo_Chk(&pObjAt->get()->mDivideInfo, &tg->mDivideInfo))
                 continue;
             tg = pObjTg->get();
@@ -218,11 +258,15 @@ void cCcSState::ChkAtTg() {
                 continue;
             if (!crossState.initialized)
                 crossState.initialized = 1;
-            u32 didCross = projectile.cross([&] { // FORK
-                return blade.cross([&] {
-                    return call_ptr<u32>(atShapeAttr->__vtbl->CrossAtTg, atShapeAttr, tgShapeAttr, &crossState.cross);
-                });
-            });
+            auto cross = [&] {
+                return call_ptr<u32>(atShapeAttr->__vtbl->CrossAtTg, atShapeAttr, tgShapeAttr, &crossState.cross);
+            };
+            // FORK: one native acceptance path. No second hit flags or callbacks.
+            const bool recovered = early && pair.cross(cross,projectile.arrow,crossState.cross) != 0;
+            if (early && !recovered) continue;
+            u32 didCross = recovered;
+            if (!didCross)
+                didCross = projectile.cross([&] { return blade.cross(cross); });
             at = pObjAt->get();
             bool anyBsRevHit = ((u32)at->mFlags & cCcD_BsRevHit_e) != 0;
             if (!anyBsRevHit) {
@@ -245,17 +289,23 @@ void cCcSState::ChkAtTg() {
                 tg = pObjTg->get();
                 at = pObjAt->get();
             }
-            if (!projectile.reached(crossState.cross)) continue; // FORK: clipped by terrain
-            blade.deliver([&] { SetAtTgCommonHitInf(at, tg, &crossState.cross); }); // FORK
+            if (!recovered && !projectile.reached(crossState.cross)) continue; // FORK: clipped by terrain
+            auto send = [&] { SetAtTgCommonHitInf(at, tg, &crossState.cross); };
+            if (recovered) pair.deliver([&] { blade.deliver(send,true); });
+            else blade.deliver(send); // FORK
             // FORK: a blocked geometry test cannot spend a later hit.
             attack.accepted(tg);
             if (((u32)tg->mObjTg.mRPrm & 1) && tg->mObjTg.mHitObj.get() == at) {
+                if (early) fork60::boss::won[pObjTg-mpObjTg]=gabi::ea(tg);
+                if (directAt) fork60::boss::live.accepted(at,tg);
                 blade.accepted();
                 projectile.accepted();
             }
         }
         end = mpObjAt + (u32)mObjAtCount;
     }
+    }
+    bosses.finish(this); // FORK
 }
 /* 0200D490 */
 u32 cCcSState::ChkNoHitCo(cCcD_Obj *obj1, cCcD_Obj *obj2) {

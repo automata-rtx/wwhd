@@ -2,6 +2,7 @@
  * ordering and explicit stack ABI. */
 #include "d/d_cc_s.h"
 #include "d/fork_contact.h"
+#include "d/fork_boss_guard.h" // FORK
 #if defined(GABI_GAME_BUILD) && GABI_T60
 #include "d/fork_contact_server.h"
 #endif
@@ -63,7 +64,12 @@ u32 dCcS::ChkShieldFrontRange(cCcD_Obj* obj1, cCcD_Obj* obj2) {
 
     cXyz delta;
     cXyz* d = &delta;
-    PSVECSubtract(&ac1->eyePos, &ac2->eyePos, d); /* eyePos */
+    const auto& view=fork60::boss::wwhd_fork_boss_guard; // FORK
+    const bool sampled=view.applies(gabi::ea(obj1),gabi::ea(obj2));
+    if (sampled)
+        d->set(view.delta[0],view.delta[1],view.delta[2]);
+    else
+        PSVECSubtract(&ac1->eyePos, &ac2->eyePos, d); /* eyePos */
     f32 dist = PSVECMag(d);
     if (std::fabs(dist) < kZeroEps)
         return 0;
@@ -71,6 +77,7 @@ u32 dCcS::ChkShieldFrontRange(cCcD_Obj* obj1, cCcD_Obj* obj2) {
     s16 deltaAngle = cM_atan2s(d->x, d->z);
     be<s16>* shield = shieldAnglePointerHD(inf2); /* mpShieldFrontRangeYAngle */
     s16 shieldAngle = shield != 0 ? *shield : (s16)ac2->shape_angle.y; /* shape_angle.y */
+    if (sampled) shieldAngle=view.yaw; // FORK
     if (cLib_distanceAngleS(deltaAngle, shieldAngle) > 0x4000)
         return 0;
     return 1;
@@ -520,8 +527,10 @@ bool dCcS::ChkCamera(cXyz* start, cXyz* end, f32 radius, fopAc_ac_c* ac1, fopAc_
 void dCcS::MoveAfterCheck() {
 #if defined(GABI_GAME_BUILD) && GABI_T60
     if (fork60::contact::active()) {
-        if (t60::tick30()) fork60::contact::close();
-        else fork60::contact::solve(this, rank_tbl);
+        if (t60::tick30()) {
+            fork60::contact::closingWalkers(this, rank_tbl);
+            fork60::contact::close();
+        } else fork60::contact::solve(this, rank_tbl);
     }
 #endif
 }

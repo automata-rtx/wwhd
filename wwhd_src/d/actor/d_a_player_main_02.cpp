@@ -11,6 +11,7 @@
  */
 #include "d/actor/d_a_player_main_02.h"
 #include "d/actor/d_a_player_anm_t60.h"
+#include "d/actor/fork_ship_ride.h"
 #include "port_hooks.h"
 #include "d/actor/d_a_player_t60.h"
 #include "d/actor/d_a_player_moveinit_t60.h" /* true60 */
@@ -662,7 +663,15 @@ void daPy_lk_c::setShipRidePos(int param_0) {
         fVar2 = 1.0f;
     }
     mFrameCtrlUpper[2].setRate(gabi::fmadds(0.8f, fVar2, 0.2f)); // HD: HIO folded
-    if (gabi::at<player02::ship_c>(ship)->mFlags & 0x40) { /* ship->getJumpFlg() */
+    const u32 rideFlags = gabi::at<player02::ship_c>(ship)->mFlags;
+    const unsigned events = sailing::RideEvents::take(sh->mBsPcId, mBsPcId, rideFlags);
+    // A held rider can see both transitions at once. A flying hull
+    // landed first, then launched again on the closing input.
+    const bool landFirst = fork60::enabled() && t60::steps() == 2 &&
+        events == (sailing::RideEvents::Jump | sailing::RideEvents::Land) && (rideFlags & 1);
+    auto land = [&] { setSingleMoveAnime(player02::ANM_SHIP_JUMP2, 1.0f, 3.0f, -1, 3.0f); };
+    if (landFirst) land();
+    if (events & sailing::RideEvents::Jump) {
         if (gabi::at<player02::ship_c>(ship)->mJumpRate > 0.6f) { /* ship->getJumpRate() */
             LK_voiceStart(6);
         } else if (gabi::at<player02::ship_c>(ship)->mJumpRate > 0.2f) {
@@ -670,9 +679,7 @@ void daPy_lk_c::setShipRidePos(int param_0) {
         }
         setSingleMoveAnime(player02::ANM_SHIP_JUMP1, 1.0f, 0.0f, -1, 20.0f);
     }
-    if (gabi::at<player02::ship_c>(ship)->mFlags & 0x80) { /* ship->getLandFlg() */
-        setSingleMoveAnime(player02::ANM_SHIP_JUMP2, 1.0f, 3.0f, -1, 3.0f);
-    }
+    if (!landFirst && (events & sailing::RideEvents::Land)) land();
     if (LK_underIdx() == player02::dRes_INDEX_LKANM_BCK_SHIP_JUMP2_e) {
         if (lkT60_endRate(&mFrameCtrlUnder[0]) < 0.01f) {
             if (gabi::at<player02::ship_c>(ship)->mFlags & 1) { /* ship->getFlyFlg() */

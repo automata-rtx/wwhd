@@ -4,6 +4,7 @@
 #include "true60.h"
 #include "d/d_s_play_t60.h"
 #include "d/d_event_t60.h"
+#include "d/fork_hybrid.h"
 const gc_tu_data gc_tu = {.safeString = 0x10052EEC, .safeStringAssure = 0x025B376C};
 const dScnPly_TuData play_tu = {0x10052FBC, 0x10052FD4,
                                 0x10052FFC, 0x10053014,
@@ -247,6 +248,13 @@ static inline void mode_update(dScnPly::dScnPly_ply_c *i_this) {
 // HD: pause handling also updates the selected native scene system.
 /* 025B0314 */
 static BOOL dScnPly_Execute(dScnPly::dScnPly_ply_c *i_this) {
+#if defined(GABI_GAME_BUILD) && GABI_T60
+    // FORK: reserve both physical steps while this scene owns gameplay. The
+    // actor pause checks freeze both halves. Menu work and calcPauseTimer
+    // still run once, even when the latter returns early on the last stop.
+    if (fork60::mode() == 1 && i_this->mMode == dScnPly::MODE_GAME)
+        wwhd_t60_world60 = 1;
+#endif
     if (!dScnPly_fopOvlpM_IsPeek()) {
         if (l_bgmSet.mValue != 0) { /* mDoAud_zelAudio_c::isBgmSet() */
             dScnPly_mDoAud_sceneBgmStart();
@@ -320,7 +328,7 @@ static BOOL dScnPly_Execute(dScnPly::dScnPly_ply_c *i_this) {
             gabi::ea(&dScnPly_gameInfo()->play.mDetect)); /* dComIfGp_getDetect().proc() */
     }
 #if defined(GABI_GAME_BUILD) && GABI_T60
-    // true60: the 30 Hz fallback. The next 30 Hz frame may run its N steps only when this tick30 step played
+    // Legacy true60: the 30 Hz fallback. The next 30 Hz frame may run its N steps only when this tick30 step played
     // the world with nothing that is still 30 Hz-only in charge: no menu or pause (the HD pause screens, hitstop: the early
     // return above), no event (dComIfGp_event_runCheck: play.mEvtCtrl.mMode, game info + 0x5292), no message, no stage
     // change requested. The step driver clears the flag at every 30 Hz frame, so other scenes (title, file select, the
@@ -562,7 +570,7 @@ ext 025DB8A4 u32 dScnPlyAPI_createMessageHeap(u32)
 ext 025DB8F4 void dScnPlyAPI_destroyMessageHeap(u32)
 ext 025DBE00 BOOL dScnPlyAPI_checkOverlap()
 ext 025DBE00 BOOL dScnPly_fopOvlpM_IsPeek()
-ext 025DC86C void dScnPlyAPI_requestSceneChange(u32, u32, u32, u32, u32)
+ext 025DC86C BOOL dScnPlyAPI_requestSceneChange(u32, u32, u32, u32, u32)
 ext 025DD5F0 void dScnPly_constructSceneBase(u32)
 ext 025DD630 void dScnPlyAPI_destroySceneBase(u32, u32)
 ext 025DF904 void dScnPlyAPI_drawProcess(u32)

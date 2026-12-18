@@ -3,6 +3,8 @@
 #pragma once
 #include "d/actor/d_a_drop_hybrid.h"
 #include "d/fork_pickup.h"
+#include "d/fork_hit_clock.h"
+#include <unordered_map>
 
 namespace hybridItem {
 struct State { bool settled, lava, expireWait; };
@@ -29,12 +31,30 @@ inline bool eligible(daItem_c* a) {
            (a->mCollideSwitchNo == 0xff || fopAcM_isSwitch(a, a->mCollideSwitchNo)) &&
            !(dItemDataView::getFlag(a->m_itemNo) & 2);
 }
+// Only the item knows which turns it missed. Keep the exact registration
+// step for the collision server and use elapsed live steps for delivery.
+// Never extend Co eligibility or let a later Move inherit an old claim.
+struct Registration {
+    unsigned id, step, stamp;
+    bool hybrid, pausable, posted;
+    bool previous(daItem_c* a) const {
+        return id == a->mBsPcId && (t60_step_counter() - step == 1 ||
+               (pausable && !(a->actor_status & fopAcStts_NOPAUSE_e) &&
+                fork60::hit_clock::stamp() - stamp == 1));
+    }
+};
+static inline std::unordered_map<daItem_c*, Registration> registrations;
+inline void mark(daItem_c* a) {
+    registrations[a] = {a->mBsPcId, t60_step_counter(), fork60::hit_clock::stamp(),
+                        fork60::pickup::active(), !(a->actor_status & fopAcStts_NOPAUSE_e), true};
+    fork60::pickup::mark(gabi::ea(a), a->mBsPcId);
+}
 inline void publish(daItem_c* a) {
     if (!eligible(a)) return;
     if (const unsigned owner = carrier(a))
         fork60::pickup::record(gabi::ea(a), fork60::pickup::Delivery, owner, a->mBsPcId);
     else
-        fork60::pickup::mark(gabi::ea(a), a->mBsPcId);
+        mark(a);
     a->mCyl.SetC(&a->current.pos);
     dComIfG_Ccsp_Set(&a->mCyl);
 }
@@ -66,8 +86,14 @@ inline bool body(daItem_c* a) {
 inline fopAc_ac_c* readClaims(daItem_c* a) {
     using namespace fork60::pickup;
     const unsigned item = gabi::ea(a);
-    const bool previous = registered(item, a->mBsPcId, t60_step_counter() - 1);
-    if ((previous || field(a)) && a->mCyl.ChkTgHit()) a->mCyl.ClrTgHit();
+    auto it = registrations.find(a);
+    const bool posted = it != registrations.end() && it->second.posted;
+    const bool previous = posted && it->second.previous(a);
+    const unsigned step = posted ? it->second.step : 0;
+    const bool outgoing = posted && it->second.hybrid;
+    if (posted) it->second.posted = false; // reuse the slot until _daItem_delete
+    if (!active() && !outgoing) return nullptr;
+    if ((outgoing || previous || field(a)) && a->mCyl.ChkTgHit()) a->mCyl.ClrTgHit();
     if (!field(a)) return nullptr;
     if (a->checkFlag(daItem_c::FLAG_BOOMERANG)) {
         // An already carried item can enter Hybrid from another mode.
@@ -80,14 +106,14 @@ inline fopAc_ac_c* readClaims(daItem_c* a) {
         return nullptr;
     }
     if (!previous || carrier(a) || !eligible(a)) return nullptr;
-    if (pending(item, Sword)) {
+    if (pending(item, Sword, step)) {
         auto* link = daPy_getPlayerLinkActorClass();
         if (link && matches(item, Sword, gabi::ea(link), link->mBsPcId)) {
             a->itemGetExecute();
             return nullptr;
         }
     }
-    if (pending(item, Boomerang)) {
+    if (pending(item, Boomerang, step)) {
         if (auto* boom = claimedBoomerang(a)) {
             wwhd_t60_latch_set(item + carriedItem, a->mBsPcId);
             a->setFlag(daItem_c::FLAG_BOOMERANG);

@@ -8,6 +8,7 @@
  * daKS_Execute (with the inlined action functions): d_a_ks_exec.cpp.
  */
 #include "d/actor/d_a_ks.h"
+#include "d/actor/d_a_mini_hybrid.h"
 #include "d/t60_draw.h"
 
 #include <cmath>
@@ -182,7 +183,8 @@ void draw_SUB(ks_class* i_this) {
     mDoMtx_stack_c::scaleM(1.0f, 1.0f, 1.0f); /* local_18.setall(1.0f) */
     J3DModel_setBaseTRMtx(pEyeModel, mDoMtx_stack_c::get());
 
-    enemy_fire(&i_this->mEnemyFire);
+    if (!hybridMini::middle() || (i_this->mType != 4 && i_this->mType != 5))
+        enemy_fire(&i_this->mEnemyFire);
 }
 
 /* 021A71EC */

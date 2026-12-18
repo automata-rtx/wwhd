@@ -1,5 +1,6 @@
 // Molgera action dispatch and HD-inlined actions.
 #include "d/actor/d_a_bwd_move.h"
+#include "d/fork_hybrid.h"
 
 using namespace bwd_move_resources;
 using namespace bwd_move_constants;
@@ -410,7 +411,12 @@ static void eat_attack(bwd_class* i_this) {
                     break;
                 }
             }
-            if (i_this->mPlayerDistXZ < REG0_F(2) + 150.0f) {
+            const u32 biteKey=gabi::ea(&i_this->mPlayerDistXZ);
+            if (i_this->mPlayerDistXZ < REG0_F(2) + 150.0f ||
+                (fork60::mode()==1 && t60::steps()==2 &&
+                 wwhd_t60_latch_pending(biteKey,t60_step_counter()-1) &&
+                 wwhd_t60_latch_pending(biteKey+1,i_this->mBsPcId) &&
+                 wwhd_t60_latch_pending(biteKey+2,player->mBsPcId))) {
                 bVar2 = true;
             }
         }

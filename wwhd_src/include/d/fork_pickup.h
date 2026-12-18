@@ -10,9 +10,14 @@ inline void mark(unsigned actor, unsigned process) {
     wwhd_t60_latch_set(actor + 0x615, t60_step_counter());
     wwhd_t60_latch_set(actor + 0x616, process);
 }
-inline bool registered(unsigned actor, unsigned process, unsigned step = t60_step_counter()) {
-    return active() && wwhd_t60_latch_pending(actor + 0x615, step) &&
+// A mode change can fall between the last Move and the next item execute.
+// Keep the registration identity independent of the consumer's new rate.
+inline bool submitted(unsigned actor, unsigned process, unsigned step) {
+    return wwhd_t60_latch_pending(actor + 0x615, step) &&
            wwhd_t60_latch_pending(actor + 0x616, process);
+}
+inline bool registered(unsigned actor, unsigned process, unsigned step = t60_step_counter()) {
+    return active() && submitted(actor, process, step);
 }
 
 // Co runs after At/Tg. Direct collection can finish in that Move. Keep
@@ -30,8 +35,8 @@ inline bool matches(unsigned item, Slot slot, unsigned actor, unsigned process) 
     const unsigned key = item + slot;
     return wwhd_t60_latch_pending(key + 1, actor) && wwhd_t60_latch_pending(key + 2, process);
 }
-inline bool pending(unsigned item, Slot slot) {
-    return wwhd_t60_latch_pending(item + slot, t60_step_counter() - 1);
+inline bool pending(unsigned item, Slot slot, unsigned step = t60_step_counter() - 1) {
+    return wwhd_t60_latch_pending(item + slot, step);
 }
 inline bool delivering(unsigned item, unsigned process) {
     return wwhd_t60_latch_pending(item + Delivery, t60_step_counter()) &&

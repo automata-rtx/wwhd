@@ -8,6 +8,7 @@
  * "HD:" marks where WWHD's code differs from the GameCube source.
  */
 #include "d/actor/d_a_bgn_move.h"
+#include "d/actor/d_a_bgn_hybrid.h"
 
 void action_main(bgn_class *i_this);
 void part_mtx_set(bgn_class *i_this, int param_2, part_s *param_3, int param_4, int param_5);
@@ -44,6 +45,11 @@ static inline void bgn_emitter_scale(JPABaseEmitter *e, f32 s) {
 // The last orb hit also clears mItemLifeCount in the play object.
 void move(bgn_class *i_this) {
     fopAc_ac_c *actor = i_this;
+    const bool mid = phantom60::middle();
+    if (phantom60::pair()) {
+        phantom60::count(i_this->mDamageTimer,i_this->mBsPcId);
+        phantom60::count(i_this->mPartHitSeTimer,i_this->mBsPcId);
+    }
     dComIfGp_get();
     bgn_copy3(&i_this->mBodyOffsetOld, &i_this->mBodyOffset);
     mDoExt_baseAnm_play(i_this->mJyakutenCBrkAnm.get());
@@ -85,6 +91,7 @@ void move(bgn_class *i_this) {
     f32 c = gabi::fadds_ppc(gabi::fadds_ppc(i_this->mGroundY, 100.0f), REG0_F(0));
     if (!(y > c))
         i_this->mBodyPos.y = c;
+    bgn60::body(i_this);
     s16 lz = actor->shape_angle.z;
     s16 ly = actor->shape_angle.y;
     s16 lx = actor->shape_angle.x;
@@ -250,6 +257,7 @@ void move(bgn_class *i_this) {
             *atObj = gabi::ea(i_this->mCoreSph.GetTgHitObj());
             i_this->mCoreHitFrame = 1;
             i_this->mDamageTimer = 100;
+            phantom60::started(i_this->mDamageTimer,i_this->mBsPcId);
             i_this->mAction = 5;
             i_this->mMode = 0;
             i_this->mRightPunchOn = 0;
@@ -333,6 +341,7 @@ void move(bgn_class *i_this) {
         }
         if (cVar5 != 0 && i_this->mPartHitSeTimer == 0) {
             i_this->mPartHitSeTimer = 10;
+            phantom60::started(i_this->mPartHitSeTimer,i_this->mBsPcId);
             def_se_set(actor, hitObj, 0x44);
         }
     }
@@ -350,7 +359,7 @@ void move(bgn_class *i_this) {
         f32 bx = i_this->mBodyPos.x;
         if (!(by > c2))
             by = c2;
-        if (mCoreHitFrame == 0xD) {
+        if (!mid && mCoreHitFrame == 0xD) {
             i_this->mArrowHitFlashTimer = 50;
             i_this->mArrowHitEffectTimer = 100;
         }
@@ -359,9 +368,9 @@ void move(bgn_class *i_this) {
     s16 sVar8 = 0;
     s16 sVar5 = 0;
     if (i_this->mShakeTimer != 0) {
-        s16 t = (s16)(i_this->mShakeTimer - 1);
+        s16 t = (s16)(i_this->mShakeTimer - int(!mid));
         i_this->mShakeTimer = t;
-        s16 c746 = i_this->mFrameCounter;
+        float c746 = float(i_this->mFrameCounter)+(mid?.5f:0.f);
         f32 f = gabi::fmuls_ppc((f32)t, gabi::fadds_ppc(REG0_F(14), 300.0f));
         sVar8 = (s16)gabi::ftoi(gabi::fmuls_ppc(cM_ssin(c746 * 0x1C00), f));
         sVar5 = (s16)gabi::ftoi(gabi::fmuls_ppc(cM_scos(c746 * 0x1900), f));
@@ -385,6 +394,7 @@ void move(bgn_class *i_this) {
     i_this->mBodyAtSph.SetR(gabi::fmuls_ppc(dVar12, gabi::fadds_ppc(REG0_F(1), 120.0f)));
     i_this->mBodyAtSph.SetC(&i_this->mBodyPos);
     dComIfG_Ccsp_Set(&i_this->mBodyAtSph);
+    if (!mid) {
     if (i_this->mArrowHitEffectTimer != 0) {
         s16 t = (s16)(i_this->mArrowHitEffectTimer - 1);
         i_this->mArrowHitEffectTimer = t;
@@ -418,6 +428,7 @@ void move(bgn_class *i_this) {
             JPABaseEmitter_becomeInvalidEmitter(i_this->mpArrowHitEmitter2);
             i_this->mpArrowHitEmitter2 = nullptr;
         }
+    }
     }
     MtxPull();
     f32 dVar12b = gabi::fmuls_ppc(l_HIO().mBodyPartSpacing, l_HIO().mScale);
@@ -630,11 +641,13 @@ void move(bgn_class *i_this) {
         param_3++;
         for (s32 i = 1; i < param_2 + 1; i++, param_3++) {
             part_s *prev = param_3 - 1;
-            f32 py = param_3->mPartPos.y;
-            f32 dVar11z = gabi::fadds_ppc(py, dVar9z);
+            phantom60::Point input;
+            const float dt = bgn60::source(i_this,param_3->mPartPos,true,input);
+            f32 py = input.y;
+            f32 dVar11z = gabi::fadds_ppc(py,dVar9z*dt);
             if (!(dVar11z > dVar10z)) {
                 dVar11z = dVar10z;
-                if ((u32)i == (u32)param_2 && (i_this->mFrameCounter & 7) == 0) {
+                if (!mid && (u32)i == (u32)param_2 && (i_this->mFrameCounter & 7) == 0) {
                     local_134->y = py;
                     local_134->x = param_3->mPartPos.x;
                     local_134->z = param_3->mPartPos.z;
@@ -658,13 +671,13 @@ void move(bgn_class *i_this) {
                     }
                 }
             }
-            f32 f1 = (f32)(param_2 - i);
+            f32 f1 = (f32)(param_2 - i)*dt;
             s16 c3 = REG0_S(3);
             f32 m2f4 = param_4->mLimbShakeAmplitude;
-            f32 x = gabi::fmadds(local_128->x, f1, gabi::fsubs_ppc(param_3->mPartPos.x, prev->mPartPos.x));
+            f32 x = gabi::fmadds(local_128->x, f1, gabi::fsubs_ppc(input.x, prev->mPartPos.x));
             s16 iVar2 =
                 (s16)gabi::ftoi(gabi::fmuls_ppc(cM_ssin(param_4->mPhaseSin + i * (c3 + 8000)), m2f4));
-            f32 dz = gabi::fsubs_ppc(param_3->mPartPos.z, prev->mPartPos.z);
+            f32 dz = gabi::fsubs_ppc(input.z, prev->mPartPos.z);
             f32 yv = gabi::fsubs_ppc(dVar11z, prev->mPartPos.y);
             f32 z = gabi::fmadds(local_128->z, f1, dz);
             s16 iVar4 = (s16)gabi::ftoi(

@@ -10,6 +10,7 @@
 #include <cmath>
 
 #include "d/actor/d_a_kui.h"
+#include "d/actor/d_a_bmd_btd_hybrid.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
 
 // HD: compiler data belongs to this translation unit.
@@ -347,15 +348,8 @@ static inline void kui_bell(kui_class* i_this, fopAc_ac_c* player) {
     dBgW_Move(i_this->mpBgW);
 }
 
-/* 021ACB0C */
-static BOOL daKui_Execute(kui_class* i_this) {
-    t60w::Guard<kui_class> t60g(i_this, t60objw::Logic<kui_class>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
-    if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
-        return TRUE;
+static inline void kuiFollow(kui_class* i_this) {
     fopAc_ac_c* actor = i_this;
-
-    fopAc_ac_c* player = dComIfGp_getPlayer(0);
-
     if (i_this->mOnDragonTail != 0) {
         KuiDragonTailView* dragon_tail =
             (KuiDragonTailView*)fpcM_Search(gabi::guest_fn((const void*)s_a_i_sub), i_this);
@@ -375,6 +369,38 @@ static BOOL daKui_Execute(kui_class* i_this) {
             actor->current.pos.set(0.0f, -10000.0f, 0.0f);
         }
     }
+
+}
+
+/* 021ACB0C */
+static BOOL daKui_Execute(kui_class* i_this) {
+    if (!fork60::step()) return TRUE;
+    // DR2 creates 0x511. Its non-bell branch is entirely physical up
+    // through dBgW_Move. Other posts and switch logic keep their clocks.
+    const bool peg = i_this->mOnDragonTail && i_this->type == 1;
+    const bool half = peg && fork60::forest::middle();
+    if (half) {
+        kuiFollow(i_this);
+        MtxTrans(i_this->current.pos.x, i_this->current.pos.y, i_this->current.pos.z, FALSE);
+        cMtx_YrotM(calc_mtx(), i_this->current.angle.y);
+        J3DModel_setBaseScale(i_this->mpModel2, &i_this->scale);
+        J3DModel_setBaseTRMtx(i_this->mpModel2, calc_mtx());
+        gabi::Local<Mtx34> scale;
+        PSMTXScale(scale, 4.f, 4.f, 4.f);
+        PSMTXConcat(calc_mtx(), scale, &i_this->mBgMtx);
+        dBgW_Move(i_this->mpBgW);
+        i_this->eyePos.copy(i_this->current.pos);
+        return TRUE;
+    }
+    auto decision = fork60::forest::Decision{peg};
+    t60w::Guard<kui_class> t60g(i_this, t60objw::Logic<kui_class>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
+    if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
+        return TRUE;
+    fopAc_ac_c* actor = i_this;
+
+    fopAc_ac_c* player = dComIfGp_getPlayer(0);
+
+    kuiFollow(i_this);
 
     t60g.model = true; /* true60: the frame reached its model step (both branches set the models' matrices) */
     if (i_this->type == 3) {

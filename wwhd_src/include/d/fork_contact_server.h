@@ -18,7 +18,7 @@ struct Body {
     unsigned kind, cyl, status, id, actor;
     XZ center, owed, closingOwed, first, second, closing, clip[2];
     float y, radius;
-    bool moved, taken, blocked, registered, eligible, visited, invalid;
+    bool moved, taken, blocked, registered, eligible, visited, invalid, admitted, resolved;
     unsigned hits, corrections, stop;
 
     dCcD_GObjInf* shape() const { return gabi::at<dCcD_GObjInf>(cyl); }
@@ -41,7 +41,7 @@ struct Body {
         return !(mask & 0x300) && (kind == Chu || (mask & 1));
     }
     bool native() const { return kind == Link || kind == Moblin; }
-    bool plantReader() const { return kind == Link || kind == Moblin || kind == Bokoblin; }
+    bool plantReader() const { return kind == Link || kind == Moblin || kind == Bokoblin || kind == Darknut; }
 };
 
 // Relative displacement still due from THIS pair, projected on the new
@@ -204,6 +204,19 @@ extern "C" __attribute__((visibility("default"))) void wwhd_fork_sphere(
 }
 extern "C" __attribute__((visibility("default"))) void wwhd_fork_body(
     unsigned kind, unsigned cyl, unsigned status, float x, float y, float z, bool eligible) {
+    if (t60::tick30()) {
+        // Never rotate the midpoint ledger on the closing execute. Require
+        // the same admitted walker to have consumed both movement steps.
+        if (kind != Chu || !eligible || !active() || server->closed ||
+            t60_step_counter() - server->step != 1) return;
+        Body* b = server->find(status);
+        if (!b || !b->admitted || !b->taken || b->kind != Chu || b->cyl != cyl || !b->live()) return;
+        if (b->resolved && (!(b->center == XZ{x,z}) || b->y != y)) b->blocked = true;
+        b->center = {x,z};
+        b->y = y;
+        b->resolved = true;
+        return;
+    }
     if (Body* b = note(status)) {
         if (!eligible) b->blocked = true;
         if (b->cyl) {
@@ -413,16 +426,15 @@ inline bool prepare(Body& b) {
     return finite(b.center) && __builtin_isfinite(b.y) && b.radius > 0 && cylinder.mHeight > 0;
 }
 
-// Append missing spheres and cylinders after the native pass. Use local centers
-// so later pairs see the ranked correction, without registering extra hits,
-// attack/target shapes, callbacks or mass entries.
-inline void probe(dCcS* s, const unsigned char ranks[11][11], Body& a, Body& b) {
-    if (!a.eligible || !b.eligible || a.id == b.id || (a.actor && a.actor == b.actor)) return;
+// Shared narrow phase for post-BG positions. Never advance the guest
+// attack or target geometry from a supplemental body test.
+inline bool ranked(dCcS* s, const unsigned char ranks[11][11], Body& a, Body& b, XZ& da, XZ& db) {
+    if (!a.eligible || !b.eligible || a.id == b.id || (a.actor && a.actor == b.actor)) return false;
     auto* u = a.shape();
     auto* v = b.shape();
     const unsigned p = u->mObjCo.mSPrm, q = v->mObjCo.mSPrm;
-    if ((p & q & 0x80) || !(p & (q >> 3) & 14) || !(q & (p >> 3) & 14)) return;
-    if (!a.carriesPush() && !b.carriesPush()) return;
+    if ((p & q & 0x80) || !(p & (q >> 3) & 14) || !(q & (p >> 3) & 14)) return false;
+    if (!a.carriesPush() && !b.carriesPush()) return false;
     // cM3d_Cross_CylSphDepthHD tests vertical intervals separately, then
     // uses horizontal penetration. Sph/Sph measures full spatial distance
     // even when SetPosCorrect projects separation onto the ground plane.
@@ -431,7 +443,7 @@ inline void probe(dCcS* s, const unsigned char ranks[11][11], Body& a, Body& b) 
         const float al = a.round() ? a.y-a.radius : a.y, bl = b.round() ? b.y-b.radius : b.y;
         const float ah = a.y + (a.round() ? a.radius : float(gabi::at<dCcD_Cyl>(a.cyl)->mCyl.mHeight));
         const float bh = b.y + (b.round() ? b.radius : float(gabi::at<dCcD_Cyl>(b.cyl)->mCyl.mHeight));
-        if (!(bl <= ah && al <= bh)) return;
+        if (!(bl <= ah && al <= bh)) return false;
     }
     const XZ d = b.center - a.center;
     const float distance = __builtin_sqrtf(gabi::fmadds(d.x, d.x, d.z*d.z));
@@ -439,24 +451,26 @@ inline void probe(dCcS* s, const unsigned char ranks[11][11], Body& a, Body& b) 
     const float separation = both ? __builtin_sqrtf(gabi::fmadds(d.z,d.z,gabi::fmadds(d.x,d.x,dy*dy))) : distance;
     const float depth = a.radius + b.radius - separation;
     constexpr float epsilon = 3.814697265625e-06f; // dCcS::SetPosCorrect
-    if (!(depth >= epsilon && __builtin_isfinite(depth))) return;
-    XZ due{};
-    if (!known(a,b,due)) return;
+    if (!(depth >= epsilon && __builtin_isfinite(depth))) return false;
     const int r = s->GetRank(u->mStts->m_weight), t = s->GetRank(v->mStts->m_weight);
     const unsigned share = gabi::load<unsigned char>(gabi::ea(ranks) + r*11 + t);
     const XZ push = distance < epsilon ? XZ{depth,0} : d * (depth/distance);
-    Pair* pair = server->append(&a,&b);
-    pair->da = push * (-.01f * share);
-    pair->db = push * (.01f * (100-share));
-    a.center = a.center + pair->da;
-    b.center = b.center + pair->db;
-    if (!a.carriesPush()) pair->da = {};
-    if (!b.carriesPush()) pair->db = {};
+    da = push * (-.01f * share);
+    db = push * (.01f * (100-share));
+    return true;
 }
 
-inline void solve(dCcS* s, const unsigned char ranks[11][11]) {
-    if (server->step != t60_step_counter() || server->solved) return;
-    server->solved = true;
+inline void probe(dCcS* s, const unsigned char ranks[11][11], Body& a, Body& b) {
+    XZ da, db, due{};
+    if (!ranked(s,ranks,a,b,da,db) || !known(a,b,due)) return;
+    Pair* pair = server->append(&a,&b);
+    a.center = a.center + da;
+    b.center = b.center + db;
+    if (a.carriesPush()) pair->da = da;
+    if (b.carriesPush()) pair->db = db;
+}
+
+inline void blockImpacts(dCcS* s) {
     // An active attack with no hit doesn't own displacement. Include
     // impacts on a separate guard/head status of the same live actor.
     for (int i = 0; i < s->mObjCount; ++i) {
@@ -468,6 +482,12 @@ inline void solve(dCcS* s, const unsigned char ranks[11][11]) {
                 (b.actor && b.actor == gabi::ea(st->mp_actor.get()) && b.id == st->m_apid))
                 b.blocked = true;
     }
+}
+
+inline void solve(dCcS* s, const unsigned char ranks[11][11]) {
+    if (server->step != t60_step_counter() || server->solved) return;
+    server->solved = true;
+    blockImpacts(s);
     for (int i = 0; i < s->mObjCoCount; ++i) {
         auto* obj = s->mpObjCo[i].get();
         if (!obj) continue;
@@ -487,8 +507,10 @@ inline void solve(dCcS* s, const unsigned char ranks[11][11]) {
             p.a->eligible = p.b->eligible = false;
         }
     }
-    for (Body& b : server->entries)
+    for (Body& b : server->entries) {
         if (b.stop != ~0u) b.eligible = false;
+        b.admitted = b.eligible;
+    }
     // Visit the already-corrected bodies in registration order. The
     // remaining probes follow the actors' order, once per unordered pair.
     for (int i = 0; i < s->mObjCoCount; ++i) {
@@ -518,6 +540,66 @@ inline void solve(dCcS* s, const unsigned char ranks[11][11]) {
         p.da = p.da * k;
         p.db = p.db * k;
         p.accepted = true;
+    }
+}
+
+// ChkCo has finished. Its Chu cylinders still describe the frame start,
+// while other registered bodies already include native corrections.
+// Add missing responses in registration order without replaying callbacks.
+inline void closingWalkers(dCcS* s, const unsigned char ranks[11][11]) {
+    if (s->mObjCoCount < 2 || !server->solved || server->closed || t60_step_counter() - server->step != 1) return;
+    bool any = false;
+    for (Body& b : server->entries) {
+        b.visited = false;
+        any |= b.resolved;
+    }
+    if (!any) return;
+    blockImpacts(s);
+    Body* ordered[sizeof(s->mpObjCo) / sizeof(s->mpObjCo[0])];
+    unsigned count = 0;
+    for (int i = 0; i < s->mObjCoCount; ++i) {
+        auto* obj = s->mpObjCo[i].get();
+        if (!obj || !(obj->mObjCo.mSPrm & 1) || impact(obj) || (obj->mGObjCo.mSPrm & 1)) continue;
+        Body* b = server->collider(obj);
+        if (!b || b->cyl != gabi::ea(obj) || b->visited || !b->admitted || b->blocked ||
+            (b->carriesPush() && !b->taken) || !b->live() ||
+            !obj->mStts->m_weight || obj->mStts->m_weight == 255) continue;
+        b->visited = true;
+        if (b->round()) {
+            auto& shape = gabi::at<dCcD_Sph>(b->cyl)->mSph;
+            b->center = {shape.mCenter.x,shape.mCenter.z};
+            b->y = shape.mCenter.y;
+            b->radius = shape.mRadius;
+        } else {
+            auto& shape = gabi::at<dCcD_Cyl>(b->cyl)->mCyl;
+            if (!(shape.mHeight > 0)) continue;
+            if (b->kind == Chu) {
+                if (!b->resolved || (obj->mObjAt.mSPrm & 1)) continue;
+                b->center = b->center + b->closing;
+            } else {
+                b->center = {shape.mCenter.x,shape.mCenter.z};
+                b->y = shape.mCenter.y;
+            }
+            b->radius = shape.mRadius;
+        }
+        if (finite(b->center) && __builtin_isfinite(b->y) && b->radius > 0 && __builtin_isfinite(b->radius))
+            ordered[count++] = b;
+    }
+    for (unsigned i = 0; i < count; ++i) for (unsigned j = i+1; j < count; ++j) {
+        Body& a = *ordered[i];
+        Body& b = *ordered[j];
+        if (!a.resolved && !b.resolved) continue;
+        Pair* p = server->lookup(&a,&b);
+        if (p && (p->recorded || p->canceled)) continue;
+        XZ da, db;
+        if (!ranked(s,ranks,a,b,da,db)) continue;
+        // The fresh positions include completed travel. Only an unpaid
+        // midpoint tail can reduce this push, exactly as in SetPosCorrect.
+        a.center = a.center + da;
+        b.center = b.center + db;
+        capture(a.shape(),b.shape(),da,db);
+        if (a.carriesPush()) cCcD_Stts_PlusCcMoveHD(a.shape()->mStts,da.x,0.f,da.z);
+        if (b.carriesPush()) cCcD_Stts_PlusCcMoveHD(b.shape()->mStts,db.x,0.f,db.z);
     }
 }
 

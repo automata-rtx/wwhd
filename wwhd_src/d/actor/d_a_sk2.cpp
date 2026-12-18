@@ -7,6 +7,7 @@
  * cking.rpx. "HD:" marks where WWHD's code differs from the GameCube source.
  */
 #include "d/actor/d_a_sk2.h"
+#include "d/actor/fork_surface_rate.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
 
 // HD: constructor/destructor vtables and header statics belong to this translation unit.
@@ -81,8 +82,9 @@ static BOOL daSk2_Draw(sk2_class* i_this) {
     return TRUE;
 }
 
-/* 02489290 */
-void dousa_move(sk2_class* i_this) {
+// checkFrame looks ahead by the current rate. Both poses use the same
+// full-interval stop decision, even if only the second half crosses 0/18.
+static void sk2Command(sk2_class* i_this, bool sample) {
     switch ((u16)i_this->mMoveState) {
     case 0:
         i_this->mpMorf->setFrame(i_this->mStartFrame);
@@ -107,37 +109,38 @@ void dousa_move(sk2_class* i_this) {
         i_this->mWaitTimer = i_this->mWaitTimer - 1;
         if (i_this->mWaitTimer == 0) {
             i_this->mPlaySpeed = 0.5f;
-            fopAcM_seStart(i_this, JA_SE_OBJ_SHOKU_LIFT_MOVE, 0);
+            if (!sample)
+                fopAcM_seStart(i_this, JA_SE_OBJ_SHOKU_LIFT_MOVE, 0);
             i_this->mMoveState = 1;
         }
         break;
     }
+}
 
+static void sk2Sway(sk2_class* i_this, int phase) {
     for (s32 i = 1; i < 4; i++) {
         if (i_this->mType == 0) {
             i_this->mJointAngle[i].x =
-                (s16)gabi::ftoi((REG_F(8, 1) + 500.0f) * cM_ssin(i_this->mSwayTimer * 1000 + (i * 5000)));
+                (s16)gabi::ftoi((REG_F(8, 1) + 500.0f) * cM_ssin(phase + (i * 5000)));
             i_this->mJointAngle[i].z =
-                (s16)gabi::ftoi((REG_F(8, 1) + 500.0f) * cM_ssin(i_this->mSwayTimer * 1000 + (i * 5000)));
+                (s16)gabi::ftoi((REG_F(8, 1) + 500.0f) * cM_ssin(phase + (i * 5000)));
         } else {
             i_this->mJointAngle[i].y =
-                (s16)gabi::ftoi((REG_F(8, 1) + 500.0f) * cM_ssin((i_this->mSwayTimer + i) * 1000));
+                (s16)gabi::ftoi((REG_F(8, 1) + 500.0f) * cM_ssin(phase + i * 1000));
         }
     }
+}
 
+/* 02489290 */
+void dousa_move(sk2_class* i_this) {
+    sk2Command(i_this, false);
+    sk2Sway(i_this, i_this->mSwayTimer * 1000);
     i_this->mpMorf->setPlaySpeed(i_this->mPlaySpeed);
     i_this->mpMorf->play(nullptr, 0, 0);
     i_this->mSwayTimer = i_this->mSwayTimer + 1;
 }
 
-/* 024895C8 */
-static BOOL daSk2_Execute(sk2_class* i_this) {
-    t60w::Guard<sk2_class> t60g(i_this, t60objw::Logic<sk2_class>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
-    if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
-        return TRUE;
-    dousa_move(i_this);
-
-    t60g.model = true; /* true60: the frame reached its model step */
+static void sk2Geometry(sk2_class* i_this) {
     J3DModel* model = i_this->mpMorf->getModel();
     J3DModel_setBaseScale(model, &i_this->scale);
     mDoMtx_stack_c::transS(i_this->current.pos.x, i_this->current.pos.y, i_this->current.pos.z);
@@ -152,6 +155,60 @@ static BOOL daSk2_Execute(sk2_class* i_this) {
     /* i_this->mpBgW->MoveAfterAnmCalc(i_this->mpMorf->getModel()) (HD: CPU vertex deformation) */
     sk2CalcVertices(&i_this->mCvtx, i_this->mpMorf->getModel());
     i_this->mpBgW->MoveAfterAnmCalc(i_this->mCvtx.mpVtx);
+}
+
+// FORK: SK2 has one looping clip, no blend or animation audio and no rider
+// inputs. Keep its private command cursor at the interval origin until the
+// close. The evaluated animation, joints and live collision stay at half time.
+static void sk2Midpoint(sk2_class* a) {
+    auto* morf = a->mpMorf.get();
+    const f32 frame = morf->getFrame(), rate = morf->getPlaySpeed();
+    const u8 flags = morf->mFrameCtrl.mState;
+    const s16 state = a->mMoveState, wait = a->mWaitTimer;
+    const f32 speed = a->mPlaySpeed;
+    sk2Command(a, true);
+    // Braking multiplies speed by .7 before each advance. Two equal
+    // subintervals travel in ratio 1:sqrt(.7). Starting, steady and
+    // snapped-to-zero commands have constant playback over the interval.
+    const f32 fraction = a->mMoveState == 2 ? 1.f / (1.f + __builtin_sqrtf(.7f)) : .5f;
+    morf->setPlaySpeed(a->mPlaySpeed * fraction);
+    morf->play(nullptr, 0, 0);
+    a->mMoveState = state;
+    a->mWaitTimer = wait;
+    a->mPlaySpeed = speed;
+    // The timer names the next sample. The preceding one used timer - 1.
+    sk2Sway(a, a->mSwayTimer * 1000 - 500);
+    sk2Geometry(a);
+    morf->mFrameCtrl.setFrame(frame); // The morf wrapper truncates to s16.
+    morf->setPlaySpeed(rate);
+    morf->mFrameCtrl.mState = flags;
+}
+
+/* 024895C8 */
+static BOOL daSk2_Execute(sk2_class* i_this) {
+    if (!fork60::step())
+        return TRUE;
+    const bool split = fork60::mode() == 1 && t60::steps() == 2 && t60::dt() == .5f;
+    fork60::surface_rate::publish(gabi::ea(i_this), split);
+    if (split) {
+        // The sample already scales its travel. Keep J3D and cLib from
+        // applying a second time scale and preserve the native end update.
+        const f32 dt = t60_set_dt(1.f);
+        if (!t60::tick30()) {
+            sk2Midpoint(i_this);
+        } else {
+            dousa_move(i_this);
+            sk2Geometry(i_this);
+        }
+        t60_set_dt(dt);
+        return TRUE;
+    }
+    t60w::Guard<sk2_class> t60g(i_this, t60objw::Logic<sk2_class>::kOps);
+    if (t60g.skip)
+        return TRUE;
+    dousa_move(i_this);
+    t60g.model = true;
+    sk2Geometry(i_this);
     return TRUE;
 }
 
@@ -160,6 +217,7 @@ static BOOL daSk2_IsDelete(sk2_class*) { return TRUE; }
 
 /* 02489718 */
 static BOOL daSk2_Delete(sk2_class* i_this) {
+    fork60::surface_rate::publish(gabi::ea(i_this), false);
     dComIfG_resDelete(&i_this->mPhase, "Sk2");
     if (i_this->heap != nullptr) {
         cBgS_Release(dComIfG_Bgsp(), i_this->mpBgW);

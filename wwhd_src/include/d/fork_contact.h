@@ -3,7 +3,7 @@
 #include "d/fork_hybrid.h"
 
 namespace fork60::contact {
-enum Kind : unsigned { Link, Moblin, Bokoblin, Chu, Companion, Keese, Skeleton };
+enum Kind : unsigned { Link, Moblin, Bokoblin, Chu, Companion, Keese, Skeleton, Darknut };
 struct XZ { float x, z; };
 inline bool active() { return t60::steps() == 2 && mode() == 1; }
 inline bool midpoint() { return t60::dt() == .5f && t60::first_step() && active(); }

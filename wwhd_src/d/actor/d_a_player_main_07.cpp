@@ -10,6 +10,7 @@
  * Private HD views preserve the layout used by this address range.
  */
 #include "d/actor/d_a_player_main_07.h"
+#include "d/actor/d_a_player_swim_hybrid.h"
 #include "d/actor/d_a_player_anm_t60.h"
 #include "d/actor/d_a_player_hammerhit_t60.h" /* true60 */
 #include "d/actor/d_a_player_aimboost_t60.h" /*-FRAME */
@@ -704,6 +705,12 @@ static inline void dComIfGp_setDoStatus_l(u8 s) { Link07::gameInfo()->play.mDoSt
 
 /* 0242ECFC */
 void daPy_lk_c::setSpeedAndAngleSwim() {
+    if (hybridLink::split() && hybridLink::wwhd_fork_swim()->eligible(this) &&
+        !LK_checkAttentionLock() && !dComIfGp_checkPlayerStatus0_l(Link07::daPyStts0_UNK10_e) &&
+        Link07::gameInfo()->play.mEvtCtrl.mMode == 0) {
+        hybridLink::wwhd_fork_swim()->advance(this);
+        return;
+    }
     f32 speedTarget;
     BOOL backward = FALSE;
     if (mCurProc != Link07::daPyProc_SWIM_UP_e) {
@@ -917,7 +924,7 @@ BOOL daPy_lk_c::procSwimWait() {
             mProcVar2 = (s16)(mProcVar2 + step);
         }
         procSwimMove_init(1);
-        if (lkT60St) {
+        if (lkT60St && !hybridLink::wwhd_fork_swim()->recent(this, 0)) {
             if (const LkT60WaitTurn* t = lkT60_swimTurnCatchUp(gabi::ea(&mCurProc), (s32)mCurProc, current.angle.y,
                                                                shape_angle.y, (f32)mNormalSpeed)) {
                 /* true60 (d_a_player_waitturn_t60.h): SWIM_MOVE entered on the frame's first step: the

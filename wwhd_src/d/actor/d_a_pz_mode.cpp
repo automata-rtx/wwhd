@@ -4,6 +4,22 @@
  * against cking.rpx.
  */
 #include "d/actor/d_a_pz.h"
+#include "d/actor/d_a_gnd_step.h"
+
+namespace {
+static kingStep::Slide pzSlide;
+static kingStep::Timer pzProtection;
+static kingStep::Owner pzReward, pzVoice, pzWall, pzCircle;
+static s16 pzRemainingAngle;
+static float voiceChance;
+static void pzTravel(daPz_c* a, cXyz& step) {
+    if (kingStep::pair()) {
+        step.x = step.x * .5f;
+        step.z = step.z * .5f;
+    }
+    PSVECAdd(&a->current.pos, &step, &a->current.pos);
+}
+}
 
 static PzModeEntryHD mode_tbl[11] = {
     {&daPz_c::modeWaitInit, &daPz_c::modeWait, "WAIT"},
@@ -185,15 +201,20 @@ void daPz_c::modeDefend() {
         cXyz in;
         in.x = 0.0f;
         out.y = 0.0f;
-        in.z = -mHitSlideSpeed;
+        f32 next = 0;
+        in.z = kingStep::pair() ? -pzSlide.advance(this, mHitSlideSpeed, mHitAngle, 7.f, next)
+                                : -(f32)mHitSlideSpeed;
         in.y = 0.0f;
         out.z = 0.0f;
         mDoMtx_YrotS(mDoMtx_stack_c::get(), mHitAngle);
         PSMTXMultVec(mDoMtx_stack_c::get(), &in, &out);
         PSVECAdd(&current.pos, &out, &current.pos);
-        cLib_addCalc0(&mHitSlideSpeed, 1.0f, 7.0f);
+        if (kingStep::pair()) mHitSlideSpeed = next;
+        else cLib_addCalc0(&mHitSlideSpeed, 1.0f, 7.0f);
         gabi::Local<be<s32>> land;
-        setSimpleLand(this, land);
+        if (!kingStep::begin()) setSimpleLand(this, land);
+        checkTgHit();
+    } else if (kingStep::begin()) {
         checkTgHit();
     } else if (mbTargetPlayer != 0 || mbTargetGanondorf != 0) {
         modeProc(PROC_INIT_e, MODE_ATTACK_WAIT);
@@ -277,8 +298,8 @@ void daPz_c::modeSideStep() {
     in.x = gabi::fmuls_ppc(step, (f32)dir);
     mDoMtx_YrotS(mDoMtx_stack_c::get(), angle);
     PSMTXMultVec(mDoMtx_stack_c::get(), &in, &out);
-    PSVECAdd(&current.pos, &out, &current.pos);
-    if (mObjAcch.ChkGroundHit()) {
+    pzTravel(this, out);
+    if (!kingStep::begin() && mObjAcch.ChkGroundHit()) {
         mWaistAngleY = 0;
         gabi::Local<be<s32>> land;
         setSimpleLand(this, land);
@@ -314,8 +335,8 @@ void daPz_c::modeBackStep() {
     in.z = -step;
     mDoMtx_YrotS(mDoMtx_stack_c::get(), angle);
     PSMTXMultVec(mDoMtx_stack_c::get(), &in, &out);
-    PSVECAdd(&current.pos, &out, &current.pos);
-    if (mObjAcch.ChkGroundHit()) {
+    pzTravel(this, out);
+    if (!kingStep::begin() && mObjAcch.ChkGroundHit()) {
         mWaistAngleZ = 0;
         gabi::Local<be<s32>> land;
         setSimpleLand(this, land);
@@ -331,18 +352,28 @@ static inline void fopAcM_monsSeStart(fopAc_ac_c* a, u32 id, u32 param) {
     pzMonsSeStart(id, &a->eyePos, fopAcM_GetID(a), param, reverb);
 }
 
+static inline void grappleDrop(daPz_c* a) {
+    s32 itemNo = dComIfGs_getLife() > 0xC ? 0 : 0x1E;
+    pzFopAcM_fastCreateItem(&a->current.pos, itemNo, a->current.roomNo, &a->shape_angle,
+                            nullptr, 0.f, 0.f, -6.f, -1, gabi::guest_fn((const void*)stealItem_CB));
+}
+
 /* 02455CFC */
 BOOL daPz_c::checkTgHit() {
 
     fopAc_ac_c* player = dComIfGp_getPlayer(0);
     mStts.Move();
-    if (pzCLib_calcTimer_u8(&mTgHitTimer) != 0)
+    if (kingStep::pair()) {
+        pzProtection.count(this, mTgHitTimer);
+        if (mTgHitTimer != 0) return FALSE;
+    } else if (pzCLib_calcTimer_u8(&mTgHitTimer) != 0)
         return FALSE;
     if (!mCyl.ChkTgHit())
         return FALSE;
     BOOL damage = TRUE;
     void* hitObj = mCyl.GetTgHitObj();
     mTgHitTimer = (u8)l_HIO.mHitCooldown;
+    if (kingStep::pair()) pzProtection.write(this, mTgHitTimer);
     if (hitObj == nullptr)
         return FALSE;
     u32 atType = reinterpret_cast<dCcD_GObjInf*>(hitObj)->mAtType;
@@ -405,11 +436,8 @@ BOOL daPz_c::checkTgHit() {
     if (!damage) {
         if (mHitType == 0xE) {
             fopAcM_monsSeStart(this, JA_SE_CV_ZL_GN_DAMAGE, 0);
-            u16 v = dComIfGs_getLife(); /* save info: player life */
-            s32 itemNo = v > 0xC ? 0 : 0x1E;
-            pzFopAcM_fastCreateItem(&current.pos, itemNo, current.roomNo, &shape_angle, nullptr,
-                                    0.0f, 0.0f, -6.0f, -1,
-                                    gabi::guest_fn((const void*)stealItem_CB));
+            if (kingStep::begin()) pzReward.start(this);
+            else grappleDrop(this);
             modeProc(PROC_INIT_e, MODE_DEFEND);
         }
         return TRUE;
@@ -443,7 +471,7 @@ BOOL daPz_c::checkTgHit() {
             mbTargetGanondorf = 1;
             mGanondorfTargetAttackCount = l_HIO.mGanondorfTargetAttacks;
         }
-        se = cM_rndF(100.0f) < 60.0f;
+        se = !kingStep::begin() && cM_rndF(100.0f) < 60.0f;
     } else {
         s32 n = mPlayerHitCount + 1;
         mbTargetGanondorf = 0;
@@ -455,7 +483,11 @@ BOOL daPz_c::checkTgHit() {
             mbTargetPlayer = 1;
             mPlayerTargetAttackCount = l_HIO.mPlayerTargetAttacks;
         }
-        se = cM_rndF(100.0f) < 30.0f;
+        se = !kingStep::begin() && cM_rndF(100.0f) < 30.0f;
+    }
+    if (kingStep::begin()) {
+        pzVoice.start(this);
+        voiceChance = mbLastHitFromPlayer ? 30.f : 60.f;
     }
     if (se)
         fopAcM_monsSeStart(this, JA_SE_CV_ZL_GN_DAMAGE, 0);
@@ -520,6 +552,11 @@ void daPz_c::modeAttackWait() {
     } else {
         lookAtPlayer(this);
     }
+    if (kingStep::begin()) {
+        selectLookTarget(this);
+        m_jnt.mbTrn = 1;
+        return;
+    }
     check = pzCLib_calcTimer(&mAttackWaitTimer) == 0;
     if (check && isNearForDodge(this)) {
         mPreviousMode = mMode;
@@ -547,6 +584,7 @@ void daPz_c::modeAttack() {
         lookAtPlayer(this);
     }
     selectLookTarget(this);
+    if (kingStep::begin()) return;
     s8 anm = mAnm;
     if (anm == ANM_BOW_READY || anm == ANM_BOW_HOLD) {
         if (pzCLib_calcTimer(&mDodgeTimer) == 0 && isNearForDodge(this)) {
@@ -636,11 +674,11 @@ void daPz_c::modeDown() {
     speedF = 0.0f;
     m_jnt.mbTrn = 0;
     mTargetSpeed = 0.0f;
-    if (anm == ANM_HIT && mpMorf->mCurMorf == 1.0f && mObjAcch.ChkGroundHit())
+    if (!kingStep::begin() && anm == ANM_HIT && mpMorf->mCurMorf == 1.0f && mObjAcch.ChkGroundHit())
         setAnm(ANM_DOWN, 0, 0xF);
     s32 frame;
     bool down;
-    if (pzCLib_calcTimer(&mModeTimer) == 0) {
+    if ((kingStep::begin() ? mModeTimer <= 1 : pzCLib_calcTimer(&mModeTimer) == 0)) {
         frame = gabi::ftoi(mpMorf->mFrameCtrl.mFrame);
         down = mAnm == ANM_DOWN;
     } else {
@@ -656,14 +694,15 @@ void daPz_c::modeDown() {
         in.z = 0.0f;
         mDoMtx_YrotS(mDoMtx_stack_c::get(), angle);
         PSMTXMultVec(mDoMtx_stack_c::get(), &in, &out);
-        PSVECAdd(&current.pos, &out, &current.pos);
-        if (mAnm == ANM_DOWN && mpMorf->isStop()) {
+        pzTravel(this, out);
+        if (!kingStep::begin() && mAnm == ANM_DOWN && mpMorf->isStop()) {
             gabi::Local<be<s32>> land;
             setSimpleLand(this, land);
         }
         frame = gabi::ftoi(mpMorf->mFrameCtrl.mFrame);
         down = mAnm == ANM_DOWN;
     }
+    if (kingStep::begin()) return;
     if (down) {
         f32 f = (f32)frame;
         f32 reg = REG12_F(10);
@@ -705,12 +744,12 @@ void daPz_c::modeDown() {
 void daPz_c::modeMove() {
 
     /* HIO debug buttons */
-    if (l_HIO.mbDebugSideStep != 0) {
+    if (!kingStep::begin() && l_HIO.mbDebugSideStep != 0) {
         l_HIO.mbDebugSideStep = 0;
         modeProc(PROC_INIT_e, MODE_SIDE_STEP);
         return;
     }
-    if (l_HIO.mDebugButtons[0] != 0) {
+    if (!kingStep::begin() && l_HIO.mDebugButtons[0] != 0) {
         l_HIO.mDebugButtons[0] = 0;
         modeProc(PROC_INIT_e, MODE_BACK_STEP);
         return;
@@ -721,7 +760,9 @@ void daPz_c::modeMove() {
         blocked = TRUE;
     if (mObjAcch.ChkWallHit())
         blocked = TRUE;
-    if (pzCLib_calcTimer(&mWallTurnTimer) == 0 && blocked) {
+    if (kingStep::begin() && blocked) pzWall.start(this);
+    if (kingStep::end() && pzWall.follows(this)) blocked = TRUE;
+    if (!kingStep::begin() && pzCLib_calcTimer(&mWallTurnTimer) == 0 && blocked) {
         mWallTurnTimer = 60;
         s32 dir = mCircleDir == 1 ? -1 : 1;
         mCircleDir = dir;
@@ -758,21 +799,34 @@ void daPz_c::modeMove() {
         f32 r = l_HIO.mCircleRadius[mBattlePhase];
         setPath = !(distLook < r + r) || mbEyesFollowGanondorf != 0;
     }
-    if (setPath) {
+    // The native path service adds mAngleSpeed before evaluating the
+    // wobbling circle. Split that integer addition, including odd steps.
+    const bool continued = kingStep::end() && pzCircle.follows(this);
+    if (setPath || continued) {
         mCircleSpeed = l_HIO.mCircleSpeed;
         mCircleCenter.z = mTargetPos.z;
         mCircleAngleSpeed = (s16)((REG12_S(0) + 0x150) * mCircleDir);
         mCircleCenter.y = mTargetPos.y;
         mCircleCenter.x = mTargetPos.x;
+        const s16 full = mCircleAngleSpeed;
+        if (kingStep::begin()) {
+            pzCircle.start(this);
+            mCircleAngleSpeed = full / 2;
+            pzRemainingAngle = full - mCircleAngleSpeed;
+        } else if (continued) {
+            mCircleAngleSpeed = pzRemainingAngle;
+        }
         pzDLib_setCirclePath(&mCircleCenter);
+        if (kingStep::pair()) mCircleAngleSpeed = full;
     }
-    if (pzCLib_calcTimer(&mAttackWaitTimer) == 0 && isNearForDodge(this)) {
+    if (!kingStep::begin() && pzCLib_calcTimer(&mAttackWaitTimer) == 0 && isNearForDodge(this)) {
         mPreviousMode = mMode;
         modeProc(PROC_INIT_e, MODE_BACK_STEP);
         return;
     }
     s16 target = cLib_targetAngleY(&current.pos, &mCirclePos);
     cLib_addCalcAngleS2(&shape_angle.y, target, 8, 0x400);
+    if (kingStep::begin()) return;
     setAnm(speedF < 0.5f ? 2 : 3, 0, 0xF);
     if (mBattlePhase == 2) {
         fopAc_ac_c* link = dComIfGp_getLinkPlayer();
@@ -838,13 +892,14 @@ void daPz_c::modeFollow() {
     f32 z = mFollowPos.z;
     mFollowPos.y = mFollowPos.y + 200.0f;
     mFollowPos.z = gabi::fmadds(dist2, cM_scos(a2), z);
-    if (pzCLib_calcTimer(&mAttackWaitTimer) == 0 && isNearForDodge(this)) {
+    if (!kingStep::begin() && pzCLib_calcTimer(&mAttackWaitTimer) == 0 && isNearForDodge(this)) {
         mPreviousMode = mMode;
         modeProc(PROC_INIT_e, MODE_BACK_STEP);
         return;
     }
     s16 target = cLib_targetAngleY(&current.pos, &mFollowPos);
     cLib_addCalcAngleS2(&shape_angle.y, target, 8, 0x400);
+    if (kingStep::begin()) return;
     setAnm(speedF < 0.5f ? 2 : 3, 0, 0xF);
     if (l_HIO.mDebugButtons[1] == 0 && pzCLib_calcTimer(&mModeTimer) == 0)
         modeProc(PROC_INIT_e, MODE_ATTACK_WAIT);
@@ -858,6 +913,13 @@ void daPz_c::modeProc(s32 i_proc, s32 i_mode) {
         mMode = i_mode;
         (this->*mode_tbl[i_mode].mInit)();
     } else if (i_proc == PROC_EXEC_e) {
+        if (kingStep::pair()) {
+            if (pzReward.follows(this)) grappleDrop(this);
+            if (pzVoice.follows(this) && cM_rndF(100.f) < voiceChance)
+                fopAcM_monsSeStart(this, JA_SE_CV_ZL_GN_DAMAGE, 0);
+            pzReward = pzVoice = {};
+        }
+        if (kingStep::begin() && (mMode == MODE_WAIT || mMode == MODE_TALK)) return;
         (this->*mode_tbl[mMode].mExecute)();
     }
 }

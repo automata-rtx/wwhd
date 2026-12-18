@@ -7,7 +7,10 @@
  * cking.rpx. "HD:" marks where WWHD's code differs from the GameCube source.
  */
 #include "d/actor/d_a_bdkobj.h"
+#include "d/actor/d_a_tower_hybrid.h"
 #include "d/actor/d_a_bdkobj_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule) */
+#include "d/actor/fork_surface.h"
+#include "d/actor/fork_surface_rate.h"
 
 const gc_tu_data gc_tu = {.safeString = 0x1000835C};
 
@@ -65,7 +68,14 @@ static void bdo_eff_s_dt(bdo_eff_s *, s32);
 
 /* 02072888 */
 static void ride_call_back(dBgW *param1, fopAc_ac_c *param2, fopAc_ac_c *param3) {
-    if (bdkobj_t60::cbSkip()) /* true60: the rider's earlier steps (only the tick30 step's call counts) */
+    if (!fork60::step()) return;
+    if (fork60::mode() == 1 && t60::steps() == 2) {
+        // The rider may run before the stair. A brief valid touch arms
+        // obj_s_sub's existing countdown, even if Link jumps off by close.
+        auto* stair = static_cast<bdkobj_class*>(param2);
+        if (!stair || stair->mType != 2 || !param1 || stair->pm_bgw.get() != param1 ||
+            !param1->ChkUsed() || (fopAcM_GetParam(stair) & 0xf) == 0xf) return;
+    } else if (bdkobj_t60::cbSkip())
         return;
     if (param3 == nullptr || fpcM_GetName(param3) != fpcNm_PLAYER_e) { /* HD: fopAcM_GetName null check */
         return;
@@ -118,6 +128,29 @@ static inline void eff_set_mtx(bdo_eff_s *i_eff, f32 y) {
 }
 
 /* inlined into daBdkobj_Execute */
+// Many bridge actors may be live. Match the second fragment step to
+// the owner and slot, including when a stair breaks on this close.
+static float fragmentStep(bdkobj_class* a,bdo_eff_s* e) {
+    if (!fork60::boss::paired()) return 1.f;
+    const u32 key=gabi::ea(e)+1, tag=fork60::hit_clock::stamp();
+    if (fork60::boss::middle()) {
+        wwhd_t60_latch_set(key,tag);
+        wwhd_t60_latch_set(key+1,a->mBsPcId);
+        return .5f;
+    }
+    return wwhd_t60_latch_pending(key,tag-1) &&
+        wwhd_t60_latch_pending(key+1,a->mBsPcId) ? .5f : 1.f;
+}
+static void fragmentSpin(bdo_eff_s* e,float dt) {
+    if (dt==1.f) {
+        csXyz_apl(&e->mAngle,&e->mAngleSpeed);
+        return;
+    }
+    auto turn=[](int v){return t60::tick30() ? v-v/2 : v/2;};
+    e->mAngle.x+=turn(e->mAngleSpeed.x);
+    e->mAngle.y+=turn(e->mAngleSpeed.y);
+    e->mAngle.z+=turn(e->mAngleSpeed.z);
+}
 static inline void top_hahen_move(bdkobj_class *i_this, bdo_eff_s *i_eff, dBgS_GndChk *gnd,
                                   dBgS_LinChk *lin) {
     gabi::Local<cXyz> local_14c;
@@ -126,6 +159,10 @@ static inline void top_hahen_move(bdkobj_class *i_this, bdo_eff_s *i_eff, dBgS_G
     BdkObj_groundCtor(gnd);
     BdkObj_lineCtor(lin);
 
+    const float dt=fragmentStep(i_this,i_eff);
+    const bool first=fork60::boss::middle();
+    const u32 bounce=gabi::ea(i_eff)+3;
+    bool scatter=dt<1 && !first && wwhd_t60_latch_pending(bounce,fork60::hit_clock::stamp()-1);
     f32 dVar8 = i_eff->mPushSpeed;
     i_eff->mPosOld.copy(i_eff->mPos);
     if (dVar8 > 0.1f) {
@@ -138,24 +175,26 @@ static inline void top_hahen_move(bdkobj_class *i_this, bdo_eff_s *i_eff, dBgS_G
         cMtx_YrotS(m, a);
         local_14c->x = 0.0f;
         local_14c->y = 0.0f;
-        local_14c->z = dVar8;
+        local_14c->z = dVar8*dt;
         MtxPosition(local_14c, cStack344);
         PSVECAdd(&i_eff->mPos, cStack344, &i_eff->mPos);
-        i_eff->mAngle.y = i_eff->mAngle.y + i_eff->mPushSpinY;
+        if (!first) i_eff->mAngle.y = i_eff->mAngle.y + i_eff->mPushSpinY;
     }
-    cLib_addCalc0(&i_eff->mPushSpeed, 1.0f, REG_F(0, 18) + 0.2f);
-    cMtx_YrotS(calc_mtx(), i_eff->mAngle.y);
+    if (!first) cLib_addCalc0(&i_eff->mPushSpeed, 1.0f, REG_F(0, 18) + 0.2f);
+    const s16 spin=first && i_eff->mPushSpeed>.1f ? i_eff->mPushSpinY : 0;
+    cMtx_YrotS(calc_mtx(), i_eff->mAngle.y+spin-(dt<1 && !first ? i_eff->mAngleSpeed.y/2 : 0));
 
     local_14c->x = 0.0f;
-    local_14c->y = i_eff->mSpeedY;
-    local_14c->z = i_eff->mSpeedF;
+    local_14c->y = dt==1 ? float(i_eff->mSpeedY) :
+        fork60::tower::travel(i_eff->mSpeedY,-5,dt);
+    local_14c->z = i_eff->mSpeedF*dt;
     MtxPosition(local_14c, cStack344);
     PSVECAdd(&i_eff->mPos, cStack344, &i_eff->mPos);
-    i_eff->mSpeedY = i_eff->mSpeedY - 5.0f;
+    i_eff->mSpeedY = i_eff->mSpeedY - 5.0f*dt;
 
     /* GetCCMoveP(): &mStts, never NULL */
-    i_eff->mPos.x = i_eff->mPos.x + i_eff->mStts.m_cc_move.x;
-    i_eff->mPos.z = i_eff->mPos.z + i_eff->mStts.m_cc_move.z;
+    i_eff->mPos.x+=i_eff->mStts.m_cc_move.x;
+    i_eff->mPos.z+=i_eff->mStts.m_cc_move.z;
 
     {
         f32 x = i_eff->mPos.x;
@@ -170,12 +209,11 @@ static inline void top_hahen_move(bdkobj_class *i_this, bdo_eff_s *i_eff, dBgS_G
         i_eff->mPos.y = fVar10;
         if (i_eff->mSpeedY < REG_F(8, 9) + -20.0f) {
             i_eff->mSpeedY = -(i_eff->mSpeedY * (REG_F(8, 10) + 0.3f));
-            s16 r = (s16)gabi::ftoi(cM_rndFX(5000.0f)); /* HD: 5000 (GameCube 8000) */
-            i_eff->mAngle.y = i_eff->mAngle.y + r;
-            i_eff->mSpinRate = cM_rndFX(100.0f); /* HD: 100 (GameCube 200) */
+            if (first) wwhd_t60_latch_set(bounce,fork60::hit_clock::stamp());
+            else scatter=true;
         } else {
             i_eff->mSpeedY = 0.0f;
-            cLib_addCalc0(&i_eff->mSpeedF, 1.0f, REG_F(10, 7) + 2.0f); /* HD: 2.0 (GameCube 0.75) */
+            if (!first) cLib_addCalc0(&i_eff->mSpeedF, 1.0f, REG_F(10, 7) + 2.0f); /* HD: 2.0 (GameCube 0.75) */
             i_eff->mAngleSpeed.z = 0;
             f32 v = i_eff->mSpeedF;
             s16 sx = (s16)gabi::ftoi(v * (REG_F(10, 8) + 300.0f));
@@ -213,12 +251,21 @@ static inline void top_hahen_move(bdkobj_class *i_this, bdo_eff_s *i_eff, dBgS_G
             i_eff->mSpeedF = 0.0f;
         }
     }
-    csXyz_apl(&i_eff->mAngle, &i_eff->mAngleSpeed);
+    if (scatter) {
+        i_eff->mAngle.y+=(s16)gabi::ftoi(cM_rndFX(5000.f));
+        i_eff->mSpinRate=cM_rndFX(100.f);
+    }
+    fragmentSpin(i_eff,dt);
     eff_set_mtx(i_eff, i_eff->mPos.y);
 
     i_eff->mSph.SetC(&i_eff->mPos);
     i_eff->mSph.SetR((REG_F(8, 15) + 85.0f) * i_eff->mScale);
-    dComIfG_Ccsp_Set(&i_eff->mSph);
+    if (first) {
+        if (!fork60::tower::pending(i_eff->mSph)) dComIfG_Ccsp_Set(&i_eff->mSph);
+        BdkObj_destroyChecks(lin,gnd);
+        return;
+    }
+    if (!fork60::boss::paired()) dComIfG_Ccsp_Set(&i_eff->mSph);
     if (i_eff->mSph.ChkTgHit() && i_eff->mPushSpeed < 1.0f) {
         gabi::Local<BdkObjAttackInfo> hit_atInfo;
         hit_atInfo->mpObj = static_cast<dCcD_GObjInf *>(i_eff->mSph.GetTgHitObj());
@@ -252,6 +299,8 @@ static inline void top_hahen_move(bdkobj_class *i_this, bdo_eff_s *i_eff, dBgS_G
         }
     }
 
+    if (fork60::boss::paired() && i_eff->mState && i_eff->mPos.y>=8500.f)
+        dComIfG_Ccsp_Set(&i_eff->mSph);
     if (i_eff->mPos.y < 8500.0f) {
         i_eff->mState = 0;
     }
@@ -267,17 +316,22 @@ static inline void kaidan_hahen_move(bdkobj_class *i_this, bdo_eff_s *i_eff, dBg
     gabi::Local<cXyz> out;
 
     BdkObj_specialGroundCtor(gnd);
-    csXyz_apl(&i_eff->mAngle, &i_eff->mAngleSpeed);
+    const float dt=fragmentStep(i_this,i_eff);
+    const bool first=fork60::boss::middle();
+    fragmentSpin(i_eff,dt);
+    const float drag=REG_F(18,3)+.985f;
+    const float ratio=dt==1 ? drag : __builtin_sqrtf(drag);
+    const float distance=dt==1 ? 1.f : 1.f/(1.f+ratio);
 
     {
         f32 vy = i_eff->mSpeedY;
-        f32 y = i_eff->mPos.y + vy;
-        f32 x = i_eff->mPos.x + i_eff->mHorizontalSpeedX;
+        f32 y = i_eff->mPos.y + (dt==1 ? vy : fork60::tower::travel(vy,-3,dt));
+        f32 x = i_eff->mPos.x + i_eff->mHorizontalSpeedX*distance;
         u32 ox = BdkObj_word(i_eff->mPos.x);
         i_eff->mPos.y = y;
         u32 ny = BdkObj_word(i_eff->mPos.y);
-        i_eff->mSpeedY = vy - 3.0f;
-        f32 z = i_eff->mPos.z + i_eff->mHorizontalSpeedZ;
+        i_eff->mSpeedY = vy - 3.0f*dt;
+        f32 z = i_eff->mPos.z + i_eff->mHorizontalSpeedZ*distance;
         i_eff->mPos.x = x;
         u32 oz = BdkObj_word(i_eff->mPos.z);
         i_eff->mPos.z = z;
@@ -285,9 +339,9 @@ static inline void kaidan_hahen_move(bdkobj_class *i_this, bdo_eff_s *i_eff, dBg
         BdkObj_word(i_eff->mPosOld.y) = ny;
         BdkObj_word(i_eff->mPosOld.z) = oz;
         f32 vx = i_eff->mHorizontalSpeedX;
-        i_eff->mHorizontalSpeedX = vx * (REG_F(18, 3) + 0.985f);
+        i_eff->mHorizontalSpeedX = vx * ratio;
         f32 vz = i_eff->mHorizontalSpeedZ;
-        i_eff->mHorizontalSpeedZ = vz * (REG_F(18, 3) + 0.985f);
+        i_eff->mHorizontalSpeedZ = vz * ratio;
     }
 
     BdkObj_lineCtor(lin);
@@ -328,18 +382,18 @@ static inline void kaidan_hahen_move(bdkobj_class *i_this, bdo_eff_s *i_eff, dBg
         if (!(i_eff->mPos.y > fVal1)) {
             i_eff->mPos.y = fVal1;
             i_eff->mSpeedY = 0.0f;
-            cLib_addCalcAngleS2(&i_eff->mAngleSpeed.y, REG_S(18, 0), 1, 10); /* HD: a debug-register target */
-            cLib_addCalcAngleS2(&i_eff->mAngleSpeed.z, 0, 1, 10);
+            if (!first) cLib_addCalcAngleS2(&i_eff->mAngleSpeed.y, REG_S(18, 0), 1, 10); /* HD: a debug-register target */
+            if (!first) cLib_addCalcAngleS2(&i_eff->mAngleSpeed.z, 0, 1, 10);
             f32 k = (i_eff->mScale - 0.7f) * 2000.0f;
             s16 s1 = (s16)gabi::ftoi(1500.0f - k);
             f32 sin1 = cM_ssin((u16)(i_eff->mFrameCounter * s1));
             s16 s2 = (s16)gabi::ftoi(1800.0f - k);
             s16 target = (s16)gabi::ftoi(sin1 * (REG_F(10, 11) + 800.0f));
-            cLib_addCalcAngleS2(&i_eff->mAngle.x, target, 10, 400);
+            if (!first) cLib_addCalcAngleS2(&i_eff->mAngle.x, target, 10, 400);
             f32 sin2 = cM_ssin((u16)(i_eff->mFrameCounter * s2));
             fVal2 = (sin2 * (REG_F(10, 10) + 5.0f)) * i_eff->mScale;
         }
-    } else {
+    } else if (!first) {
         i_eff->mState = 0;
     }
 
@@ -356,7 +410,8 @@ static inline void tower_kaidan_move(bdkobj_class *i_this) {
             i_this->health = h - 1;
         }
         if ((prm & 0xf) == 0xf) {
-            cBgS_Release(dComIfG_Bgsp(), i_this->pm_bgw);
+            if (i_this->pm_bgw->ChkUsed()) // a Hybrid midpoint may have released it
+                cBgS_Release(dComIfG_Bgsp(), i_this->pm_bgw);
             i_this->pm_bgw = nullptr;
             i_this->model = 0;
             i_this->mBreakTimer = 100;
@@ -422,8 +477,61 @@ static inline void set_actor_mtx(bdkobj_class *i_this) {
     J3DModel_setBaseTRMtx(actor_model(i_this), m);
 }
 
+static inline void stairMatrix(bdkobj_class* stair) {
+    set_actor_mtx(stair);
+    if (stair->pm_bgw != nullptr) {
+        PSMTXCopy(calc_mtx(), &stair->mMtx);
+        dBgW_Move(stair->pm_bgw);
+    }
+}
+
 /* 020729A8 */
 static BOOL daBdkobj_Execute(bdkobj_class *i_this) {
+    if (!fork60::step()) return TRUE;
+    // FORK: only S_TOWER_BRIDGE has a background mesh. The boss can
+    // signal its collapse after this actor's closing turn. Remove support
+    // on the next sample, leaving model, debris and RNG to the usual tick.
+    const bool breaking = i_this->mType == 2 && (fopAcM_GetParam(i_this) & 0xf) == 0xf;
+    fork60::surface::Step physical{i_this, fork60::mode() == 1 && i_this->mType == 2 &&
+        i_this->model != 0 && i_this->pm_bgw != nullptr && i_this->pm_bgw->ChkUsed(),
+        breaking ? fork60::surface::Change::Registration : fork60::surface::Change::Transform};
+    const bool live = physical.split && !breaking;
+    fork60::surface_rate::publish(gabi::ea(i_this), live);
+    if (physical.midpoint()) {
+        if (live) stairMatrix(i_this);
+        else cBgS_Release(dComIfG_Bgsp(), i_this->pm_bgw);
+        return TRUE;
+    }
+    // A bridge supporting mixed-rate riders still needs its whole-frame
+    // registration until detached. Its fragments have their own clock.
+    if (fork60::boss::middle() && (i_this->mType!=2 || !i_this->model)) {
+        if (i_this->mType!=2 && i_this->model && !i_this->mCyl.ChkTgHit()) {
+            i_this->mCyl.SetC(&i_this->current.pos);
+            if (i_this->mType == 0) {
+                i_this->mCyl.SetH(REG_F(6, 0) + 100.0f);
+                i_this->mCyl.SetR(REG_F(6, 1) + 100.0f);
+            } else if (i_this->mType == 1) {
+                i_this->mCyl.SetH(REG_F(6, 2) + 900.0f);
+                i_this->mCyl.SetR(REG_F(6, 3) + 100.0f);
+            }
+
+            dComIfG_Ccsp_Set(&i_this->mCyl);
+        }
+        /* hahen_move */
+        for (s32 i = 0; i < 3; i++) {
+            bdo_eff_s *fragment = &i_this->mEffs[i];
+            if (fragment->mState != 0) {
+                gabi::Local<dBgS_GndChk> gnd;
+                gabi::Local<dBgS_LinChk> lin;
+                if (fragment->mState == 1) {
+                    top_hahen_move(i_this, fragment, gnd.get(), lin.get());
+                } else {
+                    kaidan_hahen_move(i_this, fragment, gnd.get(), lin.get());
+                }
+            }
+        }
+        return TRUE;
+    }
     /* true60: the whole frame on the tick30 step (the whole-frame form rule; end at every return) */
     t60w::Guard<bdkobj_class> t60g(i_this, bdkobj_t60::ops());
     if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
@@ -441,13 +549,7 @@ static BOOL daBdkobj_Execute(bdkobj_class *i_this) {
     }
 
     if (i_this->mType == 2) {
-        if (i_this->model != 0) {
-            set_actor_mtx(i_this);
-            if (i_this->pm_bgw != nullptr) {
-                PSMTXCopy(calc_mtx(), &i_this->mMtx);
-                dBgW_Move(i_this->pm_bgw);
-            }
-        }
+        if (i_this->model != 0) stairMatrix(i_this);
     } else {
         if (i_this->model != 0) {
             i_this->mCyl.SetC(&i_this->current.pos);
@@ -562,9 +664,10 @@ static BOOL daBdkobj_IsDelete(bdkobj_class *) { return TRUE; }
 // HD: dComIfG_resDelete (GameCube resDeleteDemo)
 /* 020742C4 */
 static BOOL daBdkobj_Delete(bdkobj_class *i_this) {
+    fork60::surface_rate::publish(gabi::ea(i_this), false);
     dComIfG_resDelete(&i_this->mPhase, l_deleteArcName.mText /* "Bdkobj" */);
     i_this->mSmokeCb.remove(); /* mSmokeCb.remove() (virtual) */
-    if (i_this->pm_bgw != nullptr) {
+    if (i_this->pm_bgw != nullptr && i_this->pm_bgw->ChkUsed()) {
         dBgS *bgs = dComIfG_Bgsp();
         cBgS_Release(bgs, i_this->pm_bgw);
     }
@@ -589,6 +692,12 @@ static BOOL useHeapInit(fopAc_ac_c *a_this) {
             JUT_ASSERT_fail(l_assertFile.mText, 0x394, l_assertExpression.mText);
         cBgD_t *dzb =
             (cBgD_t *)dComIfG_getObjectRes(l_heapArcName.mText, dRes_INDEX_BDKOBJ_DZB_S_TOWER_BRIDGE_e);
+        // Seed both collision transforms at the placement. A rider can
+        // query the registered stair before its first execute.
+        if (fork60::mode() == 1 && t60::steps() == 2) {
+            set_actor_mtx(i_this);
+            PSMTXCopy(calc_mtx(), &i_this->mMtx);
+        }
         if (cBgW_Set(i_this->pm_bgw, dzb, cBgW_MOVE_BG_e, &i_this->mMtx)) {
             return FALSE;
         }
@@ -656,7 +765,9 @@ static cPhs_State daBdkobj_Create(fopAc_ac_c *a_this) {
     i_this->cullMtx = gabi::ea(J3DModel_getBaseTRMtx(actor_model(i_this))); /* fopAcM_SetMtx */
 
     if (i_this->mType == 2) {
+        fork60::surface_rate::publish(gabi::ea(i_this), true);
         if (dBgS_Regist(dComIfG_Bgsp(), i_this->pm_bgw, i_this)) {
+            fork60::surface_rate::publish(gabi::ea(i_this), false);
             return cPhs_ERROR_e;
         } else {
             return cPhs_COMPLEATE_e;

@@ -22,6 +22,7 @@ struct Blade {
             if (!obj || !obj->mStts.get()) continue;
             const unsigned actor = gabi::ea(obj->mStts->mp_actor.get());
             if (!actor || gabi::load<short>(actor+0xe) != 0xa8) continue;
+            if (blade::hammer(gabi::load<unsigned short>(actor+0x69b0))) continue;
             const unsigned slot = actor + cps, offset = gabi::ea(obj) - slot;
             if (offset > 2*stride || offset % stride || !wwhd_t60_latch_pending(slot+1, now)) continue;
             const unsigned id = gabi::load<unsigned>(actor+4);

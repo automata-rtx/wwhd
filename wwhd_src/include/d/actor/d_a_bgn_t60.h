@@ -1,3 +1,4 @@
+// Legacy True only for the whole-frame description below. Hybrid executes both physical halves.
 /* d_a_bgn_t60.h (WWHD, true 60 build, 2026-11-19): Puppet Ganon, phase 1 and the fight's
  * controller (d_a_bgn*.cpp, bgn_class) on a general step length (dt = 1/N). Decomp build only.
  * Separate file: the actor's sources keep thin calls.

@@ -3108,6 +3108,7 @@ BOOL daShip_c::procSteerMove() {
     if (checkNextMode(MODE_STEER_MOVE_e)) {
         return TRUE;
     }
+    auto normalWind = [&] { (void)PORT_SHIP(0x0247E988, this, 0.0f); };
     auto* helm = sailing::begin(this);
     if (helm) {
         sailing::tiller(this, *helm, (s16)gabi::ftoi(-((8192.0f * mStickMVal) * cM_ssin(mStickMAng))));
@@ -3115,9 +3116,12 @@ BOOL daShip_c::procSteerMove() {
             sailing::finishLaunch(this, *helm);
             // Only the unfinished launch turn can change the commanded
             // sector in flight. Don't replay the sail raise or speed chase.
-            if (mSwiftSailActive && sailing::windSector(helm->yaw0) != sailing::windSector(helm->yaw) &&
-                shipTail::swiftSailEnabled(dComIfGp_ea())) {
-                dKyw_tact_wind_set(0, sailing::windSector(helm->yaw));
+            if (sailing::windSector(helm->yaw0) != sailing::windSector(helm->yaw)) {
+                const bool swift = shipTail::swiftSailEnabled(dComIfGp_ea()) != 0;
+                if (mSwiftSailActive && swift)
+                    dKyw_tact_wind_set(0, sailing::windSector(helm->yaw));
+                else if (!mSwiftSailActive && !swift)
+                    normalWind(); // the port owns the Automatic wind switch
             }
         }
     } else ship60_tillerChase(s_ship60SteerTiller, this, [&] { /* true60 (frame form): once a frame */
@@ -3154,7 +3158,7 @@ BOOL daShip_c::procSteerMove() {
             windVec = dKyw_get_wind_vec();
             windStrength = *dKyw_get_wind_power();
         } else {
-            (void)PORT_SHIP(0x0247E988, this, 0.0f);
+            normalWind();
             maxSpeed = 55.0f;
             if (mSwiftSailActive == 1) {
                 mSwiftSailActive = 0;

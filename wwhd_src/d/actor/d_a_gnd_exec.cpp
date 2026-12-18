@@ -7,6 +7,7 @@
  * stubs: written from the WWHD code (cking.rpx) and verified against it.
  */
 #include "d/actor/d_a_gnd_exec.h"
+#include "d/actor/d_a_gnd_step.h"
 #include "d/actor/d_a_gnd_t60.h" /* true60: the whole form (the whole-frame form rule, d/t60_objw.h) */
 
 // HD: data owned by the Ganondorf translation unit; mapped without host copies.
@@ -158,8 +159,10 @@ static inline void gnd_weponSphUpdate(gnd_class* i_this, J3DModel* model, fopAc_
             sph->mObjAt.mSPrm = at_sprm & ~1u;
         }
     }
-    execFields(i_this)->mSwordAttack[i] = 0;
-    execFields(i_this)->mSwordRadius[i] = REGF(13) + 150.0f;
+    if (!kingStep::begin()) {
+        execFields(i_this)->mSwordAttack[i] = 0;
+        execFields(i_this)->mSwordRadius[i] = REGF(13) + 150.0f;
+    }
     dComIfG_Ccsp_Set(sph);
 }
 
@@ -668,12 +671,41 @@ static inline void demo_camera(gnd_class* i_this) {
     }
 }
 
+static kingStep::Owner gndActive{};
+static kingStep::Timer damageClock{}, hitClock{}, reactionClock{};
+static kingStep::Owner reactionTime{};
+
 // HD: preserve the independently pooled archive-name copy used by the inlined camera.
 /* 02154EE0 */
 BOOL daGnd_Execute(gnd_class* i_this) {
-    t60w::Guard<gnd_class> t60g(i_this, t60objw::Logic<gnd_class>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
-    if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
-        return TRUE;
+    auto& active = gndActive;
+    const bool paired = kingStep::physical();
+    const bool physical = paired && (!t60::tick30() || active.adjacent(i_this));
+    // A first appearance on the closing pass uses the native full turn.
+    // No continuation survives a skipped execute, demo, freeze or reset.
+    const bool gndInterrupted = active.actor == gabi::ea(i_this) && active.id == i_this->mBsPcId;
+    const bool abandoned = gndInterrupted && !physical;
+    active = {};
+    const bool opening = physical && !t60::tick30();
+    std::optional<t60w::Guard<gnd_class>> whole;
+    if (!physical) {
+        whole.emplace(i_this, t60objw::Logic<gnd_class>::kOps);
+        if (whole->skip) return TRUE;
+    }
+    // Demo data owns the transform; never advance JStudio on the extra pass.
+    if (opening && i_this->demoActorID) return TRUE;
+    auto& fields = *execFields(i_this);
+    const bool command = !physical || opening;
+    if (abandoned || (opening && gndInterrupted)) {
+        // A missing close must not leak the unfinished swing to creation,
+        // re-entry or another actor in the same slot.
+        fields.mGuardAttackType = 0;
+        fields.mSwordAttack[0] = fields.mSwordAttack[1] = 0;
+    }
+    if (physical && command) {
+        fields.mSwordAttack[0] = 0;
+        fields.mSwordAttack[1] = 0;
+    }
     fopAc_ac_c* player0 = dComIfGp_getPlayer(0);
     if (execFields(i_this)->mBgmParam == 0)
         execFields(i_this)->mAction = 0x14;
@@ -766,7 +798,7 @@ BOOL daGnd_Execute(gnd_class* i_this) {
     }
 
     /* the water surface (attribute 0x13): ripples */
-    if (checkGround(i_this, 0.0f)) {
+    if (!opening && checkGround(i_this, 0.0f)) {
         if ((i_this->mAcch.m_flags & 0x20) &&
             gnd_GetAttributeCode(dComIfG_Bgsp(),
                                  static_cast<cBgS_PolyInfo*>(&i_this->mAcch.m_gnd)) == 0x13 &&
@@ -785,7 +817,7 @@ BOOL daGnd_Execute(gnd_class* i_this) {
                 execFields(i_this)->mRippleHeight = 0.0f;
             }
         }
-    } else {
+    } else if (!opening) {
         dPa_rippleEcallBack_end((dPa_rippleEcallBack*)i_this->mRipple);
     }
     if (gabi::ea(l_zelda.get()) == 0) {
@@ -796,38 +828,75 @@ BOOL daGnd_Execute(gnd_class* i_this) {
         u8 st = (u8)i_this->stealItemBitNo;
         if (hioC != 0)
             execFields(i_this)->mBattlePhase = hioC - 1;
-        if (st == 0x23) {
+        if (!opening && st == 0x23) {
             i_this->stealItemBitNo = 0x24;
             gnd_changeBgmStatus(2);
         }
         u8 b3 = (u8)((u32)i_this->mParameters & 0xFF);
         s16 cnt = execFields(i_this)->mCounter;
         if (b3 == 0x23) {
-            i_this->mParameters = 0;
+            // FORK: ShieldReflect can reach us on either step. Stop the
+            // old swing before it publishes another attack. Keep the
+            // request live until the script consumes it exactly once.
             execFields(i_this)->mAction = 0x15;
-            execFields(i_this)->mCameraCut = 0x14;
+            if (physical) {
+                fields.mSwordAttack[0] = fields.mSwordAttack[1] = 0;
+                fields.mGuardAttackType = 0;
+            }
+            if (!opening) {
+                i_this->mParameters = 0;
+                execFields(i_this)->mCameraCut = 0x14;
+            }
         }
-        execFields(i_this)->mCounter = cnt + 1;
-        for (int k = 0; k < 5; k++) {
+        if (!opening) execFields(i_this)->mCounter = cnt + 1;
+        const bool reaction = physical && reactionTime.follows(i_this) &&
+                              reactionClock.value == fields.mTimers[0] &&
+                              (fields.mAction == 11 || fields.mAction == 10);
+        if (reaction) {
+            reactionClock.count(i_this, fields.mTimers[0]);
+            reactionTime.start(i_this);
+        } else reactionTime = {};
+        for (int k = reaction ? 1 : 0; command && k < 5; k++) {
             s16 v = execFields(i_this)->mTimers[k];
             if (v != 0)
                 execFields(i_this)->mTimers[k] = v - 1;
         }
         be<s16>* timers[4] = {&execFields(i_this)->mDamageTimer, &execFields(i_this)->mHitTimer,
                               &execFields(i_this)->mAttackTimer, &execFields(i_this)->mEffectTimer};
-        for (int k = 0; k < 4; k++) {
+        if (physical) {
+            damageClock.count(i_this, fields.mDamageTimer);
+            hitClock.count(i_this, fields.mHitTimer);
+        }
+        for (int k = physical ? 2 : 0; !opening && k < 4; k++) {
             s16 v = *timers[k];
             if (v != 0)
                 *timers[k] = v - 1;
         }
     }
     if ((u8)l_execHIO.mFreeze == 0) {
-        gndExec_move(i_this);
+        if (opening) active.start(i_this);
+        if (physical) {
+            const s16 damage = fields.mDamageTimer, hit = fields.mHitTimer;
+            const s16 action = fields.mAction, duration = fields.mTimers[0];
+            {
+                auto native = kingStep::Command{};
+                gndExec_move(i_this);
+            }
+            if ((fields.mAction == 11 || fields.mAction == 10) &&
+                (fields.mAction != action || duration != fields.mTimers[0])) {
+                reactionClock.write(i_this, fields.mTimers[0]);
+                reactionTime.start(i_this);
+            }
+            if (fields.mDamageTimer != damage) damageClock.write(i_this, fields.mDamageTimer);
+            if (fields.mHitTimer != hit) hitClock.write(i_this, fields.mHitTimer);
+        } else {
+            gndExec_move(i_this);
+        }
         i_this->mAcch.CrrPos(dComIfG_Bgsp());
         settingTevStruct(dKy_getEnvlight(), 2, &i_this->current.pos,
                          &execFields(i_this)->mBattleTevStr);
         i_this->mpMorf->play(&i_this->eyePos, 0, 0);
-        if (gnd_isStop(i_this->mpMorf))
+        if (!opening && gnd_isStop(i_this->mpMorf))
             attack_eff_remove(i_this);
         mDoExt_baseAnm_play(i_this->mpBrk);
         mDoExt_baseAnm_play(i_this->mpBtk);
@@ -878,6 +947,17 @@ BOOL daGnd_Execute(gnd_class* i_this) {
         i_this->eyePos.y = eyY;
         i_this->attention_info.position.y = ay;
     }
+    // A frozen action or the finish script has no hit reader. Leave the
+    // last results alone until a consuming turn, without publishing attacks.
+    if (paired && (l_execHIO.mFreeze || fields.mAction == 0x1E)) {
+        i_this->mBtAttackType = 0;
+        if (!opening) {
+            demo_camera(i_this);
+            ke_move(i_this);
+            body_flash(i_this);
+        }
+        return TRUE;
+    }
     i_this->mCyl.SetC(&i_this->current.pos);
     i_this->mCyl.SetR(80.0f);
     i_this->mCyl.SetH(220.0f);
@@ -900,7 +980,7 @@ BOOL daGnd_Execute(gnd_class* i_this) {
         s8 t = execFields(i_this)->mInvulnerabilityTimer;
         if (t != 0) {
             i_this->mHeadSph.mObjTg.mSPrm = i_this->mHeadSph.mObjTg.mSPrm & ~1u;
-            execFields(i_this)->mInvulnerabilityTimer = t - 1;
+            if (!opening) execFields(i_this)->mInvulnerabilityTimer = t - 1;
             i_this->mCyl.mObjTg.mSPrm = i_this->mCyl.mObjTg.mSPrm & ~1u;
         } else {
             i_this->mCyl.mObjTg.mSPrm = i_this->mCyl.mObjTg.mSPrm | 1;
@@ -915,12 +995,12 @@ BOOL daGnd_Execute(gnd_class* i_this) {
     {
         s8 a = execFields(i_this)->mGuardTimer;
         if (a != 0) {
-            execFields(i_this)->mGuardTimer = a - 1;
+            if (!opening) execFields(i_this)->mGuardTimer = a - 1;
             execFields(i_this)->mGuardAttackType = 1;
         }
         s8 b = execFields(i_this)->mGuardTimerAlt;
         if (b != 0) {
-            execFields(i_this)->mGuardTimerAlt = b - 1;
+            if (!opening) execFields(i_this)->mGuardTimerAlt = b - 1;
             execFields(i_this)->mGuardAttackType = 2;
         }
         i_this->mBtNowFrame = 15.0f;
@@ -930,6 +1010,7 @@ BOOL daGnd_Execute(gnd_class* i_this) {
         i_this->mBtMaxDis = 10000.0f;
         i_this->mBtAttackType = type;
         i_this->mBtMaxDis = REG0_F(4) + 600.0f;
+        if (opening) return TRUE;
         execFields(i_this)->mGuardAttackType = 0;
         if ((u8)l_execHIO.mStartZeldaDemo != 0) {
             l_execHIO.mStartZeldaDemo = 0;

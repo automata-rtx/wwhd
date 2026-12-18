@@ -3,6 +3,7 @@
  * HD: animation/resource ABI, callback cleanup and compiler-generated initialization differ.
  */
 #include "d/actor/d_a_daiocta_eye.h"
+#include "d/actor/d_a_mini_hybrid.h"
 #include "d/actor/d_a_daiocta_eye_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule addendum) */
 #include "gc_api/JSystem/JUTAssert.h"
 #include "gc_api/d/d_com_inf_game.h"
@@ -300,6 +301,39 @@ void daDaiocta_Eye_c::modeProcCall() {
 }
 /* 0211DCAC */
 BOOL daDaiocta_Eye_c::_execute() {
+    if (!fork60::step()) return 0;
+    // FORK: the body writes current.pos from its animated eye socket.
+    // Consume the preceding result before exposing that socket again.
+    struct EyeStep { bool reacted; };
+    EyeStep sample{};
+    if (hybridMini::middle()) {
+        if (!mbAppear) return 0;
+        if (mbIsDead) mSph.mObjTg.mSPrm = mSph.mObjTg.mSPrm & ~1u;
+        mBrkAnm.play();
+        mBtkAnm.play();
+        if (mMode == MODE_WAIT) {
+            checkTgHit();
+            sample.reacted = mMode != MODE_WAIT;
+        }
+        hybridMini::pair(this, sample, true);
+        setMtx();
+        eyePos.copy(current.pos);
+        attention_info.position.copy(current.pos);
+        attention_info.position.y += 100.f;
+        const s16 scale = s16(l_HIO.mEyeRotScale + 1);
+        eyeAddAngle(&mCurEyeRot.x, mEyeRotTargetX, scale, l_HIO.mEyeRotStep);
+        eyeAddAngle(&mCurEyeRot.y, mEyeRotTargetY, scale, l_HIO.mEyeRotStep);
+        eyeAddAngle(&mCurEyeRot.z, mEyeRotTargetZ, scale, l_HIO.mEyeRotStep);
+        // Damage and death modes have no target reader. Keep their native
+        // registration and bomb callback, never accept a second fast hit.
+        if (mMode == MODE_WAIT && !mbIsDead) {
+            eyeSetSphereRadius(&mSph.mSph, l_HIO.mSphRadius);
+            eyeSetSphereCenter(&mSph.mSph, &current.pos);
+            eyeSetCollision(&reinterpret_cast<dComIfG_inf_c*>(dComIfGp_get())->play.mCcS, &mSph);
+        }
+        return 0;
+    }
+    const bool half = hybridMini::pair(this, sample);
     /* true60: the whole frame on the tick30 step (end at every return) */
     t60w::Guard<daDaiocta_Eye_c> t60g(this, daiocta_eye_t60::ops());
     if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
@@ -315,11 +349,16 @@ BOOL daDaiocta_Eye_c::_execute() {
     mEyeRndRotMaxX = l_HIO.mEyeRndRotMaxX;
     mEyeRndRotMaxY = l_HIO.mEyeRndRotMaxY;
     mEyeRndRotMaxZ = l_HIO.mEyeRndRotMaxZ;
+    const float dt = t60::dt();
+    if (half) t60_set_dt(.5f);
     mBrkAnm.play();
     mBtkAnm.play();
-    mbIsDamaged = 0;
-    mbIsDamagedBomb = 0;
-    modeProcCall();
+    if (half) t60_set_dt(dt);
+    if (!hybridMini::paired()) {
+        mbIsDamaged = 0;
+        mbIsDamagedBomb = 0;
+    }
+    if (!half || !sample.reacted) modeProcCall();
     setMtx();
     // HD: attention copies use floats; eyePos uses integer words. Keep their interleaving.
     f32 y = current.pos.y, z = current.pos.z;
@@ -335,12 +374,14 @@ BOOL daDaiocta_Eye_c::_execute() {
     attention_info.position.x = x;
     attention_info.position.y = above;
     eye->y = ybits;
+    if (half) t60_set_dt(.5f);
     eyeAddAngle(&mCurEyeRot.x, mEyeRotTargetX, static_cast<s16>(l_HIO.mEyeRotScale + 1),
                 l_HIO.mEyeRotStep);
     eyeAddAngle(&mCurEyeRot.y, mEyeRotTargetY, static_cast<s16>(l_HIO.mEyeRotScale + 1),
                 l_HIO.mEyeRotStep);
     eyeAddAngle(&mCurEyeRot.z, mEyeRotTargetZ, static_cast<s16>(l_HIO.mEyeRotScale + 1),
                 l_HIO.mEyeRotStep);
+    if (half) t60_set_dt(dt);
     eyeSetSphereRadius(&mSph.mSph, l_HIO.mSphRadius);
     eyeSetSphereCenter(&mSph.mSph, &current.pos);
     auto* play = reinterpret_cast<dComIfG_inf_c*>(dComIfGp_get());

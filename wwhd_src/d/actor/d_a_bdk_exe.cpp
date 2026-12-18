@@ -8,6 +8,7 @@
  * cking.rpx. "HD:" marks where WWHD's code differs from the GameCube source.
  */
 #include "d/actor/d_a_bdk_exe.h"
+#include "d/actor/d_a_tower_hybrid.h"
 #include "d/actor/d_a_bdk_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule) */
 
 using gabi::fadds_ppc;
@@ -17,13 +18,118 @@ using gabi::fsubs_ppc;
 /* ---- local bindings (SHARED-CANDIDATE) ---- */
 
 static inline void ccs_Set_bdk(void *obj) { cCcS_Set(dComIfG_Ccsp(), obj); }
+// Damage and hit animation are immediate. Commit the event bit, tower
+// knockdown, mask stage and end script once, after the closing action.
+enum class BdkOutcome { None, Tower, Mask, Death };
+static bool bdkTransition(bdk_class* a) {
+    // The fourth strike leaves stage 3 visible until the demo is accepted.
+    return a->mAction==ACTION_START || a->mAction==ACTION_END ||
+           a->mAction==0x6e /* ACTION_AFTER_FIGHT */ || a->mAction==ACTION_T_DOWN ||
+           (a->mAction==ACTION_KAMEN_DEMO && a->mMaskBreakStage<4);
+}
+
+// An accepted hit outlives the pose and movement samples. Helmaroc is
+// unique. Retire his result on replacement or a reset of the fight.
+struct BdkCommit {
+    BdkOutcome result;
+    unsigned address,id;
+    int stage,tower;
+    void accept(bdk_class* a,BdkOutcome value) {
+        result=value;
+        address=gabi::ea(a);
+        id=a->mBsPcId;
+        stage=a->mMaskBreakStage;
+        tower=a->mTowerBattle;
+    }
+    void validate(bdk_class* a) {
+        if (result==BdkOutcome::None) return;
+        if (address!=gabi::ea(a) || id!=unsigned(a->mBsPcId) ||
+            stage!=a->mMaskBreakStage || tower!=a->mTowerBattle ||
+            (result==BdkOutcome::Death)!=(a->health<=0) || bdkTransition(a))
+            result=BdkOutcome::None;
+    }
+};
+static BdkCommit bdkCommit{};
+
+// A stopped half can put two midpoints (or closes) next to each other.
+// Count complete active intervals since impact, independent of parity.
+struct BdkTimer : fork60::tower::Cooldown {
+    template<class T> void count(bdk_class* a,T& timer,bool first) {
+        if (fork60::boss::paired() && address==gabi::ea(a) &&
+            id==unsigned(a->mBsPcId) && expected>0 && expected==timer) {
+            const unsigned elapsed=(fork60::hit_clock::stamp()-step)/2;
+            step+=2*elapsed;
+            expected=elapsed>=unsigned(expected) ? 0 : expected-int(elapsed);
+            timer=expected;
+        } else {
+            address=0;
+            if (!first && timer) timer=timer-1;
+        }
+    }
+};
+struct BdkHits : fork60::tower::Sample {
+    BdkTimer immune,shake,crest;
+    bool interrupt,holdPeck;
+    void count(bdk_class* a,bool first) {
+        immune.count(a,a->mDamageTimer,first);
+        shake.count(a,a->mMaskShakeTimer,first);
+        crest.count(a,a->mTosakaHitTimer,first);
+    }
+};
+static BdkHits bdkHits{};
+static void bdkProgress(bdk_class* i_this,BdkOutcome result) {
+    fopAc_ac_c* actor=i_this;
+    if (result==BdkOutcome::Death) {
+        /* end_set (inlined); HD: the pause timer is a static, play+0x5B44 cleared */
+        reinterpret_cast<BdkExePlay *>(dComIfGp_get())->mBossDeathValue = 0.0f;
+        BdkExe_pauseTimer() = 8;
+        i_this->mEff[0x27].mType = 0;
+        i_this->mAction = ACTION_END;
+        if (actor->current.pos.y < 9810.0f) {
+            i_this->mDemoMode = 100;
+            i_this->mState = (i_this->mHeadPos.y < 10000.0f) ? 0 : 1;
+        } else {
+            i_this->mFinalHitHigh = 1;
+            i_this->mState = 2;
+            i_this->mDemoMode = 100;
+        }
+        actor->actor_status |= fopAcStts_UNK4000_e;
+        mDoAud_bgmStop_bdk(30);
+        if (gabi::ea(&actor->eyePos) != 0) {
+            bdk_monsSeStart_e(actor, JA_SE_CV_DK_LAST_DAMAGE, 0);
+        }
+    } else {
+        if (result==BdkOutcome::Tower) {
+            i_this->mAction = ACTION_T_DOWN;
+            i_this->mState = 0;
+            bdk_monsSeStart_e(actor, JA_SE_CV_DK_LAST_DAMAGE, 0);
+            mDoAud_bgmStop_bdk(30);
+        } else {
+            dComIfGs_onEventBit(0x3C01);
+            u8 n = (u8)(i_this->mMaskBreakStage + 1);
+            i_this->mMaskBreakStage = n;
+            if (REG_S(10, 1) != 0 || n == 4) {
+                i_this->mMaskBreakStage = 3;
+                i_this->mAction = ACTION_KAMEN_DEMO;
+                i_this->mState = 0;
+                bdk_seStart(actor, JA_SE_CM_DK_BREAK_MASK, 0);
+            } else {
+                i_this->mTimers[2] = 0xF;
+            }
+        }
+    }
+}
+
 /* damage_check (inlined). HD: no pause timers; a REG switch skips the mask-break demo count; the
  * spin-attack (type 1) hit cools down for 3 frames, a hammer hit for 12; a damage with the
  * ground flag sets the wait action and state 10; a REG switch keeps 4 health */
 static inline void damage_check(bdk_class *i_this) {
     fopAc_ac_c *actor = i_this;
     auto player = (BdkExePlayer *)dComIfGp_getPlayer(0);
+    const bool first=fork60::boss::middle();
     i_this->mStts.Move(); /* dCcD_GStts::Move */
+    if (bdkCommit.result!=BdkOutcome::None ||
+        (fork60::boss::paired() && bdkTransition(i_this))) return;
     gabi::Local<CcAtInfo_bdk> atInfo;
     u8 hit_type = 0;
     atInfo->pParticlePos = 0;
@@ -46,6 +152,7 @@ static inline void damage_check(bdk_class *i_this) {
     if (hit_type == 1) {
         i_this->mDamageTimer = 0xC;
         if (atInfo->mResultingAttackType == 9 && i_this->mHeadPos.y < 10000.0f) {
+            if (fork60::boss::paired()) i_this->mAttackPart=0;
             actor->health = 0x14; /* health */
             mDoAud_seStart(JA_SE_LK_HAMMER_HIT, &actor->eyePos, 0x32,
                            dComIfGp_getReverb(fopAcM_GetRoomNo(actor)));
@@ -53,28 +160,13 @@ static inline void damage_check(bdk_class *i_this) {
                 player->mHammerHitMode = 0xB;
                 player->mHammerHitTimer = (s16)(REG_S(18, 7) + 0xFA0);
             }
-            if (i_this->mTowerBattle == 1) {
-                i_this->mAction = ACTION_T_DOWN;
-                i_this->mState = 0;
-                i_this->mMaskShakeTimer = (s16)(REG0_S(3) + 10);
-                i_this->mDamageTimer = 0x1E;
-                bdk_monsSeStart_e(actor, JA_SE_CV_DK_LAST_DAMAGE, 0);
-                mDoAud_bgmStop_bdk(30);
-            } else {
-                dComIfGs_onEventBit(0x3C01);
-                u8 n = (u8)(i_this->mMaskBreakStage + 1);
-                i_this->mMaskBreakStage = n;
-                if (REG_S(10, 1) != 0 || n == 4) {
-                    i_this->mMaskBreakStage = 3;
-                    i_this->mAction = ACTION_KAMEN_DEMO;
-                    i_this->mState = 0;
-                    bdk_seStart(actor, JA_SE_CM_DK_BREAK_MASK, 0);
-                } else {
-                    i_this->mMaskShakeTimer = (s16)(REG0_S(3) + 10);
-                    i_this->mTimers[2] = 0xF;
-                    i_this->mDamageTimer = 0x1E;
-                }
+            const auto result=i_this->mTowerBattle==1 ? BdkOutcome::Tower : BdkOutcome::Mask;
+            if (result==BdkOutcome::Tower || (!REG_S(10,1) && i_this->mMaskBreakStage<3)) {
+                i_this->mMaskShakeTimer=(s16)(REG0_S(3)+10);
+                i_this->mDamageTimer=30;
             }
+            if (first) bdkCommit.accept(i_this,result);
+            else bdkProgress(i_this,result);
             i_this->mTosakaHitTimer = 0;
             gabi::Local<cXyz> pos;
             gabi::Local<csXyz> angle;
@@ -97,6 +189,7 @@ static inline void damage_check(bdk_class *i_this) {
         return;
     }
     /* hit_type 2 */
+    if (fork60::boss::paired()) i_this->mAttackPart=0;
     u8 type = atInfo->mResultingAttackType;
     if (type == 9) {
         i_this->mDamageTimer = 0xC;
@@ -134,24 +227,8 @@ static inline void damage_check(bdk_class *i_this) {
     if (REG_S(10, 2) != 0) {
         actor->health = 4; /* HD: health kept */
     } else if (!(actor->health > 0)) {
-        /* end_set (inlined); HD: the pause timer is a static, play+0x5B44 cleared */
-        reinterpret_cast<BdkExePlay *>(dComIfGp_get())->mBossDeathValue = 0.0f;
-        BdkExe_pauseTimer() = 8;
-        i_this->mEff[0x27].mType = 0;
-        i_this->mAction = ACTION_END;
-        if (actor->current.pos.y < 9810.0f) {
-            i_this->mDemoMode = 100;
-            i_this->mState = (i_this->mHeadPos.y < 10000.0f) ? 0 : 1;
-        } else {
-            i_this->mFinalHitHigh = 1;
-            i_this->mState = 2;
-            i_this->mDemoMode = 100;
-        }
-        actor->actor_status |= fopAcStts_UNK4000_e;
-        mDoAud_bgmStop_bdk(30);
-        if (gabi::ea(&actor->eyePos) != 0) {
-            bdk_monsSeStart_e(actor, JA_SE_CV_DK_LAST_DAMAGE, 0);
-        }
+        if (first) bdkCommit.accept(i_this,BdkOutcome::Death);
+        else bdkProgress(i_this,BdkOutcome::Death);
         return;
     }
     JPABaseEmitter *emitter = dComIfGp_particle_set(
@@ -162,9 +239,34 @@ static inline void damage_check(bdk_class *i_this) {
     }
 }
 
+static void bdkDamage(bdk_class* a,bool first) {
+    const int immune=a->mDamageTimer;
+    const int action=a->mAction,state=a->mState;
+    damage_check(a);
+    const bool hit=!immune && a->mDamageTimer;
+    if (first) {
+        bdkHits.holdPeck=hit && a->mDamageTimer==20 && a->mHitCount>=6;
+        bdkHits.interrupt=(hit && a->mMaskBreakStage>=4) ||
+            state!=a->mState || action!=a->mAction;
+        if (hit) {
+            auto& target=a->mMaskBreakStage<4 ? a->mHeadTgSph : a->mTosakaTgSph;
+            target.ClrTgHit();
+        }
+    }
+    if (hit && fork60::boss::paired()) {
+        bdkHits.immune.start(a,a->mDamageTimer);
+        if (a->mMaskBreakStage>=4) bdkHits.crest.start(a,a->mTosakaHitTimer);
+        else if (a->mDamageTimer==30) bdkHits.shake.start(a,a->mMaskShakeTimer);
+    }
+}
+
 /* col_set (inlined). HD: the body sphere is 400 in t_lastattack (250 otherwise, no REG); the foot
  * sphere radii use HD registers */
 static inline void col_set(bdk_class *i_this) {
+    const bool first=fork60::boss::middle();
+    auto submit=[first](dCcD_Sph* s){
+        if (!first || !fork60::tower::pending(*s)) ccs_Set_bdk(s);
+    };
     fopAc_ac_c *actor = i_this;
     gabi::Local<cXyz> offset;
     {
@@ -199,9 +301,9 @@ static inline void col_set(bdk_class *i_this) {
     cM3dGSph_SetC_bdk(&i_this->mHeadAtSph.mSph, &i_this->mHeadAtPos);
     cM3dGSph_SetC_bdk(&i_this->mHeadTgSph.mSph, &i_this->mHeadPos);
     cM3dGSph_SetC_bdk(&i_this->mBodyCCSph.mSph, &i_this->mBodyCenter);
-    ccs_Set_bdk(&i_this->mHeadAtSph);
-    ccs_Set_bdk(&i_this->mHeadTgSph);
-    ccs_Set_bdk(&i_this->mBodyCCSph);
+    submit(&i_this->mHeadAtSph);
+    submit(&i_this->mHeadTgSph);
+    submit(&i_this->mBodyCCSph);
     if (i_this->mMaskBreakStage >= 4) {
         PSMTXCopy(bdk_morfAnmMtx(i_this, REG_S(8, 2) + DK_JNT_J_DK_TOSAKA_A3_e), calc_mtx());
         gabi::Local<cXyz> dist;
@@ -211,7 +313,7 @@ static inline void col_set(bdk_class *i_this) {
         MtxPosition(offset, dist);
         cM3dGSph_SetR_bdk(&i_this->mTosakaTgSph.mSph, fadds_ppc(REG8_F(11), 80.0f));
         cM3dGSph_SetC_bdk(&i_this->mTosakaTgSph.mSph, dist);
-        ccs_Set_bdk(&i_this->mTosakaTgSph);
+        submit(&i_this->mTosakaTgSph);
     }
     for (s32 i = 0; i < 2; i++) {
         PSMTXCopy(bdk_morfAnmMtx(i_this, i == 0 ? DK_JNT_J_DK_ASHI_L3_e : DK_JNT_J_DK_ASHI_R3_e), calc_mtx());
@@ -249,7 +351,7 @@ static inline void col_set(bdk_class *i_this) {
             foot->OffAtSPrmBit(1); /* OffAtSetBit */
             i_this->mFootAtStarted = 0;
         }
-        ccs_Set_bdk(&i_this->mFootCCSph[i]);
+        submit(&i_this->mFootCCSph[i]);
     }
 }
 
@@ -365,6 +467,7 @@ static inline void tail_control(bdk_class *i_this, bdk_tail_s *tail) {
         f32 sy = gabi::fmadds(tail->mRootStep.y, f13, dy0);
         f32 sx = gabi::fmadds(tail->mRootStep.x, f13, dx0);
         f32 sz = gabi::fmadds(tail->mRootStep.z, f13, dz0);
+        if (fork60::boss::middle()) { sx*=.5f; sy*=.5f; sz*=.5f; }
         f32 fVar3 = fadds_ppc(a24->y, sy);
         f32 apz = a24p->z;
         f32 ax = a24->x;
@@ -401,6 +504,83 @@ static inline void tail_control(bdk_class *i_this, bdk_tail_s *tail) {
     }
 }
 
+// Keep only collision-time values. A hit object can be replaced by the
+// next Move, and the attacker need not survive until the next decision.
+struct MaskKick : fork60::tower::Sample {
+    int type;
+    s16 yaw;
+    bool hasActor;
+};
+static MaskKick maskKicks[4]{};
+
+static void maskImpulse(bdk_class* a,int i,const MaskKick& kick,bool decide) {
+    auto* p=&a->mMaskPiecePos[i];
+    auto* v=&a->mMaskPieceSpeed[i];
+    gabi::Local<cXyz> local;
+    local->x=0;
+    s16 yaw=kick.yaw;
+    if (kick.type==8) {
+        float speed=REG0_F(4)+7.f;
+        if (decide) {
+            speed+=cM_rndF(2.f);
+            if (kick.hasActor) yaw=(s16)(yaw+(s16)gabi::ftoi(cM_rndFX(2000.f)));
+            a->mMaskPieceSpinRate[i]=(f32)(s16)gabi::ftoi(cM_rndFX(200.f));
+        }
+        a->mMaskPieceSlideSpeed[i]=speed;
+        a->mMaskPieceSlideYaw[i]=yaw;
+        // Stock projects the slide on the next grounded update.
+        if (!fork60::boss::paired()) return;
+        local->y=v->y;
+        local->z=speed;
+    } else {
+        const bool light=kick.type==1;
+        local->y=(light?5.f:30.f)+(decide?cM_rndF(light?5.f:10.f):0.f);
+        local->z=(light?5.f:10.f)+(decide?cM_rndF(5.f):0.f);
+        if (decide && !light) {
+            auto& angles=BdkExe_maskAngles(a);
+            angles.mTargetRoll[i]=angles.mTargetRoll[i] ? 0 : (cM_rndF(1.f)<.5f ? 0x7fff : -0x7fff);
+            angles.mTargetYaw[i]=(s16)(angles.mTargetYaw[i]+(s16)gabi::ftoi(cM_rndFX(32768.f)));
+        }
+        a->mMaskPieceSlideSpeed[i]=0;
+        if (decide) mDoAud_seStart(JA_SE_CM_MAGBALL_BOUND,p,0x63,
+                                   dComIfGp_getReverb(fopAcM_GetRoomNo(a)));
+    }
+    cMtx_YrotS(calc_mtx(),yaw);
+    MtxPosition(local,v);
+}
+
+static void maskContact(bdk_class* a,int i,bool first) {
+    auto& sph=a->mMaskPieceSph[i];
+    if (!sph.ChkTgHit() || !(a->mMaskPieceSlideSpeed[i]<1.f)) return;
+    gabi::Local<CcAtInfo_bdk> info;
+    info->pParticlePos=0;
+    info->mpObj=gabi::ea(sph.GetTgHitObj());
+    info->mpActor=at_power_check_bdk(info);
+    auto& kick=maskKicks[i];
+    kick.type=info->mResultingAttackType;
+    u32 actor=info->mpActor;
+    kick.hasActor=actor!=0;
+    if (kick.type==8) {
+        kick.yaw=actor ? (s16)gabi::at<fopAc_ac_c>(actor)->shape_angle.y :
+                         (s16)a->mMaskPieceSlideYaw[i];
+    } else {
+        gabi::Local<cXyz> d;
+        cXyz_mi(&a->mMaskPiecePos[i],d,sph.GetTgHitPosP());
+        kick.yaw=cM_atan2s(d->x,d->z);
+    }
+    if (first) kick.mark(a);
+    maskImpulse(a,i,kick,!first);
+    if (fork60::boss::paired()) sph.ClrTgHit();
+}
+
+static bool maskDecision(bdk_class* a,int i) {
+    auto& kick=maskKicks[i];
+    if (!fork60::boss::paired() || !t60::tick30() || !kick.follows(a)) return false;
+    kick.address=0;
+    maskImpulse(a,i,kick,true);
+    return true;
+}
+
 /* kamen_break_move (inlined). HD: the fragments turn towards random yaw/roll targets when hit,
  * bounce to 20 + REG (GameCube 14 + REG), keep their tilt; a line hit only stops them */
 static inline void kamen_break_move(bdk_class *i_this) {
@@ -422,10 +602,11 @@ static inline void kamen_break_move(bdk_class *i_this) {
     gabi::Local<cXyz> vec2;
     gabi::Local<cXyz> vec4;
     gabi::Local<cXyz> vec5;
-    gabi::Local<CcAtInfo_bdk> atInfo;
     gabi::Local<be<s16>[2]> rot; /* s16 rot2 at +0 (0x24), rot1 at +2 (0x26) */
+    const bool first=fork60::boss::middle();
     for (s32 i = 0; i < 4; i++) {
         dCcD_Sph *sph = &i_this->mMaskPieceSph[i];
+        if (first && (!i_this->mMaskPieceOn[i] || i_this->mMaskPieceBreakTime[i])) continue;
         if (i_this->mMaskPieceOn[i] == 0) {
             cM3dGSph_SetC_bdk(&sph->mSph, non_pos);
             ccs_Set_bdk(sph);
@@ -444,9 +625,20 @@ static inline void kamen_break_move(bdk_class *i_this) {
                 rots[0] = (s16)gabi::ftoi(fmuls_ppc(cM_scos(t * 4800), 200.0f));
             }
         } else {
+            const bool kicked=maskDecision(i_this,i);
             BdkExe_copyVector(&i_this->mMaskPiecePosOld[i], p);
-            PSVECAdd(p, v, p);
-            v->y = fsubs_ppc(v->y, 5.0f);
+            auto& moved=fork60::tower::maskSteps[i];
+            const bool split=first || (fork60::boss::paired() && moved.follows(i_this));
+            if (first) moved.mark(i_this);
+            if (split) {
+                p->x+=.5f*v->x;
+                p->y+=fork60::tower::travel(v->y,-5.f,.5f);
+                p->z+=.5f*v->z;
+                v->y-=2.5f;
+            } else {
+                PSVECAdd(p, v, p);
+                v->y = fsubs_ppc(v->y, 5.0f);
+            }
             if (p->y < 8000.0f) {
                 i_this->mMaskPieceOn[i] = 0;
             }
@@ -458,6 +650,8 @@ static inline void kamen_break_move(bdk_class *i_this) {
                 BdkExe_copyFloat(gndChk->m_pos.z, p->z);
             }
             f32 ground_y = fadds_ppc(fadds_ppc(bdk_GroundCross(gndChk.get()), 15.0f), REG0_F(11));
+            if (split && v->y==-2.5f && i_this->mMaskPiecePosOld[i].y==ground_y)
+                p->y=ground_y;
             if (!(p->y > ground_y)) {
                 p->y = ground_y;
                 if (v->y < fadds_ppc(REG0_F(2), -30.0f)) {
@@ -470,8 +664,8 @@ static inline void kamen_break_move(bdk_class *i_this) {
                     v->y = 0.0f;
                     s16 target = (s16)gabi::ftoi(
                         fmuls_ppc(cM_ssin(i_this->mFrameCounter * 0x2000 + i * 0x3000), i_this->mMaskPieceRockAmp[i]));
-                    cLib_addCalc0(&i_this->mMaskPieceRockAmp[i], 1.0f, fadds_ppc(REG0_F(5), 200.0f));
-                    cLib_addCalcAngleS2(&i_this->mMaskPieceAngle[i].z, (s16)(BdkExe_tables().z_d[i] + target), 1,
+                    if (!first) cLib_addCalc0(&i_this->mMaskPieceRockAmp[i], 1.0f, fadds_ppc(REG0_F(5), 200.0f));
+                    if (!first) cLib_addCalcAngleS2(&i_this->mMaskPieceAngle[i].z, (s16)(BdkExe_tables().z_d[i] + target), 1,
                                         0x1000);
                 }
                 vec1->x = 0.0f;
@@ -481,60 +675,15 @@ static inline void kamen_break_move(bdk_class *i_this) {
                 MtxPosition(vec1, vec2);
                 BdkExe_copyFloat(v->x, vec2->x);
                 BdkExe_copyFloat(v->z, vec2->z);
-                i_this->mMaskPieceAngle[i].y =
+                if (!first) i_this->mMaskPieceAngle[i].y =
                     (s16)(i_this->mMaskPieceAngle[i].y + (s16)gabi::ftoi(fmuls_ppc(i_this->mMaskPieceSpinRate[i], i_this->mMaskPieceSlideSpeed[i])));
-                cLib_addCalc0(&i_this->mMaskPieceSlideSpeed[i], 1.0f, fadds_ppc(REG0_F(5), 0.2f));
-                if (sph->ChkTgHit() && i_this->mMaskPieceSlideSpeed[i] < 1.0f) {
-                    atInfo->pParticlePos = 0;
-                    atInfo->mpObj = gabi::ea(sph->GetTgHitObj());
-                    atInfo->mpActor = at_power_check_bdk(atInfo);
-                    if (atInfo->mResultingAttackType == 8) {
-                        f32 b = fadds_ppc(REG0_F(4), 7.0f);
-                        i_this->mMaskPieceSlideSpeed[i] = fadds_ppc(b, cM_rndF(2.0f));
-                        u32 a = atInfo->mpActor;
-                        if (a != 0) {
-                            s16 r = (s16)gabi::ftoi(cM_rndFX(2000.0f));
-                            i_this->mMaskPieceSlideYaw[i] = (s16)(gabi::at<fopAc_ac_c>(a)->shape_angle.y + r);
-                        }
-                        i_this->mMaskPieceSpinRate[i] = (f32)(s32)(s16)gabi::ftoi(cM_rndFX(200.0f));
-                    } else {
-                        gabi::Local<cXyz> tmp;
-                        cXyz_mi(p, tmp, sph->GetTgHitPosP());
-                        BdkExe_copyVector(vec1.get(), tmp.get());
-                        Mtx34 *m = calc_mtx();
-                        cMtx_YrotS(m, cM_atan2s(vec1->x, vec1->z));
-                        if (atInfo->mResultingAttackType == 1) {
-                            f32 y = fadds_ppc(cM_rndF(5.0f), 5.0f);
-                            f32 z = fadds_ppc(cM_rndF(5.0f), 5.0f);
-                            vec1->x = 0.0f;
-                            vec1->y = y;
-                            vec1->z = z;
-                        } else {
-                            f32 y = fadds_ppc(cM_rndF(10.0f), 30.0f);
-                            f32 z = fadds_ppc(cM_rndF(5.0f), 10.0f);
-                            vec1->x = 0.0f;
-                            vec1->y = y;
-                            vec1->z = z;
-                            s16 nt;
-                            if (BdkExe_maskAngles(i_this).mTargetRoll[i] != 0) {
-                                nt = 0;
-                            } else {
-                                nt = cM_rndF(1.0f) < 0.5f ? 0x7FFF : -0x7FFF;
-                            }
-                            BdkExe_maskAngles(i_this).mTargetRoll[i] = nt;
-                            s16 r = (s16)gabi::ftoi(cM_rndFX(32768.0f));
-                            BdkExe_maskAngles(i_this).mTargetYaw[i] =
-                                (s16)(BdkExe_maskAngles(i_this).mTargetYaw[i] + r);
-                        }
-                        MtxPosition(vec1, v);
-                        i_this->mMaskPieceSlideSpeed[i] = 0.0f;
-                        mDoAud_seStart(JA_SE_CM_MAGBALL_BOUND, p, 0x63,
-                                       dComIfGp_getReverb(fopAcM_GetRoomNo(actor)));
-                    }
-                }
+                if (!first) cLib_addCalc0(&i_this->mMaskPieceSlideSpeed[i], 1.0f, fadds_ppc(REG0_F(5), 0.2f));
+                if (!kicked) maskContact(i_this,i,first);
             }
-            cM3dGSph_SetC_bdk(&sph->mSph, p);
-            ccs_Set_bdk(sph);
+            if (!split) {
+                cM3dGSph_SetC_bdk(&sph->mSph,p);
+                ccs_Set_bdk(sph);
+            }
             {
                 gabi::Local<cXyz> tmp;
                 cXyz_mi(p, tmp, &i_this->mMaskPiecePosOld[i]);
@@ -561,16 +710,22 @@ static inline void kamen_break_move(bdk_class *i_this) {
                     BdkExe_copyFloat(p->x, i_this->mMaskPiecePosOld[i].x);
                     BdkExe_copyFloat(p->z, i_this->mMaskPiecePosOld[i].z);
                     i_this->mMaskPieceSlideSpeed[i] = 0.0f;
+                    if (first && maskKicks[i].step==fork60::hit_clock::stamp() && maskKicks[i].type==8)
+                        maskKicks[i].address=0;
                 }
+            }
+            if (split && (!first || !fork60::tower::pending(*sph))) {
+                cM3dGSph_SetC_bdk(&sph->mSph,p);
+                ccs_Set_bdk(sph);
             }
         }
         MtxTrans(p->x, p->y, p->z, 0);
         cMtx_YrotM(calc_mtx(), (s16)(i_this->mMaskPieceAngle[i].y + BdkExe_maskAngles(i_this).mYaw[i]));
         cMtx_ZrotM(calc_mtx(), (s16)(i_this->mMaskPieceAngle[i].z + rots[0] + BdkExe_maskAngles(i_this).mRoll[i]));
         cMtx_XrotM(calc_mtx(), (s16)(i_this->mMaskPieceAngle[i].x + rots[1]));
-        cLib_addCalcAngleS2(&BdkExe_maskAngles(i_this).mYaw[i], BdkExe_maskAngles(i_this).mTargetYaw[i], 4,
+        if (!first) cLib_addCalcAngleS2(&BdkExe_maskAngles(i_this).mYaw[i], BdkExe_maskAngles(i_this).mTargetYaw[i], 4,
                             0x400);
-        cLib_addCalcAngleS2(&BdkExe_maskAngles(i_this).mRoll[i], BdkExe_maskAngles(i_this).mTargetRoll[i], 4,
+        if (!first) cLib_addCalcAngleS2(&BdkExe_maskAngles(i_this).mRoll[i], BdkExe_maskAngles(i_this).mTargetRoll[i], 4,
                             0x800);
         MtxTrans(BdkExe_tables().kamen_break_off_x[i], BdkExe_tables().kamen_break_off_y[i],
                  BdkExe_tables().kamen_break_off_z[i], 1);
@@ -579,46 +734,97 @@ static inline void kamen_break_move(bdk_class *i_this) {
     BdkExe_destroyChecks(linChk.get(), gndChk.get());
 }
 
-/* 02066A38 */
-static BOOL daBdk_Execute(bdk_class *i_this) {
-    /* true60: the whole frame on the tick30 step (the whole-frame form rule; end at the return) */
-    t60w::Guard<bdk_class> t60g(i_this, bdk_t60::ops());
-    if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
-        return TRUE;
-    fopAc_ac_c *actor = i_this;
-    auto player = (BdkExePlayer *)dComIfGp_getPlayer(0);
-    BdkExe_copyVector(&i_this->mTakeoffSmokePos, &actor->current.pos);
-    i_this->mTakeoffSmokePos.y = 9800.0f;
-    i_this->mFrameCounter = i_this->mFrameCounter + 1;
-    for (s32 i = 0; i < 5; i++) {
-        if (i_this->mTimers[i] != 0) {
-            i_this->mTimers[i] = i_this->mTimers[i] - 1;
+// FORK: col_set supplies the head displacement *after* the joint callback.
+// The resulting angular command therefore drives the next two poses. Spend
+// half of its capped turn and evaluate the oscillators at the half phase.
+// Leave the head baseline alone so a fast turn keeps its native impulse.
+struct BdkCrest : fork60::tower::Sample {
+    s16 yaw, roll, phase, amp, endYaw, endRoll, joint[4];
+    void begin(bdk_class* a) {
+        mark(a);
+        yaw=a->mTosakaYaw;
+        roll=a->mTosakaRoll;
+        phase=a->mTosakaPhase;
+    }
+    void commit(bdk_class* a) {
+        endYaw=a->mTosakaYaw;
+        endRoll=a->mTosakaRoll;
+        joint[0]=a->mTosakaWobbleYawA;
+        joint[1]=a->mTosakaWobbleYawB;
+        joint[2]=a->mTosakaWobbleRollA;
+        joint[3]=a->mTosakaWobbleRollB;
+    }
+    bool advance(bdk_class* a) {
+        if (!a->mTosakaSwingOn || !follows(a) ||
+            endYaw!=a->mTosakaYaw || endRoll!=a->mTosakaRoll) return false;
+        const int delta=s16(a->mTosakaPhase-phase);
+        if (delta!=1 && delta!=2) return false;
+        int half=2*int(phase)+delta;
+        a->mTosakaYaw=fork60::tower::angleHalf(yaw,endYaw);
+        a->mTosakaRoll=fork60::tower::angleHalf(roll,endRoll);
+        a->mTosakaWobbleYawA=s16(gabi::ftoi(cM_ssin(half*750+0x4000)*amp));
+        a->mTosakaWobbleYawB=s16(gabi::ftoi(cM_ssin(half*750)*amp));
+        a->mTosakaWobbleRollA=s16(gabi::ftoi(cM_scos(half*600+0x4000)*amp));
+        a->mTosakaWobbleRollB=s16(gabi::ftoi(cM_scos(half*600)*amp));
+        return true;
+    }
+    void finish(bdk_class* a) const {
+        a->mTosakaYaw=endYaw;
+        a->mTosakaRoll=endRoll;
+        a->mTosakaWobbleYawA=joint[0];
+        a->mTosakaWobbleYawB=joint[1];
+        a->mTosakaWobbleRollA=joint[2];
+        a->mTosakaWobbleRollB=joint[3];
+    }
+};
+static BdkCrest bdkCrest{};
+
+// The crest swing consumes the whole head delta. Keep midpoint joint
+// output available for targeting without halving that delta on close.
+struct BdkPose : fork60::tower::Sample {
+    fork60::tower::Point head;
+    fork60::tower::Point tail[4][10], velocity[4][10];
+    s16 neck,hitYaw,hitRoll;
+};
+static BdkPose bdkPose{};
+static void bdkBody(bdk_class* i_this, bool first) {
+    fopAc_ac_c* actor=i_this;
+    if (first) {
+        bdkPose.mark(i_this);
+        bdkPose.head.get(i_this->mHeadPos);
+        bdkPose.neck=i_this->mNeckAngleX;
+        bdkPose.hitYaw=i_this->mTosakaHitYaw;
+        bdkPose.hitRoll=i_this->mTosakaHitRoll;
+        // Feed the actual neck and hit angles to nodeCallBack before calc.
+        // Closing head_swing still consumes the whole head displacement.
+        if (i_this->mLookAtPlayer) {
+            s16 look=s16(fopAcM_searchPlayerAngleY(actor)-actor->current.angle.y);
+            if (look>7000) look=7000;
+            if (look< -7000) look=-7000;
+            auto native = fork60::tower::Native{};
+            cLib_addCalcAngleS2(&i_this->mNeckAngleX,look,4,0x800);
+            i_this->mNeckAngleX=fork60::tower::angleHalf(bdkPose.neck,i_this->mNeckAngleX);
         }
-    }
-    if (i_this->mDamageTimer != 0) {
-        i_this->mDamageTimer = i_this->mDamageTimer - 1;
-    }
-    if (i_this->mMaskShakeTimer != 0) {
-        i_this->mMaskShakeTimer = i_this->mMaskShakeTimer - 1;
-    }
-    if (i_this->mTosakaHitTimer != 0) {
-        i_this->mTosakaHitTimer = i_this->mTosakaHitTimer - 1;
-    }
-    if (!l_HIO.mStopMove) {
-        i_this->mpMorf->play(&actor->eyePos, 0, 0); /* mDoExt_McaMorf::play */
-        move(i_this);                               /* move */
-        if (i_this->mAction != ACTION_START && i_this->mAction < 0x64) {
-            i_this->mAcch.CrrPos(dComIfG_Bgsp());
-            if (i_this->mAcch.ChkGroundHit()) {
-                actor->speed.y = -10.0f;
-                i_this->mGroundTimer = 2; /* HD: 2 (GameCube 3) */
-            } else if (i_this->mGroundTimer != 0) {
-                i_this->mGroundTimer = i_this->mGroundTimer - 1;
-            }
-            i_this->mAcchCir.SetWall(50.0f, 300.0f);
-            BdkExe_setGroundUpY(&i_this->mAcch, 0.0f); /* SetGroundUpY */
+        if (i_this->mTosakaSwingOn && i_this->mTosakaHitTimer) {
+            int w=REG0_S(4)+7000;
+            float wave=cM_ssin(i_this->mFrameCounter*w+w/2);
+            float r=i_this->mTosakaHitTimer*(REG0_F(7)+500.f);
+            i_this->mTosakaHitYaw=(s16)gabi::ftoi(wave*r*cM_scos(i_this->mHitAngleY));
+            i_this->mTosakaHitRoll=(s16)gabi::ftoi(wave*r*cM_ssin(i_this->mHitAngleY));
         }
-        damage_check(i_this);
+        for (int i=0;i<4;++i) for (int j=1;j<10;++j) {
+            bdkPose.tail[i][j].get(i_this->mTails[i].mPos[j]);
+            bdkPose.velocity[i][j].get(i_this->mTails[i].mSpeed[j]);
+        }
+    } else if (fork60::boss::paired() && bdkPose.follows(i_this)) {
+        bdkPose.head.put(i_this->mHeadPos);
+        i_this->mNeckAngleX=bdkPose.neck;
+        i_this->mTosakaHitYaw=bdkPose.hitYaw;
+        i_this->mTosakaHitRoll=bdkPose.hitRoll;
+        for (int i=0;i<4;++i) for (int j=1;j<10;++j) {
+            bdkPose.tail[i][j].put(i_this->mTails[i].mPos[j]);
+            bdkPose.velocity[i][j].put(i_this->mTails[i].mSpeed[j]);
+        }
     }
     J3DModel *model;
     if (i_this->mTowerBattle == 1) {
@@ -645,11 +851,20 @@ static BOOL daBdk_Execute(bdk_class *i_this) {
     mDoMtx_XrotM(mDoMtx_stack_c::get(), actor->shape_angle.x);
     mDoMtx_ZrotM(mDoMtx_stack_c::get(), actor->shape_angle.z);
     bdk_setBaseTRMtx(model, mDoMtx_stack_c::get());
-    t60g.model = true;
+    const bool halfSwing=first && bdkCrest.advance(i_this);
     i_this->mpMorf->calc(); /* mDoExt_McaMorf::calc */
 
     col_set(i_this);
-    head_swing(i_this);
+    if (halfSwing) bdkCrest.finish(i_this);
+    if (!first) {
+        const bool swing=fork60::boss::paired() && i_this->mTosakaSwingOn;
+        if (swing) {
+            bdkCrest.begin(i_this);
+            bdkCrest.amp=i_this->mTosakaHitTimer ? 0 : s16(i_this->mTosakaWobbleAmp);
+        } else bdkCrest.address=0;
+        head_swing(i_this);
+        if (swing) bdkCrest.commit(i_this);
+    }
     for (s32 i = 0; i < 4; i++) {
         tail_control(i_this, &i_this->mTails[i]);
     }
@@ -664,6 +879,98 @@ static BOOL daBdk_Execute(bdk_class *i_this) {
         MtxPosition(offset, &actor->eyePos);
     }
     BdkExe_copyVector(&actor->attention_info.position, &actor->eyePos); /* attention_info.position */
+}
+
+/* 02066A38 */
+static BOOL daBdk_Execute(bdk_class *i_this) {
+    /* true60: the whole frame on the tick30 step (the whole-frame form rule; end at the return) */
+    if (!fork60::step()) return TRUE;
+    bdkCommit.validate(i_this);
+    const float dt=t60::dt();
+    // These two statuses are deliberately ownerless in stock. Only paired
+    // combat needs a live process to identify the detached parts.
+    for (auto* st : {&i_this->mMaskPieceStts,&i_this->mEffStts}) {
+        if (fork60::boss::paired() && !st->mp_actor.get()) st->Init(0xff,0xff,i_this);
+        else if (!fork60::boss::paired() && st->mp_actor.get()==i_this) st->Init(0xff,0xff,nullptr);
+    }
+    if (fork60::boss::middle()) {
+        if (!l_HIO.mStopMove) {
+            bdkHits.mark(i_this);
+            bdkHits.count(i_this,true);
+            bdkDamage(i_this,true);
+            i_this->mpMorf->play(&i_this->eyePos,0,0);
+            if (bdkCommit.result!=BdkOutcome::Death) move(i_this);
+            if (bdkHits.interrupt || bdkCommit.result!=BdkOutcome::None) i_this->mAttackPart=0;
+            if (i_this->mAction!=ACTION_START && i_this->mAction<0x64) {
+                if (i_this->mAction==ACTION_FLY_ATTACK && i_this->mState<10) {
+                    i_this->mAcchCir.SetWall(REG0_F(17)+500.f,500.f);
+                    BdkExe_setGroundUpY(&i_this->mAcch,REG0_F(18));
+                }
+                i_this->mAcch.CrrPos(dComIfG_Bgsp());
+                if (i_this->mAcch.ChkGroundHit()) {
+                    i_this->speed.y=-10.f;
+                    i_this->mGroundTimer=2;
+                }
+                i_this->mAcchCir.SetWall(50.f,300.f);
+                BdkExe_setGroundUpY(&i_this->mAcch,0);
+            }
+        }
+        bdkBody(i_this,true);
+        i_this->mLookAtPlayer=0;
+        kamen_break_move(i_this);
+        my_effect_move(i_this);
+        obj_move(i_this);
+        kankyo_cont(i_this);
+        i_this->mAttackPart=0;
+        return TRUE;
+    }
+    t60w::Guard<bdk_class> t60g(i_this, bdk_t60::ops());
+    if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
+        return TRUE;
+    fopAc_ac_c *actor = i_this;
+    auto player = (BdkExePlayer *)dComIfGp_getPlayer(0);
+    BdkExe_copyVector(&i_this->mTakeoffSmokePos, &actor->current.pos);
+    i_this->mTakeoffSmokePos.y = 9800.0f;
+    i_this->mFrameCounter = i_this->mFrameCounter + 1;
+    for (s32 i = 0; i < 5; i++) {
+        // kuti_attack consumes exactly 1 on a closing action.
+        if (i==2 && fork60::boss::paired() && bdkHits.follows(i_this) && bdkHits.holdPeck) continue;
+        if (i_this->mTimers[i] != 0) {
+            i_this->mTimers[i] = i_this->mTimers[i] - 1;
+        }
+    }
+    bdkHits.count(i_this,false);
+    if (!l_HIO.mStopMove) {
+        // A stopped midpoint still calculates a pose, but did not play.
+        const bool second=fork60::boss::paired() && bdkHits.follows(i_this);
+        if (second) t60_set_dt(dt);
+        i_this->mpMorf->play(&actor->eyePos, 0, 0);
+        if (second) t60_set_dt(1.f);
+        if (bdkCommit.result!=BdkOutcome::Death) move(i_this);
+        if (i_this->mAction != ACTION_START && i_this->mAction < 0x64) {
+            i_this->mAcch.CrrPos(dComIfG_Bgsp());
+            if (i_this->mAcch.ChkGroundHit()) {
+                actor->speed.y = -10.0f;
+                i_this->mGroundTimer = 2; /* HD: 2 (GameCube 3) */
+            } else if (i_this->mGroundTimer != 0) {
+                i_this->mGroundTimer = i_this->mGroundTimer - 1;
+            }
+            i_this->mAcchCir.SetWall(50.0f, 300.0f);
+            BdkExe_setGroundUpY(&i_this->mAcch, 0.0f); /* SetGroundUpY */
+        }
+        if (second && bdkHits.interrupt) i_this->mAttackPart=0;
+        if (bdkCommit.result!=BdkOutcome::None) {
+            const auto result=bdkCommit.result;
+            bdkCommit.result=BdkOutcome::None;
+            i_this->mAttackPart=0;
+            bdkProgress(i_this,result);
+            i_this->mStts.Move();
+        } else {
+            bdkDamage(i_this,false);
+        }
+    }
+    t60g.model = true;
+    bdkBody(i_this,false);
     s16 angle = 0;
     if (i_this->mLookAtPlayer != 0) {
         gabi::Local<cXyz> d;

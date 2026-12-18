@@ -9,6 +9,8 @@
  */
 #include "d/actor/d_a_bridge.h"
 #include "d/fork_hybrid.h"
+#include "d/actor/fork_surface_rate.h"
+#include <unordered_map>
 #include "d/t60_objw.h" /* true60: ride_call_back counts the bridge state once a frame (rule) */
 
 gptr<cXyz> &wind_vec = *gabi::at<gptr<cXyz>>(0x10462944);
@@ -19,15 +21,28 @@ be<f32> (&ita_z_p)[11] = *gabi::at<be<f32>[11]>(0x10192784);
 // HD: Nullable GHS construction remains an explicit thunk.
 static bridge_class *bridge_class_ctor(bridge_class *);
 
+// The old callback can add one half unit of swing per rider per frame.
+// A short crossing can provide it on either half, never on both.
+static inline bool bridge_swing_once(bridge_class *bridge, fopAc_ac_c *rider) {
+    static std::unordered_map<uint64_t, bool> samples;
+    static u32 last;
+    const u32 step = t60_step_counter() - u32(t60::tick30());
+    if (last != step) { samples.clear(); last = step; }
+    return samples.emplace((uint64_t(bridge->mBsPcId) << 32) | u32(rider->mBsPcId), true).second;
+}
+
 /* 020DF908 */
 static void ride_call_back(dBgW *bgw, fopAc_ac_c *i_ac, fopAc_ac_c *i_pt) {
     if (!fork60::step()) // FORK: hang pointers and rider velocity are gameplay writes
         return;
     bridge_class *i_this = (bridge_class *)i_ac;
-    /* true60: the rider writes (plain assignments: speed.y, the Bokoblin's hang
-     * fields) run on each of the rider's calls; the bridge's own state (sag, ride timers, wave / swing power) only on the
-     * tick30 step's call (t60objw::cbSkip). An earlier step's call by any rider but a Bokoblin only sets speed.y */
-    const bool t60cb = t60objw::cbSkip();
+    // A saved polygon can survive the removal of the deck. Ignore that
+    // callback before it writes rider velocity or a new hang pointer.
+    if (fork60::mode() == 1 && t60::steps() == 2 && i_this->mMoveProcMode >= 4) return;
+    // Legacy whole-step callbacks only update rider fields between solves.
+    const bool split = fork60::mode() == 1 && t60::steps() == 2 && i_this->mMoveProcMode == 3 &&
+        !t60_held(i_this->mBsPcId) && !(i_this->mRideTimer && gabi::at<BridgeHD::EventState>(dComIfGp_ea())->mRunning);
+    const bool t60cb = !split && t60objw::cbSkip();
     if (t60cb && bridge_getActorName(i_pt) != BridgeHD::fpcNm_BK_e) {
         i_pt->speed.y = -5.0f;
         if (bridge_getActorName(i_pt) == BridgeHD::fpcNm_MO2_e)
@@ -38,7 +53,8 @@ static void ride_call_back(dBgW *bgw, fopAc_ac_c *i_ac, fopAc_ac_c *i_pt) {
     gabi::Local<cXyz> pos;
     cXyz_mi(&i_this->mBr[0].mPosition, pos, &i_pt->current.pos);
     s32 brIdx = gabi::ftoi(std_sqrtf(gabi::fmadds(pos->x, pos->x, pos->z * pos->z)) / 76.5f - -0.5f);
-    s32 cnt = i_this->mBrCount;
+    s32 cnt = split ? int(i_this->mActiveBrCount) : int(i_this->mBrCount);
+    if (split && cnt <= 0) return;
     if (brIdx > cnt - 1) {
         brIdx = cnt - 1;
     } else if (brIdx < 0) {
@@ -46,6 +62,9 @@ static void ride_call_back(dBgW *bgw, fopAc_ac_c *i_ac, fopAc_ac_c *i_pt) {
     }
 
     br_s *pBr = &i_this->mBr[brIdx];
+    // A hammer or bomb impulse can precede a normal callback on the same
+    // plank. Keep it until the next break decision has seen it.
+    const bool impact = split && pBr->mRideSag < -200.f;
     f32 fVar2 = (i_this->mTypeBits & 5) != 0 ? 0.85f : 1.0f;
     cMtx_YrotS(calc_mtx(), (s16)-pBr->mRotation.y);
 
@@ -137,7 +156,7 @@ static void ride_call_back(dBgW *bgw, fopAc_ac_c *i_ac, fopAc_ac_c *i_pt) {
         pBr->mRideSag = mRideSag;
         fVar7 = fVar7 * fVar2;
         f32 wave = cM_ssin(i_this->mAnmPhase) * i_this->mWaveAmpV * 0.03f;
-        pBr->mRideSag = gabi::fmadds(wave, fVar7, mRideSag);
+        pBr->mRideSag = impact ? -300.f : gabi::fmadds(wave, fVar7, mRideSag);
         pBr->mPlankRideTimer = 2;
         pBr->mRideRollTarget = (s16)gabi::ftoi(-(sp4C->x * fVar7));
 
@@ -154,7 +173,7 @@ static void ride_call_back(dBgW *bgw, fopAc_ac_c *i_ac, fopAc_ac_c *i_pt) {
         if (t > 50.0f) {
             t = 50.0f;
         }
-        if (!(i_this->mSwingPower > t)) {
+        if (!(i_this->mSwingPower > t) && (!split || bridge_swing_once(i_this, i_pt))) {
             i_this->mSwingPower = i_this->mSwingPower + 0.5f;
         }
         return;
@@ -241,6 +260,7 @@ static BOOL daBridge_IsDelete(bridge_class *i_this) {
 
 /* 020E3838 */
 static BOOL daBridge_Delete(bridge_class *i_this) {
+    fork60::surface_rate::publish(gabi::ea(i_this), false);
     dComIfG_resDelete(&i_this->mPhase, "Bridge" /* "Bridge" */);
     if (i_this->mpBgW != nullptr) {
         dBgS *bgs = dComIfG_Bgsp();

@@ -7,6 +7,7 @@
  * "HD:" marks where WWHD's code differs from the GameCube source.
  */
 #include "d/actor/d_a_bgn_exec.h"
+#include "d/actor/d_a_bgn_hybrid.h"
 #include "d/actor/d_a_bgn_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule) */
 
 // HD: Link's virtual slots are guest addresses, not host member pointers.
@@ -108,15 +109,14 @@ static inline void last_himo_control(bgn_class *i_this) {
 // REG18_S(6) + 450, Link looks up at frame 313 (GameCube 320); the cut scenes count mBlurRate down; two
 // debug reports.
 BOOL daBgn_Execute(bgn_class *i_this) {
-    /* true60: the whole frame on the tick30 step (the whole-frame form rule; end at every return); daBgn_Create's own
-     * call runs at dt 1 (bgn_t60::createBegin / createEnd), where the Guard does nothing and the original runs */
-    t60w::Guard<bgn_class> t60g(i_this, bgn_t60::ops());
-    if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
-        return TRUE;
-    t60g.model = true;
+    return phantom60::execute(i_this, bgn_t60::ops(), [&]() -> BOOL {
     fopAc_ac_c *actor = i_this;
     if (i_this->mParam == 0xFF)
         return TRUE;
+    if (phantom60::middle()) {
+        bgn_exec_move(i_this);
+        return TRUE;
+    }
     dComIfGp_get();
     settingTevStruct(dKy_getEnvlight(), bgn_exec::TEV_TYPE_BG2, bgn_exec::center_pos(),
                      gabi::at<dKy_tevstr_c>(bg_tevstr()));
@@ -134,9 +134,9 @@ BOOL daBgn_Execute(bgn_class *i_this) {
         if (i_this->mTimers[i] != 0)
             i_this->mTimers[i] = (s16)(i_this->mTimers[i] - 1);
     }
-    if (i_this->mDamageTimer != 0)
+    if (!phantom60::pair() && i_this->mDamageTimer != 0)
         i_this->mDamageTimer = (s16)(i_this->mDamageTimer - 1);
-    if (i_this->mPartHitSeTimer != 0)
+    if (!phantom60::pair() && i_this->mPartHitSeTimer != 0)
         i_this->mPartHitSeTimer = (s16)(i_this->mPartHitSeTimer - 1);
     if (i_this->mArrowHitFlashTimer != 0)
         i_this->mArrowHitFlashTimer = (s16)(i_this->mArrowHitFlashTimer - 1);
@@ -151,6 +151,7 @@ BOOL daBgn_Execute(bgn_class *i_this) {
     }
     bgn_exec_move(i_this);
 
+    const float cameraDt = t60_set_dt(1.f);
     /* demo_camera (inline) */
     u32 player = gabi::at<bgn_exec::Play>(dComIfGp_ea())->mPlayer;
     s8 camId = dComIfGp_getPlayerCameraID(0);
@@ -459,7 +460,9 @@ BOOL daBgn_Execute(bgn_class *i_this) {
         i_this->mFormRequest = 0;
         bgn_setNextStage("GanonK", 4, 0, 9, 0.0f, 0, 1, 0);
     }
+    t60_set_dt(cameraDt);
     return TRUE;
+    });
 }
 
 // clang-format off

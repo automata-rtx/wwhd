@@ -55,9 +55,11 @@ inline bool allowTg(cCcD_Obj* at, cCcD_Obj* tg, bool midBlade, bool projectile) 
 // written the target. A lock-on sight sets NoTgHitInfSet and never
 // reaches this point, even though it reuses the boomerang capsule.
 inline void accepted(cCcD_Obj* at, cCcD_Obj* tg) {
-    if (!active()) return;
+    // Also snapshot the final native Move in case Hybrid starts next.
+    // The native consumer still reads its own hit slot at unchanged rates.
+    if (!active() && !t60::tick30()) return;
     const auto item = blade::owner(tg);
-    if (!cylinder(item, tg) || !live(item) || !registered(item.actor, item.process)) return;
+    if (!cylinder(item, tg) || !live(item) || !submitted(item.actor, item.process, t60_step_counter())) return;
     const auto source = blade::owner(at);
     if (!live(source)) return;
     if ((unsigned(at->mObjAt.mType) & 2) && gabi::load<short>(source.actor + 0xe) == 0xa8)

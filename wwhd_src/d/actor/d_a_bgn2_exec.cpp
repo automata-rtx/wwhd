@@ -9,6 +9,7 @@
  * they are inline helpers here, in the GameCube structure.
  */
 #include "d/actor/d_a_bgn2.h"
+#include "d/actor/d_a_phantom_hybrid.h"
 #include "d/actor/d_a_bgn2_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule) */
 
 /* asi_eff_set (inlined)
@@ -101,6 +102,30 @@ static inline void ki_set(bgn2_class* i_this) {
     i_this->mKiSetCount = (s8)l_HIO.mKiPerLanding;
     i_this->mKiSetTimer = l_HIO.mKiSetInterval;
 }
+// Reject the same outward stride as pos_move before exposing a
+// midpoint. A changed target or action can only spend its remaining half.
+static inline int spiderStride(bgn2_class* a) {
+    if (!phantom60::pair()) return pos_move(a);
+    auto& f = bgn2_t60::stride[a];
+    if (f.follows(a) && f.half.same(a->mMovePos) && a->mAction == f.action &&
+        (a->mAction != 1 || f.target.same(a->mTargetPos))) {
+        f.end.put(a->mMovePos);
+        f.origin.put(a->mMovePosOld);
+        a->current.angle.y = f.heading;
+        return f.wall;
+    }
+    f.begin(a);
+    f.action = a->mAction;
+    f.heading = a->current.angle.y;
+    f.target.read(a->mTargetPos);
+    f.origin.read(a->mMovePos);
+    f.wall = pos_move(a);
+    f.end.read(a->mMovePos);
+    a->mMovePos.x = (f.origin.x + f.end.x)*.5f;
+    a->mMovePos.z = (f.origin.z + f.end.z)*.5f;
+    f.half.read(a->mMovePos);
+    return f.wall;
+}
 
 /* plesattack (inlined) */
 /* inlined into daBgn2_Execute */
@@ -109,7 +134,18 @@ static inline void plesattack(bgn2_class* i_this) {
 
     fopAc_ac_c* player = dComIfGp_getPlayer(0);
     s8 bVar1 = false;
-    switch (i_this->mMode) {
+    bool hanging = false;
+    if (phantom60::middle()) {
+        if (!i_this->mMode && actor->current.pos.y > l_HIO.mPressHeight + 2.f) {
+            cLib_addCalc2(&actor->current.pos.y, l_HIO.mPressHeight, .1f, l_HIO.mPressRiseStep);
+            actor->speed.y = 0.f;
+            actor->speedF = REG0_F(9)+30.f;
+        } else if (i_this->mMode != 3) {
+            hanging = i_this->mMode == 0 || i_this->mTimers[0] > 1;
+            i_this->mBodyAtOn = 1;
+            i_this->mLegAtOn = 1;
+        } else if (i_this->mTimers[0] <= 1) return;
+    } else switch (i_this->mMode) {
     case 0:
         if (actor->current.pos.y > l_HIO.mPressHeight + 2.0f) {
             cLib_addCalc2(&actor->current.pos.y, l_HIO.mPressHeight, 0.1f, l_HIO.mPressRiseStep);
@@ -136,7 +172,8 @@ static inline void plesattack(bgn2_class* i_this) {
         // fallthrough
     case 2:
         if (i_this->mTimers[0] != 0) {
-            actor->speed.y = actor->speed.y - l_HIO.mGravity;
+            hanging = true;
+            if (!phantom60::pair()) actor->speed.y = actor->speed.y - l_HIO.mGravity;
             if (i_this->mTimers[0] == 1) {
                 fopAcM_seStart(actor, JA_SE_CM_BGN_T_FALL_WIND, 0);
             }
@@ -179,10 +216,12 @@ static inline void plesattack(bgn2_class* i_this) {
     i_this->mTargetPos.z = player->current.pos.z;
     actor->current.angle.y =
         cM_atan2s(i_this->mTargetPos.x - actor->current.pos.x, i_this->mTargetPos.z - actor->current.pos.z);
-    pos_move(i_this);
+    spiderStride(i_this);
     cLib_addCalc0(&actor->speedF, 1.0f, 2.0f);
-    actor->current.pos.y = actor->current.pos.y + actor->speed.y;
-    actor->speed.y = actor->speed.y + l_HIO.mGravity;
+    if (phantom60::pair() && hanging)
+        actor->current.pos.y = float(actor->current.pos.y)+.5f*(float(actor->speed.y)-float(l_HIO.mGravity));
+    else
+        phantom60::fall(actor->current.pos.y,actor->speed.y,l_HIO.mGravity,t60::dt());
     checkGround(i_this);
     if (bVar1) {
         cLib_addCalc2(&i_this->mRopeSway, REG0_F(9) + 250.0f, 1.0f, REG0_F(10) + 50.0f);
@@ -199,7 +238,16 @@ static inline void jumpattack(bgn2_class* i_this) {
     int frame = gabi::ftoi(i_this->mpBodyMorf->getFrame());
     i_this->mSpinSpeedTarget = 0;
     J3DModel* bodyModel = i_this->mpBodyMorf->getModel();
-    switch (i_this->mMode) {
+    const bool mid = phantom60::middle();
+    if (mid) {
+        bgn2_t60::body[i_this].jumped = false;
+        actor->speedF = i_this->mMode >= 2 ? REG0_F(9)+50.f : 0.f;
+        if (i_this->mMode == 1 && frame == REG0_S(0)+0x14) {
+            bgn2_t60::body[i_this].jumped = true;
+            actor->speed.y = REG0_F(8)+250.f;
+            actor->speedF = REG0_F(9)+50.f;
+        }
+    } else switch (i_this->mMode) {
     case 0:
         anm_init(i_this, dRes_INDEX_BGN_BCK_JUMP1_e, 1.0f, J3DFrameCtrl::EMode_NONE, 1.0f, -1);
         i_this->mMode = 1;
@@ -215,8 +263,10 @@ static inline void jumpattack(bgn2_class* i_this) {
         if (frame >= 5 && frame <= 20) {
             asi_eff_set(i_this);
         }
-        if (frame == REG0_S(0) + 0x14) {
-            actor->speed.y = REG0_F(8) + 250.0f;
+        if (frame == REG0_S(0) + 0x14 || (phantom60::pair() &&
+            bgn2_t60::body[i_this].follows(i_this) && bgn2_t60::body[i_this].jumped)) {
+            if (!phantom60::pair() || !bgn2_t60::body[i_this].follows(i_this) ||
+                !bgn2_t60::body[i_this].jumped) actor->speed.y = REG0_F(8)+250.f;
             i_this->mMode = 2;
             fopAcM_seStart(actor, JA_SE_CM_BGN_T_JUMP_UP, 0);
         } else {
@@ -238,8 +288,8 @@ static inline void jumpattack(bgn2_class* i_this) {
     actor->current.angle.y = cM_atan2s(-actor->current.pos.x, -actor->current.pos.z);
     local_34->copy(actor->current.pos);
     local_34->y = 0.0f;
-    actor->current.pos.y = actor->current.pos.y + actor->speed.y;
-    actor->speed.y = actor->speed.y - (REG0_F(10) + 8.0f);
+    if (!phantom60::pair() || actor->speed.y > 0.f)
+        phantom60::fall(actor->current.pos.y,actor->speed.y,-(REG0_F(10)+8.f),t60::dt());
     if (!(actor->speed.y > 0.0f)) {
         actor->speed.y = 0.0f;
         if (i_this->mMode >= 2) {
@@ -249,7 +299,8 @@ static inline void jumpattack(bgn2_class* i_this) {
                     i_this->mpPotaEmitter[i] = nullptr;
                 }
             }
-            if (pos_move(i_this) || std_sqrtf(PSVECSquareMag(local_34)) < 500.0f) {
+            if (mid) { spiderStride(i_this); checkGround(i_this); return; }
+            if (spiderStride(i_this) || std_sqrtf(PSVECSquareMag(local_34)) < 500.0f) {
                 i_this->mAction = 1;
                 i_this->mMode = 0;
                 if (actor->health == 3) {
@@ -351,7 +402,8 @@ static inline void hensin(bgn2_class* i_this) {
         anm_init(i_this, dRes_INDEX_BGN_BCK_SETTI1_e, 1.0f, J3DFrameCtrl::EMode_NONE, 1.0f, -1);
         i_this->mMode = 1;
         bgn.get()->mCSMode = 10;
-        actor->speed.y = REG8_F(0xc) + 50.0f;
+        if (!phantom60::pair() || !bgn2_t60::body[i_this].follows(i_this) ||
+            bgn2_t60::body[i_this].action != 6) actor->speed.y = REG8_F(0xc)+50.f;
         i_this->mTimers[0] = 0x30;
         break;
     case 1:
@@ -410,8 +462,7 @@ static inline void hensin(bgn2_class* i_this) {
         }
         break;
     }
-    actor->current.pos.y = actor->current.pos.y + actor->speed.y;
-    actor->speed.y = actor->speed.y + l_HIO.mGravity;
+    phantom60::fall(actor->current.pos.y,actor->speed.y,l_HIO.mGravity,t60::dt());
     asi_hamon_set(i_this);
     checkGround(i_this);
 }
@@ -426,7 +477,41 @@ static inline void move(bgn2_class* i_this) {
     gabi::Local<cXyz> cStack_ac;
 
     dComIfGp_get(); /* HD: an unused play-object lookup */
-    switch (i_this->mAction) {
+    const bool mid = phantom60::middle();
+    bgn2_t60::Path scratch{};
+    auto& body = phantom60::pair() ? bgn2_t60::body[i_this] : scratch;
+    if (mid) {
+        body.begin(i_this);
+        body.origin.read(actor->current.pos);
+        body.action = i_this->mAction;
+        body.jumped = false;
+        switch (i_this->mAction) {
+        case 1: plesattack(i_this); break;
+        case 2: jumpattack(i_this); break;
+        case 4:
+            i_this->mpHeadMorf->play(&actor->current.pos, 0, 0);
+            checkGround(i_this);
+            break;
+        case 5:
+            if (!i_this->mMode) {
+                anm_init(i_this, dRes_INDEX_BGN_BCK_DAMAGE1_e, 2.f, J3DFrameCtrl::EMode_NONE, 1.f, -1);
+                i_this->mMode = 1;
+            }
+            i_this->mpHeadMorf->play(&actor->current.pos, 0, 0);
+            cLib_addCalc2(&i_this->mRopeSway, REG0_F(11)+250.f,1.f,REG0_F(12)+100.f);
+            cLib_addCalc2(&actor->current.pos.y,1500.f,.2f,200.f);
+            i_this->mSpinSpeed = 0x800;
+            break;
+        case 6:
+            i_this->mSpinSpeed = 0;
+            cLib_addCalc2(&i_this->mMovePos.x,0.f,.05f,50.f);
+            cLib_addCalc2(&i_this->mMovePos.z,0.f,.05f,50.f);
+            if (!i_this->mMode) actor->speed.y = REG_F(8,12)+50.f;
+            phantom60::fall(actor->current.pos.y,actor->speed.y,l_HIO.mGravity,.5f);
+            checkGround(i_this);
+            break;
+        }
+    } else switch (i_this->mAction) {
     case 0:
         start(i_this);
         break;
@@ -450,9 +535,19 @@ static inline void move(bgn2_class* i_this) {
     case 10:
         break;
     }
-    cLib_addCalc2(&actor->current.pos.x, i_this->mMovePos.x, 0.05f, 1000.0f);
-    cLib_addCalc2(&actor->current.pos.z, i_this->mMovePos.z, 0.05f, 1000.0f);
-    actor->shape_angle.y = (s16)(actor->shape_angle.y + i_this->mSpinSpeed);
+    // Finish the native 5% filter from its original error only
+    // when terrain left the body undisturbed.
+    if (body.follows(i_this) && body.half.x == actor->current.pos.x &&
+        body.half.z == actor->current.pos.z && body.action == i_this->mAction) {
+        actor->current.pos.x = body.origin.x+.05f*(float(i_this->mMovePos.x)-body.origin.x);
+        actor->current.pos.z = body.origin.z+.05f*(float(i_this->mMovePos.z)-body.origin.z);
+    } else {
+        cLib_addCalc2(&actor->current.pos.x, i_this->mMovePos.x, 0.05f, 1000.0f);
+        cLib_addCalc2(&actor->current.pos.z, i_this->mMovePos.z, 0.05f, 1000.0f);
+    }
+    if (mid) body.half.read(actor->current.pos);
+    actor->shape_angle.y = (s16)(actor->shape_angle.y + phantom60::share(i_this->mSpinSpeed));
+    if (!mid) {
     fVar1 = (f32)(s16)i_this->mSpinSpeed;
     if (fVar1 < 0.0f) {
         fVar1 = -fVar1;
@@ -462,7 +557,10 @@ static inline void move(bgn2_class* i_this) {
         fVar1 = 100.0f;
     }
     fopAcM_seStart(actor, JA_SE_CM_BGN_T_ROUND, f2u(fVar1));
+    const float savedDt = t60_set_dt(1.f);
     cLib_addCalcAngleS2(&i_this->mSpinSpeed, i_this->mSpinSpeedTarget, 1, 100);
+    t60_set_dt(savedDt);
+    }
     {
         Mtx34* m = model_getAnmMtx(i_this->mpBodyMorf->getModel(), BGN_KUMO1_JNT_J_BGN2_KARADA1_e);
         PSMTXCopy(m, calc_mtx());
@@ -480,7 +578,7 @@ static inline void move(bgn2_class* i_this) {
         f32 s = cM_fsin(0.053247336f * (f32)i);
         f32 dVar9 = s * i_this->mRopeSway;
         dVar9 = dVar9 * (0.01666667f * (f32)(59 - i));
-        s32 mFrameCounter = i_this->mFrameCounter;
+        float mFrameCounter = float(i_this->mFrameCounter)+(mid?.5f:0.f);
         local_a0->x = cM_ssin(mFrameCounter * (REG0_S(3) + 300) + i * (REG0_S(4) + 2000)) * dVar9;
         local_a0->y = 0.0f;
         local_a0->z = cM_ssin(mFrameCounter * (REG0_S(5) + 0xfa) + i * (REG0_S(6) + 2000)) * dVar9;
@@ -621,12 +719,7 @@ static inline void sph_OffAtSetBit(dCcD_Sph* s) { s->mObjAt.mSPrm &= ~1u; }
 
 /* 0208B6A4 */
 BOOL daBgn2_Execute(bgn2_class* i_this) {
-    /* true60: the whole frame on the tick30 step (the whole-frame form rule; end at every return); daBgn2_Create's own
-     * call runs at dt 1 (bgn2_t60::createBegin / createEnd), where the Guard does nothing and the original runs */
-    t60w::Guard<bgn2_class> t60g(i_this, bgn2_t60::ops());
-    if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
-        return TRUE;
-    t60g.model = true;
+    return phantom60::execute(i_this, t60objw::Logic<bgn2_class>::kOps, [&]() -> BOOL {
     fopAc_ac_c* actor = i_this;
     f32 fVar2 = 0.0f;
     gabi::Local<cXyz> local_a0;
@@ -660,20 +753,23 @@ BOOL daBgn2_Execute(bgn2_class* i_this) {
     }
     actor->attention_info.flags = fopAc_Attn_LOCKON_BATTLE_e;
     cLib_addCalc2(&i_this->mFogFade, 0.0f, 1.0f, 0.01f);
-    i_this->mFrameCounter = (s16)(i_this->mFrameCounter + 1);
+    const bool mid = phantom60::middle();
+    if (!mid) i_this->mFrameCounter = (s16)(i_this->mFrameCounter+1);
     actor->attention_info.distances[fopAc_Attn_TYPE_BATTLE_e] = 4;
-    for (int i = 0; i < 5; i++) {
+    if (!mid) for (int i = 0; i < 5; i++) {
         if (i_this->mTimers[i] != 0) {
             i_this->mTimers[i] = (s16)(i_this->mTimers[i] - 1);
         }
     }
-    if (i_this->mDamageTimer != 0) {
-        i_this->mDamageTimer = (s16)(i_this->mDamageTimer - 1);
+    phantom60::count(i_this->mDamageTimer,i_this->mBsPcId);
+    phantom60::count(i_this->mHitSeTimer,i_this->mBsPcId);
+    if (phantom60::pair()) {
+        const int damage = i_this->mDamageTimer, sound = i_this->mHitSeTimer;
+        damage_check(i_this);
+        if (!damage && i_this->mDamageTimer) phantom60::started(i_this->mDamageTimer,i_this->mBsPcId);
+        if (!sound && i_this->mHitSeTimer) phantom60::started(i_this->mHitSeTimer,i_this->mBsPcId);
     }
-    if (i_this->mHitSeTimer != 0) {
-        i_this->mHitSeTimer = (s16)(i_this->mHitSeTimer - 1);
-    }
-    if (i_this->mKiSetTimer != 0) {
+    if (!mid && i_this->mKiSetTimer != 0) {
         i_this->mKiSetTimer = (s16)(i_this->mKiSetTimer - 1);
     }
     if (l_HIO.mNoMove == 0) {
@@ -698,12 +794,12 @@ BOOL daBgn2_Execute(bgn2_class* i_this) {
         PSMTXCopy(headMtx, calc_mtx());
     }
     MtxTrans(REG0_F(0), REG0_F(1), REG0_F(2) + 100.0f, true);
-    if (i_this->mShakeTimer != 0) {
+    if (!mid && i_this->mShakeTimer != 0) {
         i_this->mShakeTimer = (s16)(i_this->mShakeTimer - 1);
     }
     f32 dVar18 = (f32)(s16)i_this->mShakeTimer * (REG0_F(14) + 500.0f);
-    s16 y = (s16)gabi::ftoi(dVar18 * cM_ssin(i_this->mFrameCounter * 0x2100));
-    s16 x = (s16)gabi::ftoi(dVar18 * cM_scos(i_this->mFrameCounter * 0x2300));
+    s16 y = (s16)gabi::ftoi(dVar18 * cM_ssin((float(i_this->mFrameCounter)+(mid?.5f:0.f)) * 0x2100));
+    s16 x = (s16)gabi::ftoi(dVar18 * cM_scos((float(i_this->mFrameCounter)+(mid?.5f:0.f)) * 0x2300));
     cMtx_YrotM(calc_mtx(), y);
     cMtx_XrotM(calc_mtx(), x);
     MtxScale(REG0_F(7) + 2.0f, REG0_F(7) + 2.0f, REG0_F(7) + 2.0f, true);
@@ -751,13 +847,13 @@ BOOL daBgn2_Execute(bgn2_class* i_this) {
     i_this->mBodyAtOn = 0;
     local_a0->x = 0.0f;
 
-    if (i_this->mCoreHitFrame != 0) {
+    if (!mid && i_this->mCoreHitFrame != 0) {
         i_this->mCoreHitFrame = (s16)(i_this->mCoreHitFrame + 1);
         if (i_this->mCoreHitFrame > 100) {
             i_this->mCoreHitFrame = 0;
         }
     }
-    if (i_this->mArrowHitFlashTimer != 0) {
+    if (!mid && i_this->mArrowHitFlashTimer != 0) {
         i_this->mArrowHitFlashTimer = (s16)(i_this->mArrowHitFlashTimer - 1);
     }
 
@@ -778,6 +874,7 @@ BOOL daBgn2_Execute(bgn2_class* i_this) {
             }
             dComIfG_Ccsp_Set(&i_this->mLegSph[i]);
         }
+        if (mid) continue;
         if (i_this->mCoreHitFrame == fl_check_d[i]) {
             i_this->mArrowHitEffectTimer[i] = 100;
         }
@@ -825,8 +922,8 @@ BOOL daBgn2_Execute(bgn2_class* i_this) {
     i_this->mCoreSph.SetC(&i_this->mCorePos);
     i_this->mCoreSph.SetR(REG0_F(9) + 210.0f);
     dComIfG_Ccsp_Set(&i_this->mCoreSph);
-    damage_check(i_this);
-    if (i_this->mKiSetCount != 0) {
+    if (!phantom60::pair()) damage_check(i_this);
+    if (!mid && i_this->mKiSetCount != 0) {
         i_this->mKiSetCount = (s8)(i_this->mKiSetCount - 1);
         if (ki_check(i_this) < l_HIO.mKiMax) {
             local_b8->x = cM_rndFX(2500.0f);
@@ -838,6 +935,7 @@ BOOL daBgn2_Execute(bgn2_class* i_this) {
     }
     i_this->mAcch.CrrPos(dComIfG_Bgsp());
     return TRUE;
+    });
 }
 
 /* WWHD glue

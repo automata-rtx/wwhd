@@ -9,6 +9,7 @@
  * accessors used here (rndRotEye, mbIsDead, ...) read its layout from d_a_daiocta_eye.h.
  */
 #include "d/actor/d_a_daiocta.h"
+#include "d/actor/d_a_mini_hybrid.h"
 #include "d/actor/d_a_daiocta_eye.h"
 #include "d/actor/d_a_daiocta_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule addendum) */
 
@@ -901,6 +902,27 @@ void daDaiocta_c::modeAppearInit() {
     }
 }
 
+// FORK: split the vertical chase before applying the 0.1 arrival test.
+// The capped part can cross into the exponential branch during a pair.
+struct OctRise {
+    float water, middle, remainder;
+};
+static void oct_rise(daDaiocta_c* a, cXyz* target) {
+    OctRise rise{};
+    const float limit = l_HIO.mAppearRiseStep;
+    if (hybridMini::pair(a, rise)) {
+        if (a->current.pos.y == rise.middle && target->y == rise.water) {
+            a->current.pos.y = rise.middle + rise.remainder;
+        } else {
+            const float dt = t60_set_dt(.5f);
+            DaioctaHD_cLib_addCalcPos2(A(&a->current.pos), target, .1f, limit);
+            t60_set_dt(dt);
+        }
+    } else {
+        DaioctaHD_cLib_addCalcPos2(A(&a->current.pos), target, .1f, limit);
+    }
+}
+
 /* 0211B7D8 */
 void daDaiocta_c::modeAppear() {
     auto* i_this = this;
@@ -941,8 +963,7 @@ void daDaiocta_c::modeAppear() {
             DaioctaBits<u32>(sp2C->x) = (u32)DaioctaBits<u32>(i_this->current.pos.x);
             fcpy(A(sp2C.get()) + 8, t + 0x31C);
             DaioctaBits<u32>(sp2C->y) = (u32)DaioctaBits<u32>(i_this->mWaterY);
-            DaioctaHD_cLib_addCalcPos2(A(&i_this->current.pos), sp2C.get(), 0.1f,
-                                       f32(l_HIO.mAppearRiseStep)); /* cLib_addCalcPos2 */
+            oct_rise(i_this, sp2C.get());
             gabi::Local<cXyz> d;
             f32 dist = oct_abs(A(&i_this->current.pos), A(sp2C.get()), d);
             if (dist < 1900.0f && i_this->mEnterSePlayed == 0) {
@@ -955,7 +976,12 @@ void daDaiocta_c::modeAppear() {
                 i_this->modeProc(daDaiocta_c::PROC_INIT_e, daDaiocta_c::MODE_WAIT);
             } else {
                 s16 target = fopAcM_searchActorAngleY(i_this, dComIfGp_getPlayer(0));
+                bool turned = false;
+                const bool half = hybridMini::pair(i_this, turned) && turned;
+                const float dt = t60::dt();
+                if (half) t60_set_dt(.5f);
                 cLib_addCalcAngleS2(gabi::at<be<s16>>(t + 0x32A), target, 4, l_HIO.mAppearTurnStep);
+                if (half) t60_set_dt(dt);
             }
         }
     }
@@ -1407,8 +1433,68 @@ void daDaiocta_c::setWater() {
     i_this->mWaterY = h;
 }
 
+// Install this step's root before the node callbacks write the endpoints
+// and centers used by the body and independent children.
+static void oct_pose(daDaiocta_c* a) {
+    PSMTXTrans(&l_matrixStack, a->current.pos.x, a->current.pos.y, a->current.pos.z);
+    mDoMtx_ZXYrotM(&l_matrixStack, a->shape_angle.x, a->shape_angle.y, a->shape_angle.z);
+    oct_setBaseTRMtxQ(u32(DaioctaGuest<mDoExt_McaMorf>(a->mpMorf.v)->mpModel.v));
+    DaioctaHD_mDoExt_McaMorf_calc(a->mpMorf.v);
+    a->eyePos.copy(a->current.pos);
+    a->attention_info.position.copy(a->current.pos);
+}
+
+struct OctMotion { bool suction; };
+static void oct_midpoint(daDaiocta_c* a) {
+    // Suction and sinking are scripted. The live body has six spheres and
+    // seventeen capsules driven by nodeControl, including the distal tips.
+    if (a->mMode < daDaiocta_c::MODE_APPEAR || a->mMode > daDaiocta_c::MODE_DAMAGE_BOMB) return;
+    OctMotion step{};
+    if (a->mMode != daDaiocta_c::MODE_APPEAR) {
+        const float distance = fopAcM_searchActorDistanceXZ(a, dComIfGp_getPlayer(0));
+        const s16 angle = fopAcM_searchActorAngleY(a, dComIfGp_getPlayer(0));
+        step.suction = distance < l_HIO.mSuckRange &&
+            cLib_distanceAngleS(s16(a->shape_angle.y + l_HIO.mSuckAngleOffset), angle) < l_HIO.mSuckAngle;
+    }
+    hybridMini::pair(a, step, true);
+    a->setWater();
+    DaioctaHD_mDoExt_McaMorf_play(a->mpMorf.v, 0, 0, 0);
+    dBgS_Acch_CrrPos(&a->mAcch, dComIfG_Bgsp());
+    if (a->mMode == daDaiocta_c::MODE_APPEAR) {
+        const u32 id = A(fopAcM_SearchByID(a->mAuzuId));
+        if (id && DaioctaGuest<daObjAuzu::Act_c>(id)->mScaleAnimFactor > .999f) {
+            const float y = a->current.pos.y, water = a->mWaterY;
+            const float gap = water - y, cap = l_HIO.mAppearRiseStep;
+            const bool capped = std::fabs(gap) * .1f > cap;
+            const float move = capped ? (gap < 0 ? -cap : cap) : gap * .1f;
+            const float mid = y + (capped ? move * .5f : gap * t60_ratio(.1f, .5f));
+            a->current.pos.y = mid;
+            bool turn = std::fabs(water - (y + move)) > .1;
+            OctRise rise{water, mid, (y + move) - mid};
+            hybridMini::pair(a, rise, true);
+            hybridMini::pair(a, turn, true);
+            if (turn)
+                cLib_addCalcAngleS2(gabi::at<be<s16>>(A(a) + 0x32A),
+                                    fopAcM_searchActorAngleY(a, dComIfGp_getPlayer(0)), 4,
+                                    l_HIO.mAppearTurnStep);
+        }
+    } else {
+        a->current.pos.y = a->mWaterY;
+    }
+    oct_pose(a);
+    a->setCollision();
+    a->setMtx();
+}
+
 /* 0211AE68 */
 bool daDaiocta_c::_execute() {
+    if (!fork60::step()) return false;
+    if (hybridMini::middle()) {
+        oct_midpoint(this);
+        return false;
+    }
+    OctMotion step{};
+    const bool half = hybridMini::pair(this, step);
     /* true60: the whole frame on the tick30 step (end at every return) */
     t60w::Guard<daDaiocta_c> t60g(this, daiocta_t60::ops());
     if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
@@ -1427,10 +1513,10 @@ bool daDaiocta_c::_execute() {
             s16 angle_y = fopAcM_searchActorAngleY(i_this, dComIfGp_getPlayer(0));
             s32 dist_angle_s =
                 cLib_distanceAngleS((s16)((s16)i_this->shape_angle.y + l_HIO.mSuckAngleOffset), angle_y);
-            if (dist < l_HIO.mSuckRange) {
+            if (step.suction || dist < l_HIO.mSuckRange) {
                 s32 m = i_this->mMode;
                 if (m != daDaiocta_c::MODE_DEMO && m != daDaiocta_c::MODE_DELETE &&
-                    dist_angle_s < l_HIO.mSuckAngle) {
+                    (step.suction || dist_angle_s < l_HIO.mSuckAngle)) {
                     i_this->modeProc(daDaiocta_c::PROC_INIT_e, daDaiocta_c::MODE_DEMO);
                 }
             }
@@ -1452,9 +1538,13 @@ bool daDaiocta_c::_execute() {
             DaioctaBits<u32>(i_this->eyePos.y) = y;
             i_this->isLivingEye();
             mDoExt_baseAnm_play(&i_this->mBrkAnm1);
+            const float dt = t60::dt();
+            if (half) t60_set_dt(.5f);
             DaioctaHD_mDoExt_McaMorf_play((u32)i_this->mpMorf.v, 0u, 0u,
                                           0u);                    /* mpMorf->play(NULL, 0, 0) */
-            DaioctaHD_mDoExt_McaMorf_calc((u32)i_this->mpMorf.v); /* mpMorf->calc() */
+            if (!half) DaioctaHD_mDoExt_McaMorf_calc((u32)i_this->mpMorf.v);
+            else if (mode == daDaiocta_c::MODE_DEMO) oct_pose(i_this);
+            if (half) t60_set_dt(dt);
             i_this->setRotEye();
             dBgS_Acch_CrrPos(&i_this->mAcch, dComIfG_Bgsp());
             DaioctaBits<u8>(i_this->tevStr.mRoomNo) =
@@ -1465,7 +1555,25 @@ bool daDaiocta_c::_execute() {
         }
     }
     i_this->modeProc(daDaiocta_c::PROC_EXEC_e, daDaiocta_c::MODE_NULL);
+    // A fast eye must not clear its notification before this slower reader
+    // runs. Retire both flags together after native death/damage priority.
+    if (hybridMini::paired()) {
+        for (int i = 0; i < 12; ++i) {
+            if (!*DaioctaArray(i_this->mEyeAlloc, i)) continue;
+            const u32 addr = oct_eye(t, i);
+            if (!addr) continue;
+            auto* eye = gabi::at<daDaiocta_Eye_c>(addr);
+            if (eye->mpParentActor.v != t) continue;
+            eye->mbIsDamaged = 0;
+            eye->mbIsDamagedBomb = 0;
+        }
+    }
     if (i_this->mMode != daDaiocta_c::MODE_HIDE) {
+        if (half && mode != daDaiocta_c::MODE_DEMO) {
+            const float dt = t60_set_dt(.5f);
+            oct_pose(i_this);
+            t60_set_dt(dt);
+        }
         i_this->setCollision();
         i_this->setAnm();
         i_this->setMtx();

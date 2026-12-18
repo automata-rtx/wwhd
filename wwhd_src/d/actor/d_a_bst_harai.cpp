@@ -1,5 +1,6 @@
 // Gohdan sweeps a hand around the room; verified HD attack state machine.
 #include "d/actor/d_a_bst_hana.h"
+#include "d/actor/d_a_tower_hybrid.h"
 #include "d/d_com_inf_game.h"
 #include <cmath>
 
@@ -8,6 +9,7 @@ using namespace bst_attack_names;
 // Gohdan's sweeping hand attack; verified against the original HD routine.
 /* 020E9AA0 */
 static void harai_attack(bst_class* actor) {
+    const bool first = fork60::boss::paired() && !t60::tick30();
     bst_class* i_this = actor;
 
     dComIfGp_get(); // HD: retain the otherwise unused play lookup.
@@ -55,7 +57,7 @@ static void harai_attack(bst_class* actor) {
         f32 radius = gabi::fadds_ppc(REG0_F(5), 2000.0f);
         s16 timer = static_cast<s16>(i_this->mTimers[0]);
         i_this->mMoveParam.x = radius;
-        if (timer == 0) {
+        if (!first && timer == 0) {
             s16 currentState = static_cast<s16>(i_this->mDamage);
             i_this->mDamage = (s16)(currentState + 1);
             s16 duration = REG0_S(6);
@@ -88,7 +90,7 @@ static void harai_attack(bst_class* actor) {
             f32 boundary = 1700.0f;
             finish = radius > boundary;
         }
-        if (finish) {
+        if (!first && finish) {
             s16 currentState = static_cast<s16>(i_this->mDamage);
             i_this->current.angle.x = 0;
             i_this->mTimers[0] = 30;
@@ -100,7 +102,7 @@ static void harai_attack(bst_class* actor) {
         f32 deceleration = gabi::fadds_ppc(REG0_F(13), 3.0f);
         moveMode = 1;
         cLib_addCalc0(&i_this->speedF, scale, deceleration);
-        if (static_cast<s16>(i_this->mTimers[0]) == 0) {
+        if (!first && static_cast<s16>(i_this->mTimers[0]) == 0) {
             i_this->mActionType = bst_class::ACTION_FLY_e;
             i_this->mDamage = 0;
             f32 random = cM_rndF(speed);

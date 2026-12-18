@@ -3,6 +3,7 @@
  * only stubs for d_a_pz), verified against cking.rpx.
  */
 #include "d/actor/d_a_pz.h"
+#include "d/actor/d_a_gnd_step.h"
 #include "d/actor/d_a_pz_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule NPC form) */
 
 static PzRegistrationHD l_materialRegistration;
@@ -261,14 +262,31 @@ void daPz_c::setEyeBtp(int i_idx) {
                         "m_pz_mouth", "m_pz_shadowL", "m_pz_shadowR");
 }
 
+static kingStep::Owner pzActive{};
+struct Stride {
+    f32 target, middle, last, rest;
+    s16 yaw;
+    f32 x, y, z;
+};
+static Stride pzStride{};
+
 /* 02454B7C */
 BOOL daPz_c::_execute() {
-    t60w::Guard<daPz_c> t60g(this, pz_t60::ops()); /* true60: the whole frame on the tick30 step */
-    if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
-        return TRUE;
-    t60g.model = true;
+    auto& active = pzActive;
+    // The other placement has no bow and belongs to the stage event.
+    const bool battle = mArg == 0 && kingStep::physical();
+    const bool opening = battle && !t60::tick30();
+    const bool physical = opening || (battle && active.adjacent(this));
+    active = {};
+    std::optional<t60w::Guard<daPz_c>> whole;
+    if (!physical) {
+        whole.emplace(this, pz_t60::ops());
+        if (whole->skip) return TRUE;
+        whole->model = true;
+    }
+    if (opening && demoActorID) return TRUE;
 
-    if (l_HIO.mbDebugWarpToPlayer != 0) {
+    if (!opening && l_HIO.mbDebugWarpToPlayer != 0) {
         /* HIO: warp in front of Link */
         modeProc(PROC_INIT_e, MODE_WAIT);
         fopAc_ac_c* link = dComIfGp_getLinkPlayer();
@@ -282,20 +300,20 @@ BOOL daPz_c::_execute() {
         current.pos.x = gabi::fnmsubs(200.0f, cM_ssin((u16)link->shape_angle.y), x);
         current.pos.z = gabi::fnmsubs(200.0f, cM_scos((u16)link->shape_angle.y), z);
     }
-    setFallSplash();
+    if (!opening) setFallSplash();
     getGndPos();
     mbEyesFollowGanondorf = 0;
     if (mbHasGanondorf)
         mbEyesFollowGanondorf = (u8)checkEyeArea(&mGanondorfPosCurrent);
     s32 mode = mMode;
     gravity = l_HIO.mGravity;
-    if (mode != 6 && mode != 5 && mAfraidRequest != 0)
+    if (!opening && mode != 6 && mode != 5 && mAfraidRequest != 0)
         modeProc(PROC_INIT_e, MODE_AFRAID);
-    setRipple();
-    if (mMode != MODE_DOWN && mBattlePhase == 1)
+    if (!opening) setRipple();
+    if (!opening && mMode != MODE_DOWN && mBattlePhase == 1)
         modeProc(PROC_INIT_e, MODE_DOWN);
     setJntStatus();
-    if (demo()) {
+    if (!opening && demo()) {
         mDoExt_baseAnm_play(&mBtkAnm);
         mDoExt_baseAnm_play(&mBrkAnm);
         setMtx();
@@ -305,15 +323,15 @@ BOOL daPz_c::_execute() {
     current.angle.z = shape_angle.z;
     current.angle.y = shape_angle.y;
     current.angle.x = shape_angle.x;
-    mpMorf->calc();
+    if (!physical) mpMorf->calc();
     pzEnemyFire(&mEnemyFire);     /* enemy_fire */
     if (pzEnemyIce(&mEventIce)) { /* enemy_ice */
         J3DModel_setBaseTRMtx(mpMorf->getModel(), mDoMtx_stack_c::get());
         return TRUE;
     }
-    if (mAnm == ANM_WAKE)
+    if (!opening && mAnm == ANM_WAKE)
         setHeadSplash();
-    if (mArg == 0 && (mBattlePhase == 0 || mBattlePhase == 2) && mAutoTalkOff == 0 && mMode != MODE_ATTACK_WAIT &&
+    if (!opening && mArg == 0 && (mBattlePhase == 0 || mBattlePhase == 2) && mAutoTalkOff == 0 && mMode != MODE_ATTACK_WAIT &&
         mMode != MODE_ATTACK && mMode != MODE_DOWN && mMode != MODE_TALK &&
         pzCLib_calcTimer(&mTalkWaitTimer) == 0) {
         gabi::Local<be<u32>> gndId;
@@ -327,11 +345,43 @@ BOOL daPz_c::_execute() {
             }
         }
     }
-    checkOrder();
+    if (!opening) checkOrder();
+    // Only the fighting modes call checkTgHit. In particular a scripted
+    // knockdown can take over between contact and the next execute.
+    const bool readsHit = mMode == MODE_ATTACK || mMode == MODE_ATTACK_WAIT ||
+                          mMode == MODE_MOVE || mMode == MODE_FOLLOW || mMode == MODE_DEFEND ||
+                          mMode == MODE_SIDE_STEP || mMode == MODE_BACK_STEP;
+    const bool unread = physical && !readsHit && mCyl.ChkTgHit();
     modeProc(PROC_EXEC_e, MODE_KEEP);
-    eventOrder();
+    if (!opening) eventOrder();
     setAttention();
-    cLib_addCalc2(&speedF, mTargetSpeed, 0.3f, 4.0f);
+    // posMoveF integrates gravity itself at dt=.5. Its planar input is
+    // the velocity-first chase, whose displacement needs the -dv/8 term relative to half the closing speed.
+    auto& stride = pzStride;
+    f32 storedSpeed = 0.f;
+    if (!physical) {
+        cLib_addCalc2(&speedF, mTargetSpeed, 0.3f, 4.0f);
+    } else if (!opening && speedF == stride.middle && mTargetSpeed == stride.target) {
+        speedF = stride.rest;
+        storedSpeed = stride.last;
+    } else {
+        if (opening) {
+            active.start(this);
+            stride.x = old.pos.x; stride.y = old.pos.y; stride.z = old.pos.z;
+            stride.yaw = current.angle.y;
+        }
+        f32 before = speedF;
+        {
+            auto command = kingStep::Command{};
+            cLib_addCalc2(&speedF, mTargetSpeed, 0.3f, 4.0f);
+        }
+        stride.target = mTargetSpeed;
+        stride.last = speedF;
+        storedSpeed = stride.middle = (before + stride.last) * .5f;
+        const f32 correction = (stride.last - before) * .25f;
+        speedF = stride.last - correction;
+        stride.rest = stride.last + correction;
+    }
     if (mObjAcch.ChkGroundHit()) {
         u32 snd = dBgS_GetMtrlSndId(
             dComIfG_Bgsp(),
@@ -344,18 +394,40 @@ BOOL daPz_c::_execute() {
     }
     pzMorfPlay(mpBowMcaMorf.get(), 0, 0, 0);
     mDoExt_baseAnm_play(&mBrkAnm);
-    playEyeAnm();
-    if (l_HIO.mDebugAnm != 0)
+    if (!opening) playEyeAnm();
+    if (!opening && l_HIO.mDebugAnm != 0)
         setAnm((s8)l_HIO.mDebugAnm, 0, 0xF);
+    if (physical) current.angle.y = stride.yaw;
     fopAcM_posMoveF(this, nullptr);
+    if (physical) {
+        speedF = storedSpeed;
+        speed.x = storedSpeed * cM_ssin(current.angle.y);
+        speed.z = storedSpeed * cM_scos(current.angle.y);
+    }
     mObjAcch.CrrPos(dComIfG_Bgsp());
-    if (!dComIfGp_event_runCheck()) /* !dComIfGp_event_runCheck() */
+    if (!unread && !dComIfGp_event_runCheck())
         setCollision(30.0f, 130.0f);
-    setAnmRunSpeed();
+    if (!physical) {
+        setAnmRunSpeed();
+    } else if (!opening) {
+        // The rate and footfall events use the full travelled chord.
+        const f32 x = old.pos.x, y = old.pos.y, z = old.pos.z;
+        old.pos.set(stride.x, stride.y, stride.z);
+        setAnmRunSpeed();
+        old.pos.set(x, y, z);
+    }
     current.angle.x = shape_angle.x;
     current.angle.y = shape_angle.y;
     current.angle.z = shape_angle.z;
     setMtx();
+    if (physical) {
+        mpMorf->calc();
+        J3DModel_setBaseTRMtx(mpBowMcaMorf->getModel(), getAnmMtx(mpMorf->getModel(), PZ_JNT_HAND_R1_e));
+        mpBowMcaMorf->calc();
+        eyePos.copy(mEyePos2);
+        attention_info.position.copy(mEyePos);
+        attention_info.position.y = mEyePos.y + l_HIO.mAttentionYOffset;
+    }
     settingTevStruct(dKy_getEnvlight(), TEV_TYPE_ACTOR, &current.pos, &tevStr);
     return TRUE;
 }

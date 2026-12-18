@@ -9,6 +9,7 @@
  */
 #include "d/actor/d_a_bmdfoot.h"
 #include "d/actor/d_a_bmdfoot_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule), the draw's light state */
+#include "d/actor/d_a_bmd_btd_hybrid.h"
 
 enum {
     dRes_INDEX_BMDFOOT_BCK_ASI_ATTACK1_e = 5,
@@ -238,6 +239,166 @@ static inline void sph_set(dCcD_Sph* sph, cXyz* c, f32 r) {
     sph->SetR(r);
 }
 
+// FORK: body attack matrices are read BEFORE play. Save their origins
+// for the closing read, and use the intervening half pose of that same
+// joint next interval. The underground model is read AFTER play.
+struct FootStroke : fork60::forest::Pair {
+    fork60::forest::Point before[18], half[18];
+    bool history, chasing, near;
+    fork60::forest::Point player, middle;
+    fork60::forest::Point ug;
+    s16 heading;
+    float distance;
+};
+static FootStroke footStrokes[8];
+static FootStroke& footStroke(bmdfoot_class* a) {
+    return footStrokes[fopAcM_GetParam(a) & 7];
+}
+static void footRoot(bmdfoot_class* i_this) {
+    fopAc_ac_c* actor = i_this;
+    s16 sVar1 = (s16)((fopAcM_GetParam(actor) & 0xF) << 13);
+    cMtx_YrotS(calc_mtx(), boss->shape_angle.y);
+    cMtx_XrotM(calc_mtx(), boss->shape_angle.x);
+    cMtx_ZrotM(calc_mtx(), boss->shape_angle.z);
+    cMtx_YrotM(calc_mtx(), sVar1);
+    actor->current.angle.y = (s16)(sVar1 + boss->shape_angle.y);
+    gabi::Local<cXyz> local_20;
+    local_20->x = 0.0f;
+    local_20->y = 0.0f;
+    local_20->z = 180.0f;
+    gabi::Local<cXyz> cStack_2c;
+    MtxPosition(local_20, cStack_2c);
+    gabi::Local<cXyz> sum;
+    cXyz_pl(&boss->current.pos, sum, cStack_2c);
+    actor->current.pos.copy(*sum);
+}
+
+static void footOrigins(J3DModel* model, fork60::forest::Point* points) {
+    gabi::Local<cXyz> zero, point;
+    zero->set(0, 0, 0);
+    for (int j = 0; j < 18; ++j) {
+        PSMTXCopy(Bmdfoot_getAnmMtx(model, j), calc_mtx());
+        MtxPosition(zero, point);
+        points[j].read(*point);
+    }
+}
+static void footHalf(bmdfoot_class* i_this) {
+    using namespace fork60::forest;
+    auto& stroke = footStroke(i_this);
+    auto* actor = i_this;
+    const bool consecutive = stroke.history && stroke.owner == actor->mBsPcId &&
+                             fork60::hit_clock::stamp() - stroke.stamp == 2;
+    stroke.begin(actor->mBsPcId);
+    stroke.chasing = false;
+    stroke.ug.read(i_this->mUgPos);
+    stroke.heading = i_this->mUgAngle.y;
+    stroke.distance = i_this->mUgDistance;
+    footRoot(i_this);
+    const int action = i_this->mAction, mode = i_this->mMode;
+    auto* body = i_this->mpBodyVineMorf.get();
+    if (action == Bmdfoot_Attack1 || action == Bmdfoot_Attack2)
+        footOrigins(body->getModel(), stroke.before);
+    const s16 aim = i_this->mAimAngle;
+    if (action == Bmdfoot_Attack1) {
+        s16 desired = s16(fopAcM_searchPlayerAngleY(actor) - actor->current.angle.y);
+        const int cap = l_HIO.mAttackAngle;
+        desired = desired > cap ? cap : desired < -cap ? -cap : desired;
+        i_this->mAimAngle = turn(aim, desired, 4, gabi::ftoi(i_this->mAimSpeed + 128.f));
+        if (mode == 4) {
+            for (int i = 0; i < 5; ++i) {
+                const int j = ((i_this->mFrameCounter + 1) & 7) + col_joint1.values[i];
+                gabi::Local<cXyz> center;
+                (consecutive ? stroke.half[j] : stroke.before[j]).write(*center);
+                sph_set(&i_this->mSph[i], center, 40.f);
+                i_this->mSph[i].OnAtSPrmBit(1);
+                i_this->mSph[i].OffCoSPrmBit(1);
+                dComIfG_Ccsp_Set(&i_this->mSph[i]);
+            }
+        }
+    } else if (action == Bmdfoot_Attack2) {
+        gabi::Local<cXyz> center, zero;
+        zero->set(0,0,0);
+        (consecutive ? stroke.half[6] : stroke.before[6]).write(*center);
+        sph_set(&i_this->mSph[4], center, 50.f);
+        i_this->mSph[4].OffAtSPrmBit(1);
+        i_this->mSph[4].OnCoSPrmBit(1);
+        dComIfG_Ccsp_Set(&i_this->mSph[4]);
+        if (mode >= 3 && mode <= 6) {
+            if (i_this->mUgMode == 2) {
+                gabi::Local<cXyz> diff;
+                auto& target = dComIfGp_getPlayer(0)->current.pos;
+                stroke.chasing = true;
+                stroke.player.read(target);
+                cXyz_mi(&target, diff, &i_this->mUgPos);
+                stroke.near = std_sqrtf(PSVECSquareMag(diff)) < 300.f;
+                float amp = std_sqrtf(PSVECSquareMag(diff)) * 10.f;
+                const float wave = cM_ssin((i_this->mFrameCounter + 1) * 2000);
+                const s16 goal = s16(cM_atan2s(diff->x, diff->z) +
+                                     gabi::ftoi(wave * (amp > 10000.f ? 10000.f : amp)));
+                const s16 heading = turn(stroke.heading, goal, 16, 0x2000);
+                i_this->mUgAngle.y = heading;
+                // Native travel is along the commanded (post-steer) axis.
+                const s16 delta = s16(goal - stroke.heading) / 16;
+                cMtx_YrotS(calc_mtx(), s16(stroke.heading + delta));
+                zero->z = 10.f;
+                MtxPosition(zero, center);
+                PSVECAdd(&i_this->mUgPos, center, &i_this->mUgPos);
+                i_this->mUgDistance = stroke.distance + 10.f;
+                stroke.middle.read(i_this->mUgPos);
+                cXyz_mi(&target, diff, &i_this->mUgPos);
+                stroke.near |= std_sqrtf(PSVECSquareMag(diff)) < 300.f;
+                zero->z = 0;
+            }
+            MtxTrans(i_this->mUgPos.x, i_this->mUgPos.y, i_this->mUgPos.z, false);
+            cMtx_YrotM(calc_mtx(), i_this->mUgAngle.y);
+            auto* floor = i_this->mpFloorVineMorf.get();
+            floor->getModel()->setBaseTRMtx(calc_mtx());
+            pose(floor, (cXyz*)nullptr);
+            if (mode == 5) {
+                for (int i = 0; i < 4; ++i) {
+                    PSMTXCopy(Bmdfoot_getAnmMtx(floor->getModel(), col_joint2.values[i]), calc_mtx());
+                    MtxPosition(zero, center);
+                    sph_set(&i_this->mSph[i], center, 40.f);
+                    dComIfG_Ccsp_Set(&i_this->mSph[i]);
+                }
+            }
+        }
+    }
+    MtxTrans(actor->current.pos.x, actor->current.pos.y, actor->current.pos.z, false);
+    cMtx_YrotM(calc_mtx(), (s16)(actor->current.angle.y + i_this->mAimAngle));
+    cMtx_XrotM(calc_mtx(), actor->current.angle.x);
+    cMtx_ZrotM(calc_mtx(), (s16)(actor->current.angle.z + i_this->mAimAngle * 2));
+    J3DModel* model = i_this->mpBodyVineMorf->getModel();
+    model->setBaseTRMtx(calc_mtx());
+    // Joint callbacks read spring angles during calc. The native
+    // after-calc relaxation is also the next interval's starting pose.
+    float springX[17], springZ[17];
+    for (int i=2; i<=16; ++i) {
+        auto& joint = i_this->mJointRot[i];
+        springX[i] = joint.x;
+        springZ[i] = joint.z;
+        const float angle = cM_ssin(i_this->mSwayPhase + i * 9000) * i_this->mJointSwayAmp[i];
+        if (action == Bmdfoot_Damage && mode == 1 && i_this->mTimers[0] > 1)
+            joint.x = ease(joint.x, -(gabi::fmadds(float(i), .03f, .05f) +
+                           float(fopAcM_GetParam(i_this) & 15) * .01f), .1f, REG_F(14,4)+.1f);
+        else if (action == Bmdfoot_Wait && mode == -1)
+            joint.x = ease(joint.x, float(16-i) * .003f, .1f, .008f);
+        else joint.x = ease(joint.x, 0, .05f, .005f);
+        joint.z = action == Bmdfoot_Attack1 && mode == 3 ?
+                  ease(joint.z, 0, .1f, .05f) : ease(joint.z, angle, .05f, .01f);
+    }
+    pose(body, (cXyz*)nullptr);
+    for (int i=2; i<=16; ++i) {
+        i_this->mJointRot[i].x = springX[i];
+        i_this->mJointRot[i].z = springZ[i];
+    }
+    footOrigins(model, stroke.half);
+    stroke.history = true;
+    stroke.half[16].write(i_this->mTipPos);
+    if (i_this->mTipPos.y < boss->mGroundY) i_this->mTipPos.y = boss->mGroundY;
+    i_this->mAimAngle = aim;
+}
+
 static inline void attack_1(bmdfoot_class* i_this) {
     fopAc_ac_c* actor = i_this;
     gabi::Local<cXyz> local_5c;
@@ -325,6 +486,9 @@ static inline void attack_1(bmdfoot_class* i_this) {
         for (int i = 0; i < 5; i++) {
             PSMTXCopy(Bmdfoot_getAnmMtx(model, (i_this->mFrameCounter & 7U) + col_joint1.values[i]), calc_mtx());
             MtxPosition(local_5c, cStack_68);
+            auto& stroke = footStroke(i_this);
+            if (stroke.valid && fork60::mode() == 1)
+                (stroke.before[(i_this->mFrameCounter & 7U) + col_joint1.values[i]]).write(*cStack_68);
             sph_set(&i_this->mSph[i], cStack_68, 40.0f);
             i_this->mSph[i].OnAtSPrmBit(1);  /* OnAtSetBit */
             i_this->mSph[i].OffCoSPrmBit(1); /* OffCoSetBit */
@@ -354,6 +518,19 @@ static int ug_move(bmdfoot_class* i_this) {
     }
     case 2: {
         gabi::Local<cXyz> diff;
+        auto& stroke = footStroke(i_this);
+        const bool split = fork60::mode() == 1 && stroke.valid && stroke.chasing;
+        const auto& pos = player->current.pos;
+        const bool steady = split && pos.x == stroke.player.x && pos.y == stroke.player.y &&
+            pos.z == stroke.player.z && i_this->mUgPos.x == stroke.middle.x &&
+            i_this->mUgPos.z == stroke.middle.z;
+        // Only a continuous, unchanged command can sum from the old
+        // origin. Otherwise steer the remaining ten units from here.
+        if (steady) {
+            stroke.ug.write(i_this->mUgPos);
+            i_this->mUgAngle.y = stroke.heading;
+            i_this->mUgDistance = stroke.distance;
+        }
         cXyz_mi(&player->current.pos, diff, &i_this->mUgPos);
         gabi::Local<cXyz> local_64;
         local_64->copy(*diff);
@@ -364,17 +541,21 @@ static int ug_move(bmdfoot_class* i_this) {
         f32 dVar6 = cM_ssin(i_this->mFrameCounter * 2000);
         s16 r28 = (s16)gabi::ftoi(dVar6 * dVar5);
         s16 r4 = (s16)(r28 + cM_atan2s(local_64->x, local_64->z));
-        cLib_addCalcAngleS2(&i_this->mUgAngle.y, r4, 0x10, 0x2000);
+        if (split && !steady)
+            i_this->mUgAngle.y = fork60::forest::turn(i_this->mUgAngle.y, r4, 16, 0x2000);
+        else
+            cLib_addCalcAngleS2(&i_this->mUgAngle.y, r4, 0x10, 0x2000);
         gabi::Local<cXyz> local_4c;
         local_4c->y = 0.0f;
         local_4c->x = 0.0f;
-        local_4c->z = 20.0f;
+        local_4c->z = split && !steady ? 10.f : 20.f;
         cMtx_YrotS(calc_mtx(), i_this->mUgAngle.y);
         gabi::Local<cXyz> cStack_58;
         MtxPosition(local_4c, cStack_58);
         PSVECAdd(&i_this->mUgPos, cStack_58, &i_this->mUgPos);
         i_this->mUgDistance = i_this->mUgDistance + local_4c->z;
-        if (std_sqrtf(PSVECSquareMag(local_64)) < 300.0f || i_this->mUgDistance > 3000.0f) {
+        if ((split && stroke.near) || std_sqrtf(PSVECSquareMag(local_64)) < 300.0f ||
+            i_this->mUgDistance > 3000.0f) {
             i_this->mUgMode = 10;
             if (i_this->mLAttackSmoke01CB.getEmitter() != nullptr) {
                 Bmdfoot_smokeEnd(&i_this->mLAttackSmoke01CB);
@@ -516,6 +697,8 @@ static inline void attack_2(bmdfoot_class* i_this) {
     }
     PSMTXCopy(Bmdfoot_getAnmMtx(i_this->mpBodyVineMorf->getModel(), 6 /* ASI5 */), calc_mtx());
     MtxPosition(local_3c, local_48);
+    if (fork60::mode() == 1 && footStroke(i_this).valid)
+        (footStroke(i_this).before[6]).write(*local_48);
     sph_set(&i_this->mSph[4], local_48, 50.0f);
     i_this->mSph[4].OffAtSPrmBit(1); /* OffAtSetBit */
     i_this->mSph[4].OnCoSPrmBit(1);  /* OnCoSetBit */
@@ -605,23 +788,8 @@ static inline void end(bmdfoot_class* i_this) {
 }
 
 static inline void move(bmdfoot_class* i_this) {
-    fopAc_ac_c* actor = i_this;
     if (boss != nullptr) {
-        s16 sVar1 = (s16)((fopAcM_GetParam(actor) & 0xF) << 13);
-        cMtx_YrotS(calc_mtx(), boss->shape_angle.y);
-        cMtx_XrotM(calc_mtx(), boss->shape_angle.x);
-        cMtx_ZrotM(calc_mtx(), boss->shape_angle.z);
-        cMtx_YrotM(calc_mtx(), sVar1);
-        actor->current.angle.y = (s16)(sVar1 + boss->shape_angle.y);
-        gabi::Local<cXyz> local_20;
-        local_20->x = 0.0f;
-        local_20->y = 0.0f;
-        local_20->z = 180.0f;
-        gabi::Local<cXyz> cStack_2c;
-        MtxPosition(local_20, cStack_2c);
-        gabi::Local<cXyz> sum;
-        cXyz_pl(&boss->current.pos, sum, cStack_2c);
-        actor->current.pos.copy(*sum);
+        footRoot(i_this);
         switch ((u16)i_this->mAction) {
         case Bmdfoot_Wait:
             wait(i_this);
@@ -668,7 +836,15 @@ static void* s_a_d_sub(void* search, void* param_2) {
 
 /* 020B5DC4 */
 static BOOL daBmdfoot_Execute(bmdfoot_class* i_this) {
+    if (!fork60::step()) return TRUE;
+    if (fork60::forest::middle()) {
+        boss = static_cast<BmdfootBoss*>(
+            fpcM_Search(gabi::guest_fn(reinterpret_cast<const void*>(s_a_d_sub)), i_this));
+        if (boss) footHalf(i_this);
+        return TRUE;
+    }
     /* true60: the whole frame on the tick30 step (the whole-frame form rule; end at the return) */
+    auto decision = fork60::forest::Decision{};
     t60w::Guard<bmdfoot_class> t60g(i_this, bmdfoot_t60::ops());
     if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
         return TRUE;
@@ -688,7 +864,10 @@ static BOOL daBmdfoot_Execute(bmdfoot_class* i_this) {
     if (i_this->m2C8[0] != 0) {
         i_this->m2C8[0] = i_this->m2C8[0] - 1;
     }
+    auto& stroke = footStroke(i_this);
+    stroke.valid = fork60::mode() == 1 && stroke.finish(i_this->mBsPcId);
     move(i_this);
+    stroke.valid = false;
     MtxTrans(actor->current.pos.x, actor->current.pos.y, actor->current.pos.z, false);
     cMtx_YrotM(calc_mtx(), (s16)(actor->current.angle.y + i_this->mAimAngle));
     cMtx_XrotM(calc_mtx(), actor->current.angle.x);

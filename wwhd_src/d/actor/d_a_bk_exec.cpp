@@ -42,6 +42,10 @@ struct BkT60CalcWords {
     u32 owner, step;
     bool sightReady;
     Vec3f sightEye;
+    // FORK: defence copies the previous TATE joint after damage_check
+    // consumes its prior copy. Delay real midpoint samples by both ticks.
+    Vec3f shieldEnd, guardEnd, shieldMid, guardMid;
+    unsigned shieldSamples;
     s16 head;
     f32 eye[3];
     f32 attn[3];
@@ -55,6 +59,13 @@ static void bk_t60_calc_keep(bk_class* i_this) {
     if (t60::dt() == 1.0f || !t60::first_step())
         return;
     BkT60CalcWords& w = bk_t60_calc_map()[gabi::ea(i_this)];
+    if (!fork60::enemy::midpoint() || !i_this->mHasShield ||
+        w.owner != i_this->mBsPcId || t60_step_counter() - w.step != 2)
+        w.shieldSamples = 0;
+    if (fork60::enemy::midpoint() && i_this->mHasShield) {
+        w.shieldEnd = i_this->mShieldPos.get();
+        w.guardEnd = i_this->mDefenceSphPos.get();
+    }
     w.tag = bk_t60_frame_tag();
     w.owner = i_this->mBsPcId;
     w.step = t60_step_counter();
@@ -82,6 +93,8 @@ static void bk_t60_calc_restore(bk_class* i_this) {
     if (fork60::enemy::pair() && (w.owner != i_this->mBsPcId || t60_step_counter() - w.step != 1))
         return;
     i_this->mHeadAngleY = w.head;
+    if (fork60::enemy::pair() && i_this->mHasShield)
+        i_this->mShieldPos = w.shieldEnd;
     i_this->eyePos.x = w.eye[0];
     i_this->eyePos.y = w.eye[1];
     i_this->eyePos.z = w.eye[2];
@@ -114,6 +127,11 @@ static void bk_t60_calc_publish(bk_class* i_this, bool calculated) {
             w.sightEye = i_this->eyePos.get();
             w.sightReady = true;
         }
+        if (calculated && i_this->mHasShield) {
+            w.guardMid = w.shieldMid;
+            w.shieldMid = i_this->mShieldPos.get();
+            if (w.shieldSamples < 2) ++w.shieldSamples;
+        } else w.shieldSamples = 0;
     }
     i_this->eyePos.x = w.eye[0];
     i_this->eyePos.y = w.eye[1];
@@ -244,6 +262,16 @@ static inline void damage_check(bk_class* i_this) {
      * dispatch does not run, so the frame keeps the guard its dispatch set, as the original frame's Move sees it. */
     if (bk_t60_first())
         i_this->mDefenceSph.SetC(&i_this->mDefenceSphPos);
+    if (fork60::enemy::pair() && i_this->mHasShield) {
+        const auto& w = bk_t60_calc_map()[gabi::ea(i_this)];
+        // Do not turn the disabled sentinel into a live guard on entry.
+        if (w.owner == i_this->mBsPcId && w.tag == bk_t60_frame_tag() &&
+            t60_step_counter() - w.step == unsigned(t60::tick30())) {
+            if (t60::tick30()) i_this->mDefenceSph.mSph.mCenter = w.guardEnd;
+            else if (w.shieldSamples == 2 && w.guardEnd.y != -10000.f)
+                i_this->mDefenceSph.mSph.mCenter = w.guardMid;
+        }
+    }
     if (!bk_t60_ai_held(i_this)) {
         i_this->mDefenceSphPos.y = -10000.0f;
         i_this->mDefenceSph.SetR(-200.0f);

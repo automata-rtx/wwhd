@@ -9,6 +9,9 @@
  */
 #include "d/actor/d_a_bridge.h"
 #include "d/fork_hybrid.h"
+#include "d/actor/fork_surface_rate.h"
+#include "d/actor/fork_rope_contact.h"
+#include <unordered_map>
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
 
 /* functions of d_a_bridge.cpp, called by address */
@@ -227,7 +230,7 @@ static inline void cut_control2(bridge_class *i_this, br_s *pBr) {
 }
 
 /* bridge_move, case 3: the planks follow the ropes, react to riders and hits */
-static inline void bridge_move_normal(bridge_class *i_this, fopAc_ac_c *player) {
+static inline void bridge_move_normal(bridge_class *i_this, fopAc_ac_c *player, bool preview = false) {
     br_s *pBr = &i_this->mBr[0];
     gabi::Local<cXyz> sp2C;
     i_this->mAnmPhase = (s16)(i_this->mAnmPhase + 3000);
@@ -305,7 +308,7 @@ static inline void bridge_move_normal(bridge_class *i_this, fopAc_ac_c *player) 
                     cLib_addCalcAngleS2(&pBr[j].mCutRoll, my_tgt, 4, 0x800);
                     cLib_addCalc2(&pBr[j].mSagY, fVar2 * bridge_getPlankInfluence(j), 1.0f, 15.0f);
 
-                    if ((pBr->mRopeFlags & 3) == 0 && (i_this->mTypeBits & 4) == 0 && (u32)(j + 2) < 5 &&
+                    if (!preview && (pBr->mRopeFlags & 3) == 0 && (i_this->mTypeBits & 4) == 0 && (u32)(j + 2) < 5 &&
                         pBr[j].mPlankRideTimer != 0) {
                         if (dComIfGp_event_runCheck()) {
                             i_this->mBreakCount = 0;
@@ -335,7 +338,7 @@ static inline void bridge_move_normal(bridge_class *i_this, fopAc_ac_c *player) 
                             }
                         }
                     }
-                    if (pBr[j].mRideSag < -200.0f) {
+                    if (!preview && pBr[j].mRideSag < -200.0f) {
                         i_this->mBreakBrNo = i + j;
                         i_this->mMoveProcMode = 4;
                         break;
@@ -362,17 +365,19 @@ static inline void bridge_move_normal(bridge_class *i_this, fopAc_ac_c *player) 
         u8 mPlankRideTimer = pBr->mPlankRideTimer;
         s16 mCutRoll = pBr->mCutRoll;
         s16 mRideRoll = pBr->mRideRoll;
+        pBr->mRotation.z = (s16)(mRideRoll + mCutRoll);
+        if (preview) continue;
         if (mPlankRideTimer != 0) {
             pBr->mPlankRideTimer = mPlankRideTimer - 1;
         }
         pBr->mRideRollTarget = 0;
-        pBr->mRotation.z = (s16)(mRideRoll + mCutRoll);
         cLib_addCalcAngleS2(&pBr->mRideRoll, 0, 4, 0x400);
         cLib_addCalcAngleS2(&pBr->mCutRoll, 0, 4, 0x400);
         cLib_addCalc2(&pBr->mDroopY, -15.0f, 1.0f, 5.0f);
         cLib_addCalc0(&pBr->mSagY, 1.0f, 5.0f);
     }
 
+    if (preview) return;
     s32 mBreakCount = i_this->mBreakCount;
     f32 e0 = i_this->mWavePower;
     f32 e4 = i_this->mSwingPower;
@@ -469,6 +474,8 @@ static inline void bridge_move(bridge_class *i_this) {
     }
 }
 
+#include "d/actor/fork_bridge.h"
+
 /* the rope hit checks of one plank (type 0 bridges: cuttable ropes) */
 static inline void rope_hit(bridge_class *i_this, br_s *pBr, fopAc_ac_c *a_player, int side, u32 *soundId,
                             bool *bVar1) {
@@ -514,7 +521,7 @@ static inline void chain_hit(br_s *pBr, fopAc_ac_c *a_player, int side, u32 *sou
 
 /* the rope fire of one side */
 static inline void rope_fire(bridge_class *i_this, br_s *pBr, int side, bool bGotFlamePos, cXyz *spC0,
-                             cXyz *spA8) {
+                             cXyz *spA8, hybridBridge::Rope *clock, bool mid) {
     cXyz *top = side == 0 ? &pBr->mSide0Pos[1] : &pBr->mSide1Pos[1];
     be<s16> &timer = side == 0 ? pBr->mRope0FireTimer : pBr->mRope1FireTimer;
     gptr<JPABaseEmitter> &emitter = side == 0 ? pBr->mpRope0FireEmitter : pBr->mpRope1FireEmitter;
@@ -525,7 +532,7 @@ static inline void rope_fire(bridge_class *i_this, br_s *pBr, int side, bool bGo
     pBr->mCyl[side].SetC(spA8);
 
     if (timer != 0) {
-        timer = timer - 1;
+        if (!clock || clock->fireMid == mid) timer = timer - 1;
         if (emitter != nullptr) {
             mDoMtx_stack_c::transS(top->x, top->y + 100.0f, top->z);
             BridgeHD::SDK::JPA_setGlobalRTMatrix(gabi::ea(emitter.get()), mDoMtx_stack_c::get());
@@ -536,6 +543,10 @@ static inline void rope_fire(bridge_class *i_this, br_s *pBr, int side, bool bGo
         }
         if (timer == 0) {
             pBr->mRopeFlags = pBr->mRopeFlags & (side == 0 ? 0xE : 0xD);
+            if (clock) {
+                spA8->y = top->y - 10000.0f;
+                pBr->mCyl[side].SetC(spA8);
+            }
         }
     } else if (bGotFlamePos && (i_this->mTypeBits & 9) == 0) {
         spA8->y = spA8->y + 100.0f;
@@ -546,6 +557,7 @@ static inline void rope_fire(bridge_class *i_this, br_s *pBr, int side, bool bGo
         sp48->z = d->z;
         sp48->y = d->y * 0.4f;
         if (std_sqrtf(PSVECSquareMag(sp48)) < 50.0f) {
+            if (clock) clock->fireMid = mid;
             timer = 30;
             emitter = dComIfGp_particle_set(0x80EA /* dPa_name::ID_AK_SN_BRIDGEROPEFIRE00 */, spA8);
         }
@@ -583,22 +595,9 @@ static inline void side_rope_segment(bridge_class *i_this, br_s *pBr, int line, 
     BridgeHD::SDK::himo_cut_control1(gabi::at<cXyz>(segment01));
 }
 
-/* 020E11E8 */
-BOOL daBridge_Execute(bridge_class *i_this) {
-    // FORK: keep the wind solve, rope cuts and CopyBackVtx/Move together
-    // on tick30. Even one extra vertex copy loses the rider's old triangle.
-    if (!fork60::step())
-        return TRUE;
-    t60w::Guard<bridge_class> t60g(i_this, t60objw::Logic<bridge_class>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
-    if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
-        return TRUE;
-    /* HD: no distance culling (GameCube: mbStopDraw); nothing happens during an event while the
-     * rumble timer runs */
-    if (dComIfGp_event_runCheck() && i_this->mRideTimer != 0) {
-        return TRUE;
-    }
+static inline void bridge_update(bridge_class *i_this, hybridBridge::Frame *frame, bool mid) {
     fopAc_ac_c *a_player = dComIfGp_getPlayer(0);
-    if (i_this->mRideTimer != 0) {
+    if (!mid && i_this->mRideTimer != 0) {
         i_this->mRideTimer = i_this->mRideTimer - 1;
     }
 
@@ -606,14 +605,24 @@ BOOL daBridge_Execute(bridge_class *i_this) {
     *reinterpret_cast<be<u32> *>(&wind_vec) = gabi::ea(windDirection);
     wy = cM_atan2s(windDirection->x, windDirection->z);
     *reinterpret_cast<be<u32> *>(&wp) = BridgeHD::SDK::dKyw_get_wind_power();
-    i_this->mFrameCounter = i_this->mFrameCounter + 1;
+    if (!mid) i_this->mFrameCounter = i_this->mFrameCounter + 1;
 
-    if ((i_this->mTypeBits & 2) != 0 && i_this->mpAite == nullptr) {
+    if (!mid && (i_this->mTypeBits & 2) != 0 && i_this->mpAite == nullptr) {
         i_this->mpAite =
             (bridge_class *)fpcM_Search(BridgeHD::SearchPartner /* s_a_b_sub */, i_this); /* search_aite */
     }
 
-    bridge_move(i_this);
+    // Solve for one original interval. Restore physical time before
+    // publishing collision and invoking any surface consumers.
+    const float dt = t60_set_dt(1.f);
+    if (mid) hybridBridge::midpoint(*frame, i_this, a_player);
+    else bridge_move(i_this);
+    t60_set_dt(dt);
+    if (frame && !mid) {
+        if (i_this->mMoveProcMode >= 4) fork60::surface_rate::publish(gabi::ea(i_this), false);
+        for (int i = 0; i < i_this->mBrCount; ++i)
+            if (i_this->mBr[i].mRideSag < -200.f) i_this->mBr[i].mRideSag = 0.f;
+    }
 
     i_this->mSideRopeNum = 0;
     gabi::Local<cXyz> spC0;
@@ -666,7 +675,7 @@ BOOL daBridge_Execute(bridge_class *i_this) {
         if ((pBr->mRopeFlags & 4) != 0) {
             s16 mRopeTopTimer = pBr->mRopeTopTimer;
             if (mRopeTopTimer != 0) {
-                if (mRopeTopTimer > 0) {
+                if (!mid && mRopeTopTimer > 0) {
                     pBr->mRopeTopTimer = mRopeTopTimer - 1;
                 }
                 f32 ratio = (f32)i / (f32)(i_this->mBrCount - 1);
@@ -693,6 +702,15 @@ BOOL daBridge_Execute(bridge_class *i_this) {
 
             u32 soundId = 0;
             bool bVar1 = false;
+            auto hit = [&](int side) {
+                if (!pBr->mCyl[side].ChkTgHit()) return false;
+                if (!frame) return true;
+                auto& clock = frame->clocks[i][side];
+                if (!clock.ready(pBr->mRopeHitTimer[side],mid) ||
+                    !(pBr->mRopeFlags & (1 << side))) return false;
+                clock.hitMid = mid;
+                return true;
+            };
             if ((i_this->mTypeBits & 9) == 0) {
                 if (i_this->mBrCount - i < 3) {
                     pBr->mRopeFlags = 0;
@@ -700,10 +718,10 @@ BOOL daBridge_Execute(bridge_class *i_this) {
                 if (i_this->mBreakBrNo != 0) {
                     pBr->mRopeFlags = pBr->mRopeFlags & 0xC;
                 }
-                if (pBr->mCyl[0].ChkTgHit()) {
+                if (hit(0)) {
                     rope_hit(i_this, pBr, a_player, 0, &soundId, &bVar1);
                 }
-                if (pBr->mCyl[1].ChkTgHit()) {
+                if (hit(1)) {
                     rope_hit(i_this, pBr, a_player, 1, &soundId, &bVar1);
                 }
             } else {
@@ -715,10 +733,10 @@ BOOL daBridge_Execute(bridge_class *i_this) {
                     guard = 1;
                     BridgeHD::getHeaderState()->mChainParticleScale.x = 2.0f;
                 }
-                if (pBr->mCyl[0].ChkTgHit()) {
+                if (hit(0)) {
                     chain_hit(pBr, a_player, 0, &soundId);
                 }
-                if (pBr->mCyl[1].ChkTgHit()) {
+                if (hit(1)) {
                     chain_hit(pBr, a_player, 1, &soundId);
                 }
             }
@@ -730,21 +748,26 @@ BOOL daBridge_Execute(bridge_class *i_this) {
                 mDoAud_seStart(soundId, &pBr->mCtrlPos, 0, dComIfGp_getReverb(fopAcM_GetRoomNo(i_this)));
             }
 
-            rope_fire(i_this, pBr, 0, bGotFlamePos, spC0, spA8);
-            rope_fire(i_this, pBr, 1, bGotFlamePos, spC0, spA8);
+            rope_fire(i_this, pBr, 0, bGotFlamePos, spC0, spA8, frame ? &frame->clocks[i][0] : nullptr, mid);
+            rope_fire(i_this, pBr, 1, bGotFlamePos, spC0, spA8, frame ? &frame->clocks[i][1] : nullptr, mid);
 
+            if (mid && i_this->mMoveProcMode == 3 && i < i_this->mActiveBrCount) {
+                for (unsigned side = 0; side < 2; ++side)
+                    if (pBr->mRopeFlags & (1u << side))
+                        fork60::rope::markBridge(gabi::ea(&pBr->mCyl[side]), i_this->mBsPcId);
+            }
             dComIfG_Ccsp_Set(&pBr->mCyl[0]);
             dComIfG_Ccsp_Set(&pBr->mCyl[1]);
         }
 
         for (int k = 0; k < 2; k++) {
-            if (pBr->mRopeHitTimer[k] != 0) {
+            if (pBr->mRopeHitTimer[k] != 0 && (!frame || frame->clocks[i][k].hitMid == mid)) {
                 pBr->mRopeHitTimer[k] = pBr->mRopeHitTimer[k] - 1;
             }
         }
 
         cMtx_YrotM(calc_mtx(), pBr->mRotationYExtra);
-        if (i >= i_this->mActiveBrCount) {
+        if (!mid && i >= i_this->mActiveBrCount) {
             pBr->mScale.z = 0.0f;
             pBr->mScale.y = 0.0f;
             pBr->mScale.x = 0.0f;
@@ -774,12 +797,12 @@ BOOL daBridge_Execute(bridge_class *i_this) {
 
             if (pBr->mRopeFlags & 1) {
                 copy_words(segment0 + idx * 0xC, gabi::ea(&pBr->mSide0Pos[0]));
-            } else {
+            } else if (!mid) {
                 side_rope_segment(i_this, pBr, 0, segment0, idx, sp84);
             }
             if (pBr->mRopeFlags & 2) {
                 copy_words(segment1 + idx * 0xC, gabi::ea(&pBr->mSide1Pos[0]));
-            } else {
+            } else if (!mid) {
                 side_rope_segment(i_this, pBr, 1, segment1, idx, sp84);
             }
             i_this->mSideRopeNum = i_this->mSideRopeNum + 1;
@@ -840,6 +863,28 @@ BOOL daBridge_Execute(bridge_class *i_this) {
 
     dBgW_Move(i_this->mpBgW);
     settingTevStruct(dKy_getEnvlight(), TEV_TYPE_BG0, &i_this->current.pos, &i_this->tevStr);
+}
+
+/* 020E11E8 */
+BOOL daBridge_Execute(bridge_class *i_this) {
+    if (!fork60::step()) return TRUE;
+    const bool split = fork60::mode() == 1 && t60::steps() == 2 && t60::dt() == .5f &&
+                       i_this->mpBgW && i_this->mBrCount >= 2 && i_this->mBrCount <= 50 &&
+                       i_this->mMoveProcMode >= 3 && i_this->mMoveProcMode <= 5;
+    if (split && !(dComIfGp_event_runCheck() && i_this->mRideTimer != 0)) {
+        const bool mid = !t60::tick30();
+        if (auto *interval = hybridBridge::begin(i_this, mid)) {
+            fork60::surface_rate::publish(gabi::ea(i_this), i_this->mMoveProcMode == 3);
+            bridge_update(i_this, interval, mid);
+            return TRUE;
+        }
+    }
+    fork60::surface_rate::publish(gabi::ea(i_this), false);
+    // Initial construction has no previous plank chain. Preserve the
+    // whole-step setup, event freeze and original/legacy execution paths.
+    t60w::Guard<bridge_class> t60g(i_this, t60objw::Logic<bridge_class>::kOps);
+    if (t60g.skip || (dComIfGp_event_runCheck() && i_this->mRideTimer != 0)) return TRUE;
+    bridge_update(i_this, nullptr, false);
     t60g.model = true; /* true60: the frame reached its model step */
     return TRUE;
 }

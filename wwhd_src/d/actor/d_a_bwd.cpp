@@ -7,6 +7,7 @@
  * cking.rpx. "HD:" marks where WWHD's code differs from the GameCube source.
  */
 #include "d/actor/d_a_bwd.h"
+#include "d/actor/d_a_bwd_bpw_step.h"
 #include "d/actor/d_a_bwd_t60.h" /* true60 (*): the draw's logic-side stores on the tick30 step (rule 14) */
 #include "gc_api/d/d_com_inf_game.h"
 
@@ -220,6 +221,9 @@ static void fly_pos_move(bwd_class* i_this, s16 param_2, s16 param_3) {
     s16 temp_r22 = param_3 + cM_atan2s(temp_f30, temp_f29);
     f32 var_f2 = std_sqrtf(gabi::fmadds(temp_f30, temp_f30, temp_f29 * temp_f29));
     s16 temp_r21 = param_2 - cM_atan2s(temp_f31, var_f2);
+    const bool half=sandStep::middle();
+    const s16 pitch=actor->current.angle.x, roll=actor->current.angle.z;
+    if (half) t60_set_dt(1.f);
     s16 temp_r23 = actor->current.angle.y;
     cLib_addCalcAngleS2(&actor->current.angle.y, temp_r22, REG0_S(3) + 10,
                         (s16)gabi::ftoi(i_this->mTurnSpeed * i_this->mTurnSpeedRate));
@@ -245,9 +249,21 @@ static void fly_pos_move(bwd_class* i_this, s16 param_2, s16 param_3) {
     cMtx_YrotS(calc_mtx(), actor->current.angle.y);
     cMtx_XrotM(calc_mtx(), actor->current.angle.x);
     MtxPosition(local_ec.get(), &actor->speed);
-    actor->current.pos.x = actor->current.pos.x + actor->speed.x;
-    actor->current.pos.y = actor->current.pos.y + actor->speed.y;
-    actor->current.pos.z = actor->current.pos.z + actor->speed.z;
+    if (half) {
+        t60_set_dt(.5f);
+        actor->current.pos.x+=.5f*actor->speed.x;
+        actor->current.pos.y+=.5f*actor->speed.y;
+        actor->current.pos.z+=.5f*actor->speed.z;
+        actor->current.angle.x=sandStep::halfTurn(pitch,actor->current.angle.x);
+        actor->current.angle.y=sandStep::halfTurn(temp_r23,actor->current.angle.y);
+        actor->current.angle.z=sandStep::halfTurn(roll,actor->current.angle.z);
+        cMtx_YrotS(calc_mtx(),actor->current.angle.y);
+        cMtx_XrotM(calc_mtx(),actor->current.angle.x);
+    } else {
+        actor->current.pos.x = actor->current.pos.x + actor->speed.x;
+        actor->current.pos.y = actor->current.pos.y + actor->speed.y;
+        actor->current.pos.z = actor->current.pos.z + actor->speed.z;
+    }
     if (i_this->mSandCrossWait == 0) {
         gabi::Local<dBgS_LinChk_bd> linChk;
         bd_LinChk_ct(linChk.get());
@@ -264,6 +280,23 @@ static void fly_pos_move(bwd_class* i_this, s16 param_2, s16 param_3) {
         dBgS_LinChk_Set(linChk.get(), cStack_f8.get(), &actor->current.pos, nullptr);
         if (cBgS_LineCross(dComIfG_Bgsp(), linChk.get())) {
             r21 = 2;
+        }
+        // Both probes are directional. Preserve the first crossing until
+        // the original one-shot smoke, shock and sand command can run.
+        if (fork60::mode()==1 && t60::steps()==2) {
+            const u32 key=gabi::ea(&i_this->mSandCrossWait);
+            if (half) {
+                if (r21) {
+                    wwhd_t60_latch_set(key,fork60::hit_clock::stamp());
+                    wwhd_t60_latch_set(key+1,actor->mBsPcId);
+                    wwhd_t60_latch_set(key+2,r21);
+                }
+                bd_LinChk_dt(linChk.get());
+                return;
+            }
+            if (wwhd_t60_latch_pending(key,fork60::hit_clock::stamp()-1) &&
+                wwhd_t60_latch_pending(key+1,actor->mBsPcId))
+                r21=wwhd_t60_latch_pending(key+2,1) ? 1 : 2;
         }
         if (r21 != 0) {
             i_this->mSandCrossWait = 0x1e;

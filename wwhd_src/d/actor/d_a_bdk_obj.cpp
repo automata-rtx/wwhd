@@ -7,6 +7,7 @@
  * cking.rpx. "HD:" marks where WWHD's code differs from the GameCube source.
  */
 #include "d/actor/d_a_bdk_obj.h"
+#include "d/actor/d_a_tower_hybrid.h"
 
 static cXyz non_pos;
 static BdkObjectGuard non_pos_guard;
@@ -17,6 +18,8 @@ using gabi::fsubs_ppc;
 
 /* 0206F9E0 */
 void kankyo_cont(bdk_class* i_this) {
+    const bool first = fork60::boss::middle();
+    if (!first) {
     fopAc_ac_c* actor = i_this;
     gabi::Local<cXyz> direction;
     i_this->m25DC.copy(actor->current.pos);
@@ -41,10 +44,15 @@ void kankyo_cont(bdk_class* i_this) {
     non_pos.y = -10000.0f;
     non_pos.z = 10000.0f;
 
+    }
     for (s32 i = 0; i < 10; i++) {
         dCcD_Sph* sph = &i_this->mWindAtSph[i];
         if (i_this->mWindAge[i] != 0) {
-            PSVECAdd(&i_this->mWindPos[i], &i_this->mWindSpeed[i], &i_this->mWindPos[i]);
+            const bool active = i_this->mWindAge[i] > 1 && i_this->mWindAge[i] <= 25;
+            if (first && !active) continue;
+            const bool split = active && fork60::boss::paired() &&
+                fork60::tower::gustPaths[i].advance(i_this, i_this->mWindPos[i], i_this->mWindSpeed[i], first);
+            if (!split) PSVECAdd(&i_this->mWindPos[i], &i_this->mWindSpeed[i], &i_this->mWindPos[i]);
             if (i_this->mTowerBattle == 1) {
                 sph->SetR(fadds_ppc(REG8_F(7), 600.0f));
             } else {
@@ -55,6 +63,15 @@ void kankyo_cont(bdk_class* i_this) {
             } else {
                 dCcD_Sph_MoveCAt(sph, &i_this->mWindPos[i]);
             }
+            if (split) {
+                sph->mGObjAt.mVec.copy(i_this->mWindSpeed[i]);
+                // Only tower gusts use the body attack deduplicator.
+                if (sph->mAtType == 0x400000) fork60::boss::tag(*sph);
+            }
+            if (first) {
+                dComIfG_Ccsp_Set(sph);
+                continue;
+            }
             u8 age = (u8)(i_this->mWindAge[i] + 1);
             if (age > 25) {
                 i_this->mWindAge[i] = 0;
@@ -62,16 +79,23 @@ void kankyo_cont(bdk_class* i_this) {
                 i_this->mWindAge[i] = age;
             }
         } else {
+            if (first) continue;
             sph->SetC(&non_pos);
         }
         dComIfG_Ccsp_Set(sph);
     }
 }
 
+struct Shutters : fork60::tower::Sample { float y, rotation, slide; };
+static Shutters bdkShutters{};
+
 /* 0206FC6C */
 void obj_move(bdk_class* i_this) {
     if (BdkObject_isDungeonItem(&l_save.mpSave->mSave.mMemory.mMembit, 3)) {
-        cLib_addCalc2(&i_this->mTogeOffsetY, -500.0f, 1.0f, 20.0f);
+        // At close the whole actor guard has set dt=1. Divide the
+        // commanded chase cap ourselves, once on each physical pass.
+        auto native = fork60::tower::Native{};
+        cLib_addCalc2(&i_this->mTogeOffsetY, -500.f, 1.f, fork60::boss::paired() ? 10.f : 20.f);
     }
     f32 y = fadds_ppc(fadds_ppc(REG0_F(11), 9800.0f), i_this->mTogeOffsetY);
     MtxTrans(fadds_ppc(REG0_F(10), 4755.0f), y, fsubs_ppc(REG0_F(12), 4700.0f), 0);
@@ -79,12 +103,23 @@ void obj_move(bdk_class* i_this) {
     bdkObject_setBaseTRMtx(i_this->mp62D8, calc_mtx());
     PSMTXCopy(calc_mtx(), &i_this->mBgwMtx);
     dBgW_Move(i_this->pm_bgw);
-    MtxTrans(3595.0f, fadds_ppc(fadds_ppc(i_this->mShutterOffsetY, 9800.0f), REG8_F(2)), -3820.0f, 0);
+    // Demo writes its command after obj_move. Move the mesh over the
+    // following pair without changing the values the script reads.
+    float height=i_this->mShutterOffsetY, rot=i_this->mShutterRotY, slide=i_this->mShutterSlide;
+    if (fork60::boss::middle() && bdkShutters.follows(i_this)) {
+        height=(height+bdkShutters.y)*.5f;
+        rot=(rot+bdkShutters.rotation)*.5f;
+        slide=(slide+bdkShutters.slide)*.5f;
+    } else if (fork60::boss::paired() && t60::tick30()) {
+        bdkShutters.mark(i_this);
+        bdkShutters.y=height; bdkShutters.rotation=rot; bdkShutters.slide=slide;
+    }
+    MtxTrans(3595.0f, fadds_ppc(fadds_ppc(height, 9800.0f), REG8_F(2)), -3820.0f, 0);
     for (s32 i = 0; i < 3; i++) {
         MtxRotY(2.094395160675049f /* M_PI * 2 / 3 */, 1);
         MtxPush();
-        MtxRotY(i_this->mShutterRotY, 1);
-        MtxTrans(0.0f, 0.0f, fadds_ppc(i_this->mShutterSlide, REG8_F(3)), 1);
+        MtxRotY(rot, 1);
+        MtxTrans(0.0f, 0.0f, fadds_ppc(slide, REG8_F(3)), 1);
         bdkObject_setBaseTRMtx(i_this->mp6310[i], calc_mtx());
         PSMTXCopy(calc_mtx(), &i_this->mObjBgwMtx[i]);
         dBgW_Move(i_this->mp63BC[i]);

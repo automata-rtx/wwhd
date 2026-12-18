@@ -99,7 +99,9 @@ WWHD_SIZE(himo2_camera_c, 0x249);
 
 // Only the tww boss members used by the rope sequences are exposed here.
 struct himo2_dr_c : fopAc_ac_c {
-    u8 _3AC[0x526 - 0x3AC];
+    u8 _3AC[0x518 - 0x3AC];
+    be<u32> mKuiId;
+    u8 _51C[0x526 - 0x51C];
     /* 0x526 */ be<u8> mTailState; /* was unk_40A: dr2_class mTailState (0x526); new_himo2_move 0216F7FC sets 3 (rock shake) / 0 in the boss-fall demo */
     u8 _527[9];
     /* 0x530 */ be<f32> mShakeAmplitude; /* was unk_414: dr2_class mShakeAmplitude (0x530); new_himo2_move 0216F7FC eases it to 2000 / 100 in the boss-fall demo */
@@ -111,6 +113,7 @@ struct himo2_dr_c : fopAc_ac_c {
     /* 0x628 */ be<u8> mShowDragon; /* was unk_50C: dr2_class mShowDragon (0x628); new_himo2_move 0216F7FC sets 1 / 0 in the rope demo */
     u8 _629[3];
 };
+WWHD_OFFSET(himo2_dr_c, mKuiId, 0x518);
 WWHD_OFFSET(himo2_dr_c, mTailState, 0x526);
 WWHD_OFFSET(himo2_dr_c, mShakeAmplitude, 0x530);
 WWHD_OFFSET(himo2_dr_c, mRockState, 0x5D6);

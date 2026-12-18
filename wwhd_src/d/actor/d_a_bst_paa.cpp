@@ -1,4 +1,5 @@
 #include "d/actor/d_a_bst_paa.h"
+#include "d/actor/d_a_tower_hybrid.h"
 #include <cmath>
 
 // Gohdan's two hands approach Link, clap together, then withdraw.
@@ -7,6 +8,7 @@ static BstPaaHands hand;
 
 /* 020E888C */
 static void paa_attack(bst_class *actor) {
+    const bool first = fork60::boss::paired() && !t60::tick30();
     bst_class *i_this = actor;
     BstPaaPlay *play = BstPaa_getPlay();
     fopAc_ac_c *player = play->mpPlayer;
@@ -76,7 +78,7 @@ static void paa_attack(bst_class *actor) {
         s16 savedFacing = static_cast<s16>(i_this->mAttackBaseYaw);
         target->copy(*intermediate);
         cLib_addCalcAngleS2(&actor->shape_angle.y, (s16)(savedFacing + (left ? 0x4000 : -0x4000)), 10, 0x800);
-        if (static_cast<s16>(i_this->mTimers[0]) == 0) {
+        if (!first && static_cast<s16>(i_this->mTimers[0]) == 0) {
             s16 current = static_cast<s16>(i_this->mDamage);
             i_this->mDamage = (s16)(current + 1);
             // HD: word copies preserve the player's floating-point payloads.
@@ -99,7 +101,7 @@ static void paa_attack(bst_class *actor) {
         i_this->mMoveParam.x = radius;
         f32 distance = distanceToTarget();
         f32 range = gabi::fadds_ppc(REG0_F(16), 200.0f);
-        if (distance < range) {
+        if (!first && distance < range) {
             s16 current = static_cast<s16>(i_this->mDamage);
             i_this->mDamage = (s16)(current + 1);
             s16 duration = REG0_S(7);
@@ -111,7 +113,7 @@ static void paa_attack(bst_class *actor) {
         move = false;
         s16 timer = static_cast<s16>(i_this->mTimers[0]);
         if (timer >= 28) {
-            if (timer == 28) {
+            if (!first && timer == 28) {
                 if ((u8)i_this->mBstPartType == bst_class::Type_LEFT_HAND_e) {
                     if (actor && gabi::ea(position)) {
                         s8 room = static_cast<s8>(actor->current.roomNo);
@@ -149,7 +151,7 @@ static void paa_attack(bst_class *actor) {
         f32 maxZ = std::fabs(static_cast<f32>(actor->speed.z));
         f32 targetZ = target->z;
         cLib_addCalc2(&actor->current.pos.z, targetZ, scale, maxZ);
-        if (static_cast<s16>(i_this->mTimers[0]) == 0) {
+        if (!first && static_cast<s16>(i_this->mTimers[0]) == 0) {
             s16 current = static_cast<s16>(i_this->mDamage);
             f32 zero = 0.0f;
             i_this->mDamage = (s16)(current + 1);
@@ -195,6 +197,7 @@ static void paa_attack(bst_class *actor) {
     f32 floor = gabi::fadds_ppc(REG0_F(4), 30.0f);
     if (!(static_cast<f32>(actor->current.pos.y) > floor))
         actor->current.pos.y = floor;
+    if (first) return;
     if (!finish && !i_this->mAcch.ChkWallHit())
         return;
     f32 wait = 100.0f;

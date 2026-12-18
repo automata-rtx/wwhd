@@ -1,5 +1,6 @@
 // Gohdan clasps both hands around Link, then drops them together.
 #include "d/actor/d_a_bst_hana.h"
+#include "d/actor/d_a_tower_hybrid.h"
 #include "d/d_com_inf_game.h"
 #include <cmath>
 
@@ -26,6 +27,7 @@ static f32 kumiDistance(cXyz* first, cXyz* second) {
 
 /* 020E90F0 */
 static void kumi_attack(bst_class* actor) {
+    const bool first = fork60::boss::paired() && !t60::tick30();
     bst_class* i_this = actor;
 
     auto* play = reinterpret_cast<dComIfG_inf_c*>(dComIfGp_get());
@@ -89,7 +91,7 @@ static void kumi_attack(bst_class* actor) {
         cLib_addCalcAngleS2(
             &i_this->shape_angle.y,
             (s16)(yaw + (part == bst_class::Type_LEFT_HAND_e ? 0x4000 : -0x4000)), 10, 0x800);
-        if (static_cast<s16>(i_this->mTimers[0]) == 0) {
+        if (!first && static_cast<s16>(i_this->mTimers[0]) == 0) {
             s16 current = static_cast<s16>(i_this->mDamage);
             f32 fiveHundred = 500.0f;
             i_this->mDamage = (s16)(current + 1);
@@ -116,7 +118,7 @@ static void kumi_attack(bst_class* actor) {
         i_this->mMoveParam.x = turn;
         f32 distance = kumiDistance(&i_this->mTargetPos, &actor->current.pos);
         f32 boundary = REG0_F(16) + hundred;
-        if (distance < boundary) {
+        if (!first && distance < boundary) {
             s16 current = static_cast<s16>(i_this->mDamage);
             i_this->mDamage = (s16)(current + 1);
         }
@@ -140,7 +142,7 @@ static void kumi_attack(bst_class* actor) {
         bst_class* left = bstAttackHands()->mHand[0];
         bst_class* right = bstAttackHands()->mHand[1];
         f32 distance = kumiDistance(&left->current.pos, &right->current.pos);
-        if (distance < one) {
+        if (!first && distance < one) {
             s16 current = static_cast<s16>(i_this->mDamage);
             i_this->mDamage = (s16)(current + 1);
             s16 duration = REG0_S(3);
@@ -156,7 +158,7 @@ static void kumi_attack(bst_class* actor) {
             y = static_cast<f32>(i_this->current.pos.y);
         s16 timer = static_cast<s16>(i_this->mTimers[0]);
         i_this->current.pos.y = y + velocity;
-        if (timer > 1) {
+        if (timer > (first ? 2 : 1)) {
             f32 acceleration = REG0_F(14), current = static_cast<f32>(i_this->speed.y);
             u8 part = static_cast<u8>(i_this->mBstPartType);
             i_this->speed.y = current + (acceleration + one);
@@ -168,14 +170,14 @@ static void kumi_attack(bst_class* actor) {
             s16 roll = part == bst_class::Type_RIGHT_HAND_e ? 0x4000 : -0x4000;
             i_this->mFacingDir = roll;
             cLib_addCalcAngleS2(&i_this->shape_angle.z, roll, 1, 0x1000);
-            BstAttack_set_hand_AT(actor, 1);
+            if (!first || timer<=1) BstAttack_set_hand_AT(actor, 1);
             f32 acceleration = REG0_F(3) + 60.0f;
             velocity = static_cast<f32>(i_this->speed.y);
             i_this->speed.y = velocity - acceleration;
             f32 floor = REG0_F(4) + 150.0f;
             y = static_cast<f32>(i_this->current.pos.y);
             // HD: unordered heights take the landing path.
-            if (!(y > floor)) {
+            if (!first && !(y > floor)) {
                 i_this->current.pos.y = floor;
                 part = static_cast<u8>(i_this->mBstPartType);
                 i_this->speed.y = zero;
@@ -214,7 +216,7 @@ static void kumi_attack(bst_class* actor) {
         break;
     }
     case 5:
-        if (static_cast<s16>(i_this->mTimers[0]) == 0)
+        if (!first && static_cast<s16>(i_this->mTimers[0]) == 0)
             success = true;
         move = false;
         break;
@@ -222,6 +224,7 @@ static void kumi_attack(bst_class* actor) {
     if (move)
         BstAttack_pos_move(actor, 0);
     bool collision = false;
+    if (first) return;
     if (!success)
         collision = (i_this->mAcch.ChkWallHit()) != 0;
     if (!success && !collision)

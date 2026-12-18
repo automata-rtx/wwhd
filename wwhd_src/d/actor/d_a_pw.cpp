@@ -1,5 +1,8 @@
 /* d_a_pw.cpp (WWHD): Poe enemy, verified against cking.rpx. */
 #include "d/actor/d_a_pw.h"
+#include "d/actor/d_a_pw_hybrid.h"
+#include "d/fork_hybrid.h"
+#include "d/actor/d_a_bwd_bpw_step.h"
 #include "d/actor/d_a_pw_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule addendum) */
 using namespace gabi;
 const gc_tu_data gc_tu = {
@@ -322,6 +325,11 @@ s32 Big_pow_gattai_check(pw_class* actor) {
     if (!other || static_cast<s16>(pwViewfopAc_ac_c(other)->mProcName) != 0xD3 ||
         !static_cast<u8>(pwViewPwJalhallaView(other)->mIsReformed))
         return 0;
+    // Mode 55 also checks for a merge during lethal recoil.
+    if (fork60::jalhalla::splitMode() && actor->mBehaviorType==3 &&
+        (!fork60::jalhalla::survivor(actor) ||
+         !fork60::jalhalla::belongs(at<bpw_class>(other),actor)))
+        return 0;
     u32 flags = static_cast<u32>(actor->mCyl.mObjAt.mSPrm),
         target = static_cast<u32>(actor->mCyl.mObjTg.mSPrm);
     (actor->mNoTurn = 0);
@@ -349,8 +357,19 @@ s32 Big_pow_down_check(pw_class* actor) {
     u32 other = found->get();
     if (!other || static_cast<s16>(pwViewfopAc_ac_c(other)->mProcName) != 0xD3)
         return 0;
-    if (static_cast<s16>(pwViewPwJalhallaView(other)->mActionState) == 0x6F &&
-        static_cast<s16>(pwViewPwJalhallaView(other)->mSomeCountdownTimers0) > 3) {
+    const bool hybrid=fork60::jalhalla::splitMode();
+    const bool open=hybrid
+        ? fork60::jalhalla::splitOpen(at<bpw_class>(other)) &&
+          fork60::jalhalla::belongs(at<bpw_class>(other),actor)
+        : static_cast<s16>(pwViewPwJalhallaView(other)->mActionState) == 0x6F &&
+          static_cast<s16>(pwViewPwJalhallaView(other)->mSomeCountdownTimers0) > 3;
+    if (open) {
+        // FORK: multiple deaths can reach the same split before the next
+        // parent execute. Only the 1 -> 0 transition selects the final Poe.
+        if (hybrid && static_cast<s8>(pwViewfopAc_ac_c(other)->health) <= 0) {
+            actor->mJalhallaHitDone = 1;
+            return 0;
+        }
         (pwViewfopAc_ac_c(other)->health = (u8)(static_cast<u8>(pwViewfopAc_ac_c(other)->health) - 1));
         if (static_cast<s8>(pwViewfopAc_ac_c(found->get())->health) <= 0)
             (actor->mKilledJalhalla = 1);
@@ -550,6 +569,7 @@ void draw_SUB(pw_class* actor) {
     for (u32 i : order)
         (pwMatrixElement(model + offsetof(J3DModel, mBaseTransformMtx), i) = values[i]);
     Pw_mDoExt_McaMorf_calc(static_cast<u32>(actor->mpMorf));
+    if (sandStep::middle() && actor->mBehaviorType==3 && actor->mInitState==2) return;
     Pw_enemy_fire(pwAddress(actor, offsetof(pw_class, mEnemyFire)));
     u32 lighting = Pw_dKy_getEnvlight();
     Pw_dScnKy_env_light_c_settingTevStruct(lighting, 0, pwAddress(actor, offsetof(pw_class, current.pos)),
@@ -2734,8 +2754,112 @@ static void action_itai(pw_class* actor) {
     }
 }
 
+// Only type 3 is launched by action_damage. Type 4 is the intro demo.
+static bool splitPoeHit(pw_class* p) {
+    using namespace fork60::jalhalla;
+    if (poeRead(p)) return true;
+    if (!pendingPoe(p)) return false;
+    auto lookup=[](u32 id) -> u32 {
+        Local<be<u32>> found;
+        return Pw_fopAcM_SearchByID(id,gabi::ea(found.get())) ? found->get() : 0u;
+    };
+    const u32 parent=lookup(p->mJalhallaID);
+    if (parent && at<fopAc_ac_c>(parent)->mProcName==0xd3) {
+        auto* boss=at<bpw_class>(parent);
+        if (belongs(boss,p)) resolvePoes(boss,lookup);
+    }
+    return poeRead(p) || readPoe(p);
+}
+
+static void splitPoeHalf(pw_class* p,sandStep::Motion& step) {
+    const u32 a=ea(p);
+    const s16 mode=p->mMode;
+    step.begin(*p);
+    float speed=p->speedF;
+    s16 yaw=p->current.angle.y;
+    if (p->mAction==PW_ACTION_ITAI && mode==54) {
+        u32 player=pwViewPwPlayView(Pw_dComIfGp_get())->mpPlayer;
+        yaw=Pw_fopAcM_searchActorAngleY(a,player);
+        p->current.angle.y=yaw;
+        speed=s8(p->health)<=0 ? -36.f : -24.f;
+    } else if (mode==56) {
+        const u32 player=pwViewPwPlayView(Pw_dComIfGp_get())->mpPlayer;
+        p->current.angle.y=yaw=pwViewfopAc_ac_c(player)->shape_angle.y;
+        p->speedF=speed=23.f;
+        pwViewmDoExt_McaMorf(p->mpMorf)->mFrameCtrl.mRate=.25f;
+    } else if (mode==55 || mode==57) {
+        speed+=speed>1.f ? -1.f : speed < -1.f ? 1.f : -speed;
+    } else if (!p->mNoTurn && mode!=110) {
+        const float dt=t60_set_dt(1.f);
+        Pw_cLib_addCalcAngleS2(pwAddress(p,offsetof(pw_class,current.angle.y)),s16(p->mTargetAngleY),1,0x1000);
+        const s16 full=p->current.angle.y;
+        p->current.angle.y=sandStep::halfTurn(yaw,full);
+        yaw=full;
+        t60_set_dt(dt);
+        Pw_cLib_addCalcAngleS2(pwAddress(p,offsetof(pw_class,shape_angle.y)),full,1,0x1000);
+    }
+    if (mode==111 && (p->mAcch.m_flags&0x20)) {
+        p->speedF=0;
+        p->speed.set(0,0,0);
+        p->gravity=0;
+    } else if (mode!=110 && mode!=61 && mode!=81 && mode!=8) {
+        Local<cXyz> v,out;
+        v->set(0.f,0.f,speed);
+        Pw_mDoMtx_YrotS(l_calcMtx,yaw);
+        Pw_mDoMtx_XrotM(l_calcMtx,s16(p->current.angle.x));
+        Pw_MtxPosition(ea(v.get()),ea(out.get()));
+        step.move(*p,out->x,out->z);
+        const float x=p->current.pos.x,y=p->current.pos.y,z=p->current.pos.z;
+        Pw_BG_check(a);
+        step.contact=x!=p->current.pos.x || y!=p->current.pos.y || z!=p->current.pos.z ||
+                     (p->mAcch.m_flags & 0x30);
+        if (mode==111 && (p->mAcch.m_flags&0x20)) {
+            p->speedF=0;
+            p->speed.set(0,0,0);
+            p->gravity=0;
+        }
+    }
+    p->eyePos.copy(p->current.pos);
+    p->eyePos.y+=100.f;
+    p->attention_info.position.copy(p->eyePos);
+    p->attention_info.position.y+=100.f;
+    if (!p->mAnmHoldTimer) {
+        step.clip.open(p->mpMorf);
+        Pw_mDoExt_McaMorf_play(p->mpMorf,0,0,0);
+    }
+    draw_SUB(p);
+    sandStep::submit(p->mCyl,[&](auto* c) {
+        Pw_cM3dGCyl_SetC(ea(&c->mCyl),ea(&p->current.pos));
+        Pw_cM3dGCyl_SetH(ea(&c->mCyl),200.f);
+        Pw_cM3dGCyl_SetR(ea(&c->mCyl),80.f);
+        Pw_cCcS_Set(Pw_dComIfGp_get()+0x26A4,ea(c));
+        fork60::jalhalla::submitPoe(p);
+    });
+    step.end(*p);
+}
+
 /* 0244B3E4 */
 s32 daPW_Execute(pw_class* actor) {
+    sandStep::Motion* physical=nullptr;
+    bool readHit=false;
+    if (sandStep::pair() && actor->mBehaviorType==3 && actor->mJalhallaID!=0xffffffffu &&
+        actor->mAction!=PW_ACTION_BIG_DEMO && !actor->mEnemyIce.mTimer && !actor->mEnemyIce.mState) {
+        physical=sandStep::Pair::take<sandStep::Motion>(actor);
+        readHit=splitPoeHit(actor);
+        if (actor->mEnemyIce.mTimer || actor->mEnemyIce.mState) {
+            if (sandStep::middle()) return 1;
+            physical=nullptr;
+        }
+        if (sandStep::middle()) {
+            splitPoeHalf(actor,*physical);
+            return 1;
+        }
+        if (physical) {
+            if (readHit) physical->contact=true;
+            physical->resume(*actor);
+            physical->clip.decision(actor->mpMorf);
+        }
+    }
     t60w::Guard<pw_class> t60g(actor, pw_t60::ops()); /* true60: the whole frame on the tick30 step */
     if (t60g.skip) { /* a step before the tick30 step: the picture only (frame interpolation) */
         pw_t60::noteEye(); /* true60 (process-order read): the frame-start camera eye for mode 11's lantern place */
@@ -2858,14 +2982,17 @@ s32 daPW_Execute(pw_class* actor) {
     }
     u32 play = Pw_dComIfGp_get();
     Pw_cCcS_Set(play + 0x26A4, pwAddress(actor, offsetof(pw_class, mCyl)));
+    if (fork60::jalhalla::splitMode() && actor->mBehaviorType==3)
+        fork60::jalhalla::submitPoe(actor);
     action = static_cast<s16>(actor->mAction);
-    if (action != 3 && action != 5 && action != 4) {
+    if (!readHit && action != 3 && action != 5 && action != 4) {
         s16 mode = static_cast<s16>(actor->mMode);
         if (mode != 61 && mode != 110 && mode != 111)
             Pw_body_atari_check(a);
     }
-    Pw_fopAcM_posMove(a,
-                      static_cast<s16>(actor->mLanternState) == 1 ? pwAddress(actor, offsetof(pw_class, mStts)) : 0u);
+    sandStep::Motion::finish(physical,*actor,[&] {
+        Pw_fopAcM_posMove(a,actor->mLanternState==1 ? pwAddress(actor,offsetof(pw_class,mStts)) : 0u);
+    });
     s16 mode = static_cast<s16>(actor->mMode);
     bool advanceAnimation = true;
     if (mode != 81 && mode != 61 && mode != 8) {
@@ -2873,7 +3000,15 @@ s32 daPW_Execute(pw_class* actor) {
         if (static_cast<s16>(actor->mMode) < 2)
             advanceAnimation = false;
     }
+    if (physical) {
+        Pw_cM3dGCyl_SetC(ea(&actor->mCyl.mCyl),ea(&actor->current.pos));
+        actor->eyePos.copy(actor->current.pos);
+        actor->eyePos.y+=100.f;
+        actor->attention_info.position.copy(actor->eyePos);
+        actor->attention_info.position.y+=100.f;
+    }
     if (advanceAnimation && !static_cast<s16>(actor->mAnmHoldTimer)) {
+        auto playPose=[&] {
         if (static_cast<f32>(actor->mAcch.m_ground_h) != -1000000000.f) {
             s32 material = 0;
             if (static_cast<u32>(actor->mAcch.m_flags) & 0x20) {
@@ -2886,6 +3021,9 @@ s32 daPW_Execute(pw_class* actor) {
                                    pwAddress(actor, offsetof(pw_class, eyePos)), material, reverb);
         } else
             Pw_mDoExt_McaMorf_play(static_cast<u32>(actor->mpMorf), 0, 0, 0);
+        };
+        if (physical) physical->clip.play(actor->mpMorf,playPose);
+        else playPose();
     }
     Pw_draw_SUB(a);
     if (static_cast<s16>(actor->mLanternState) == 1) {

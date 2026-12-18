@@ -9,6 +9,8 @@
  */
 #include "d/actor/d_a_bita.h"
 #include "d/actor/d_a_bita_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule), the draw's light state */
+#include "d/actor/fork_gohma_floor.h"
+#include "d/actor/d_a_bmd_btd_hybrid.h"
 const gc_tu_data gc_tu = {.safeString = 0x100093AC, .headerStatics = {0x10462300, 0x10191414, 0x1046230C}};
 // HD: per-unit vtables for the native actor and collision constructors.
 enum { BITA_VTBL = 0x100093D4, CYL_AAB_VTBL = 0x100093C4 };
@@ -70,7 +72,7 @@ static void base_mtx_set(bita_class *i_this) {
 }
 
 /* inlined into daBita_Execute */
-static inline void mode_normal(bita_class *i_this) {
+static inline bool mode_normal(bita_class *i_this) {
     BitaBossHD *b = btd;
     if (b != nullptr) {
         if (b->mDemoCamMode >= 100) { /* btd->mDemoCamMode (HD +0x705A) */
@@ -79,18 +81,20 @@ static inline void mode_normal(bita_class *i_this) {
             cXyz_mi(&cam->mEye, delta, &i_this->current.pos);
             if (std_sqrtf(PSVECSquareMag(delta)) < 1500.0f) { /* delta.abs() */
                 fopAcM_delete(i_this);
+                return true;
             }
         } else {
-            if (i_this->mCyl.ChkTgHit() &&
-                ((dCcD_GObjInf *)i_this->mCyl.GetTgHitObj())->mAtType == AT_TYPE_FIRE) {
+            auto* hit = i_this->mCyl.ChkTgHit() ? (dCcD_GObjInf*)i_this->mCyl.GetTgHitObj() : nullptr;
+            if (hit && hit->mAtType == AT_TYPE_FIRE) {
                 i_this->mMode = bita_class::MODE_DEAD;
                 i_this->mSub = 0;
             }
         }
     }
+    return false;
 }
 
-static inline void mode_dead(bita_class *i_this) {
+static inline bool mode_dead(bita_class *i_this) {
     switch (i_this->mSub) {
     case 0:
         i_this->mTimer = 0;
@@ -118,38 +122,16 @@ static inline void mode_dead(bita_class *i_this) {
             }
         }
 
-        if (i_this->mTimer >= 90)
+        if (i_this->mTimer >= 90) {
             fopAcM_delete(i_this);
+            return true;
+        }
         break;
     }
+    return false;
 }
 
-/* 020982D8 */
-static BOOL daBita_Execute(bita_class *i_this) {
-    /* true60: the whole frame on the tick30 step (the whole-frame form rule; end at the return) */
-    t60w::Guard<bita_class> t60g(i_this, bita_t60::ops());
-    if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
-        return TRUE;
-    if (btd == nullptr)
-        btd = (BitaBossHD *)fpcM_Search(gabi::guest_fn((const void *)b_a_sub), i_this);
-
-    if (dComIfGs_info()->mSavedata.mPlayer.mPlayerStatusA.mLife == 0)
-        i_this->actor_status &= ~(u32)fopAcStts_UNK4000_e; /* fopAcM_OffStatus(fopAcStts_UNK4000_e) */
-
-    switch (i_this->mMode) {
-    case bita_class::MODE_NORMAL:
-        mode_normal(i_this);
-        break;
-    case bita_class::MODE_DEAD:
-        mode_dead(i_this);
-        break;
-    }
-
-    t60g.model = true; /* true60: the frame reached its model step */
-    base_mtx_set(i_this);
-    PSMTXCopy(calc_mtx(), &i_this->mMtx);
-    i_this->mpBgW->Move();
-
+static void boardCylinder(bita_class* i_this) {
     if (btd != nullptr && i_this->mMode == bita_class::MODE_NORMAL) {
         cMtx_YrotS(calc_mtx(), i_this->shape_angle.y);
         cMtx_XrotM(calc_mtx(), i_this->shape_angle.x);
@@ -163,6 +145,63 @@ static BOOL daBita_Execute(bita_class *i_this) {
         i_this->mCyl.SetR(400.0f * i_this->scale.x);
         dComIfG_Ccsp_Set(&i_this->mCyl);
     }
+}
+
+/* 020982D8 */
+static BOOL daBita_Execute(bita_class *i_this) {
+    if (!fork60::step()) return TRUE;
+    if (fork60::gohma::paired() && !t60::tick30()) {
+        fork60::gohma::board(i_this);
+        if (i_this->mMode == bita_class::MODE_NORMAL)
+            btd = (BitaBossHD *)fpcM_Search(gabi::guest_fn((const void *)b_a_sub), i_this);
+        if (btd && btd->mDemoCamMode < 100 && i_this->mMode == bita_class::MODE_NORMAL) {
+            // The live branch of mode_normal only reads the native fire
+            // target and removes the cylinder. Keep the burn clock and its
+            // first RNG draw on the following complete decision interval.
+            mode_normal(i_this);
+            if (i_this->mMode == bita_class::MODE_DEAD) {
+                wwhd_t60_latch_set(gabi::ea(&i_this->mSub), fork60::hit_clock::stamp());
+                wwhd_t60_latch_set(gabi::ea(&i_this->mMode), i_this->mBsPcId);
+            } else boardCylinder(i_this);
+        }
+        return TRUE;
+    }
+    /* true60: the whole frame on the tick30 step (the whole-frame form rule; end at the return) */
+    auto decision = fork60::forest::Decision{};
+    t60w::Guard<bita_class> t60g(i_this, bita_t60::ops());
+    if (t60g.skip) {
+        // Fixed DZB. Another Move would mark even a stationary rotated
+        // board dirty and apply an extra inverse/forward correction.
+        fork60::gohma::board(i_this);
+        return TRUE;
+    }
+    if (btd == nullptr || (decision.split && i_this->mMode == bita_class::MODE_NORMAL))
+        btd = (BitaBossHD *)fpcM_Search(gabi::guest_fn((const void *)b_a_sub), i_this);
+
+    if (dComIfGs_info()->mSavedata.mPlayer.mPlayerStatusA.mLife == 0)
+        i_this->actor_status &= ~(u32)fopAcStts_UNK4000_e; /* fopAcM_OffStatus(fopAcStts_UNK4000_e) */
+
+    bool removing = false;
+    switch (i_this->mMode) {
+    case bita_class::MODE_NORMAL:
+        removing = mode_normal(i_this);
+        break;
+    case bita_class::MODE_DEAD:
+        if (!(decision.split && i_this->mSub == 0 &&
+              wwhd_t60_latch_pending(gabi::ea(&i_this->mSub), fork60::hit_clock::stamp()-1) &&
+              wwhd_t60_latch_pending(gabi::ea(&i_this->mMode), i_this->mBsPcId)))
+            removing = mode_dead(i_this);
+        break;
+    }
+
+    t60g.model = true; /* true60: the frame reached its model step */
+    base_mtx_set(i_this);
+    PSMTXCopy(calc_mtx(), &i_this->mMtx);
+    if (i_this->mpBgW && i_this->mpBgW->ChkUsed())
+        i_this->mpBgW->Move();
+    fork60::gohma::board(i_this, removing);
+
+    boardCylinder(i_this);
 
     return TRUE;
 }
@@ -174,8 +213,9 @@ static BOOL daBita_IsDelete(bita_class *) {
 
 /* 02098728 */
 static BOOL daBita_Delete(bita_class *i_this) {
+    fork60::surface_rate::publish(gabi::ea(i_this), false);
     dComIfG_resDelete(&i_this->mPhs, "Bita"); /* dComIfG_resDeleteDemo */
-    if (i_this->heap != nullptr) {
+    if (i_this->heap != nullptr && i_this->mpBgW && i_this->mpBgW->ChkUsed()) {
         dComIfG_Bgsp()->Release(i_this->mpBgW);
     }
     return TRUE;

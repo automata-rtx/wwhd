@@ -20,6 +20,13 @@
 #pragma once
 #include "true60.h"
 
+// FORK: opt-in fields for Hybrid decisions at the close of a two-step
+// frame. The caller checks gameplay mode and compares the saved process
+// ID with the live actor before accepting any part of the snapshot.
+namespace t60fs {
+enum { kProcessId = 6, kCurrentYaw = 7 };
+}
+
 #if defined(GABI_GAME_BUILD) && GABI_T60
 extern "C" {
 /* the rate gate: process `ea` executes on this step (converted: it runs at the step length; first: the frame's first
@@ -54,6 +61,8 @@ struct Entry {
     uint8_t old[12]; /* old.pos as A reads it: the previous frame's start position (A: old = current at each execute) */
     uint8_t shp[6];  /* fopAc_ac_c::shape_angle at the frame start (what 4; additive field) */
     uint8_t spd[4];  /* fopAc_ac_c::speedF at the frame start (what 5; additive field) */
+    uint8_t id[4];   /* base_process_class::mBsPcId, guest byte order */
+    uint8_t yaw[2];  /* current.angle.y, independent of old and shape_angle */
 };
 enum { kSize = 512, kProbe = 32 };
 static Entry s_tab[kSize];
@@ -118,6 +127,10 @@ extern "C" __attribute__((visibility("default"))) void wwhd_t60_fs_exec(uint32_t
         std::memcpy(e->pos, gabi::at<uint8_t>(ea + 0x314), 12); /* fopAc_ac_c::current.pos */
         std::memcpy(e->shp, gabi::at<uint8_t>(ea + 0x328), 6);  /* fopAc_ac_c::shape_angle (what 4) */
         std::memcpy(e->spd, gabi::at<uint8_t>(ea + 0x370), 4);  /* fopAc_ac_c::speedF (what 5) */
+        if (t60::steps() == 2) {
+            std::memcpy(e->id, gabi::at<uint8_t>(ea + 0x04), 4);
+            std::memcpy(e->yaw, gabi::at<uint8_t>(ea + 0x322), 2); /* 0x314 + 0x0C + 2 */
+        }
         e->stamp = now;
         return;
     }
@@ -142,6 +155,15 @@ extern "C" __attribute__((visibility("default"))) int wwhd_t60_fs_read(uint32_t 
     /* a copy of this frame, and the target has not executed on this step: it is later in the line */
     if (e->stamp == t60_step_counter())
         return 0;
+    if (what == kProcessId || what == kCurrentYaw) {
+        if (t60::steps() != 2 || !t60::tick30() || t60_step_counter() - e->snap != 1u)
+            return 0;
+        if (what == kProcessId)
+            std::memcpy(out12, e->id, sizeof(e->id));
+        else
+            std::memcpy(out12, e->yaw, sizeof(e->yaw));
+        return 1;
+    }
     if (what == 4) {
         std::memcpy(out12, e->shp, 6);
         return 1;

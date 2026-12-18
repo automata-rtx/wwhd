@@ -13,6 +13,8 @@
  * draw_SUB pose is the original at dt 1 (createBegin / createEnd). Never held. dt 1: the original. Negative control: T60C_NEGCTRL
  * runs the execute on every step at dt. */
 #pragma once
+// Hybrid bypasses the legacy whole-frame guard at both physical passes.
+#include <optional>
 #include "d/t60_objw.h"
 
 struct wz_class;

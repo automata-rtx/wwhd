@@ -3,6 +3,7 @@
 // target starts at the actual midpoint, not at the start of the frame.
 #pragma once
 #include "d/fork_blade.h"
+#include "d/fork_hit_clock.h"
 #include "d/fork_pickup.h"
 #include "d/actor/fork_keese.h"
 #include "d/actor/d_a_st_contact.h"
@@ -24,12 +25,18 @@ inline bool receiver(unsigned profile) {
     return profile == 0xbc || profile == 0xbd || profile == 0xbf || profile == 0xce ||
            profile == 0x136 || profile == 0x1c3;
 }
+inline bool swordOnly(unsigned profile, unsigned offset) {
+    return (profile == 0x13e && offset == 0xa08) || // daNpc_Ji1_c::mGuardCyl
+           (profile == 0xf1 && offset == 0x640);    // fganon_class::mBallTgSph
+}
 // A whole actor profile is too broad. A Keese has separate attack and
 // damage spheres. A Stalfos also has detachable parts and a weapon.
 inline bool splitTarget(Id id, unsigned profile, cCcD_Obj* obj, bool sword) {
     const unsigned offset = gabi::ea(obj) - id.actor;
-    if (profile == 0x13e && offset == 0xa08) // daNpc_Ji1_c::mGuardCyl
-        return sword && lessonSubmitted(gabi::ea(obj), id.process);
+    if (swordOnly(profile, offset))
+        return sword && submitted(gabi::ea(obj), id.process);
+    if (profile == 0x59 && gabi::ea(obj->mStts.get()) == id.actor + 0x14aa8)
+        return rope::bridgeSubmitted(id.actor, id.process, offset);
     if (profile == 0x5b && gabi::ea(obj->mStts.get()) == id.actor + 0x43c)
         return rope::submitted(id.actor, id.process, offset);
     if (profile == 0xd7 && offset == 0x98c)
@@ -41,24 +48,26 @@ inline bool splitTarget(Id id, unsigned profile, cCcD_Obj* obj, bool sword) {
     return false;
 }
 
-inline bool extraLessonGuard(cCcD_Obj* obj) {
+inline bool extraSwordTarget(cCcD_Obj* obj) {
     if (!active() || t60::tick30()) return false;
     const auto id = owner(obj);
-    return id.actor && gabi::ea(obj) == id.actor + 0xa08 &&
-           gabi::load<short>(id.actor + 14) == 0x13e && lessonSubmitted(gabi::ea(obj), id.process);
+    const unsigned offset = gabi::ea(obj) - id.actor;
+    return id.actor && swordOnly(gabi::load<short>(id.actor + 14), offset) &&
+           submitted(gabi::ea(obj), id.process);
 }
 
 struct History {
     Id link;
     unsigned slot, step, count;
+    unsigned proc, item, cut;
     unsigned tip[3];
     float point[3], spinMove[3];
     bool started;
     // The target list holds at most 0x300 entries. A shield, head and
     // body must share the same victim identity across the two Moves.
     Id hit[0x300];
-    bool paired(Id source, unsigned base, unsigned now) const {
-        return slot == base && link.same(source) && now - step == 1;
+    bool paired(Id source, unsigned base) const {
+        return slot == base && link.same(source) && hit_clock::stamp() - step == 1;
     }
     bool delivered(Id target) const {
         for (unsigned i = 0; i < count; ++i)
@@ -70,7 +79,7 @@ static History history{};
 
 struct Sweep {
     unsigned base = 0, index = 0;
-    bool spin = false;
+    bool spin = false, bossOnly = false;
     // dCcD_GObjInf::mGObjAt.mVec, daPy_py_c::mSwordTopPos and
     // dCcD_Cyl::mCyl. Reach scaling belongs only to collision geometry.
     static constexpr unsigned vec = 0x50 + 0x2c;
@@ -93,37 +102,65 @@ struct Sweep {
             gabi::load<short>(source.actor + 0xe) != 0xa8) return;
         base = address;
         spin = offset == cyl;
+        const unsigned item = gabi::load<unsigned short>(source.actor + 0x69b0);
+        bossOnly = hammer(item);
         point = spin ? base + 0x118 : source.actor + 0x3e4;
         index = offset == cyl ? 0 : (offset - cps) / stride;
         middle = !t60::tick30();
         if (middle && !index) {
             history.link = source;
             history.slot = base;
-            history.step = now;
+            history.proc = gabi::load<unsigned>(source.actor + 0x65f0);
+            history.item = gabi::load<unsigned short>(source.actor + 0x69b0);
+            history.cut = gabi::load<unsigned char>(source.actor + 0x3ac);
+            // Pair physical samples across a pause. Registration and
+            // new-swing latches still have to match this exact Move.
+            history.step = hit_clock::stamp();
             history.count = 0;
             history.started = wwhd_t60_latch_pending(base + 2, now);
             for (unsigned i = 0; i < 3; ++i) {
                 history.point[i] = gabi::load<float>(point + i*4);
-                if (spin) history.spinMove[i] = gabi::load<float>(base + vec + i*4);
+                history.spinMove[i] = gabi::load<float>(base + vec + i*4);
             }
             if (offset == cps)
                 for (unsigned i = 0; i < 3; ++i)
                     history.tip[i] = gabi::load<unsigned>(base + 0x124 + i*4);
         }
-        paired = !middle && history.paired(source, base, now) && !wwhd_t60_latch_pending(base + 2, now);
+        paired = !middle && history.paired(source, base) && history.item == item &&
+                 !wwhd_t60_latch_pending(base + 2, now);
         extra = index && wwhd_t60_latch_pending(base + 3, now);
     }
-    bool allow(cCcD_Obj* tg) {
+    bool allow(cCcD_Obj* tg, bool splitBoss = false) {
         if (!base) return true;
+        if (bossOnly && !splitBoss) {
+            fast = false;
+            return !middle && !extra;
+        }
         target = owner(tg);
         const short profile = target.actor ? gabi::load<short>(target.actor + 0xe) : 0;
         fast = target.actor && gabi::load<unsigned>(target.actor + 4) == target.process &&
-               (receiver(profile) || splitTarget(target, profile, tg, true) ||
+               (splitBoss || receiver(profile) || splitTarget(target, profile, tg, true) ||
                 (profile == 0xff && pickup::registered(target.actor, target.process))) &&
                !t60_held(target.process);
-        // The lift has three independent health pools. Only the same
-        // rope can have consumed the first half of this sweep.
-        if (profile == 0x5b) target.actor = gabi::ea(tg);
+        // The return sphere cannot spend the boss body's own hit.
+        // Deduplicate this swing's capsules without changing priority
+        // between unrelated attacks in the closing collision list.
+        if (profile == 0xf1 && swordOnly(profile, gabi::ea(tg) - target.actor)) {
+            target.actor = gabi::ea(tg);
+            if (fast && index && (tg->mObjTg.mRPrm & 1)) {
+                // cCcD_Obj::mObjTg.mHitObj (0x18 + 8).
+                const unsigned prior = gabi::load<unsigned>(gabi::ea(tg) + 0x20);
+                if (prior == base || prior == base + 0x138) return false;
+            }
+        }
+        // Bridge and lift ropes have independent health pools.
+        if (profile == 0x5b || profile == 0x59 || splitBoss) target.actor = gabi::ea(tg);
+        // Multiple capsules can meet the same part at the extra pose.
+        // Only a native accepted hit on THIS part can spend its delivery.
+        if (splitBoss && index && (tg->mObjTg.mRPrm & 1)) {
+            const unsigned prior = gabi::load<unsigned>(gabi::ea(tg) + 0x20);
+            if (prior == base || prior == base + 0x138) return false;
+        }
         if (middle) return fast;
         if (extra && !(fast && paired)) return false;
         return !paired || !history.delivered(target);
@@ -133,7 +170,7 @@ struct Sweep {
     // the effect angle. Keep its units (travel per original tick). A spin's
     // MoveCAt already advanced the cylinder at the midpoint, so restore
     // the full interval for a slow receiver. StartCAt has zero velocity.
-    template<class Deliver> void deliver(Deliver send) const {
+    template<class Deliver> void deliver(Deliver send, bool recovered = false) const {
         if (!base || (!middle && !paired) || (!fast && !spin)) {
             send();
             return;
@@ -142,7 +179,8 @@ struct Sweep {
         float saved[3];
         for (unsigned i = 0; i < 3; ++i) {
             saved[i] = gabi::load<float>(at + i*4);
-            const float delta = middle ? saved[i] : gabi::load<float>(point + i*4) - history.point[i];
+            const float delta = middle ? saved[i] : recovered ? history.spinMove[i] :
+                                gabi::load<float>(point + i*4) - history.point[i];
             const float value = fast ? delta * 2.0f :
                                 (history.started ? 0.0f : history.spinMove[i] + delta);
             gabi::store<float>(at + i*4, value);

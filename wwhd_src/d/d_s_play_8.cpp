@@ -76,8 +76,12 @@ static void change_stage(dScnPly::dScnPly_ply_c *i_this) {
         u32 b = gabi::call_ptr<u32>(gabi::at<dScnPly_StateVtable>(vt1)->queryState,
                                     gabi::ea(&l_secondPauseState));
         if (a == b) {
-            dScnPlyAPI_requestSceneChange(gabi::ea(i_this), dScnPly::fpcNm_PLAY_SCENE_e, 0, 5,
-                                          1); /* fopScnM_ChangeReq */
+            // A failed fade rolls back the scene request. Leave its effects
+            // for the retry that actually starts the transition.
+            const BOOL accepted = dScnPlyAPI_requestSceneChange(
+                gabi::ea(i_this), dScnPly::fpcNm_PLAY_SCENE_e, 0, 5, 1);
+            if (!accepted && fork60::enabled())
+                return;
             dScnPlyAPI_setWipeColor(gabi::ea(&l_wipeWhite));
             dScnPlyAPI_stopBgm(0x1E);
             set_scene_name();
@@ -97,21 +101,17 @@ static void change_stage(dScnPly::dScnPly_ply_c *i_this) {
         return; /* "ENDING" */
     s32 type = wipe();
     bool night;
-    bool requestWipe = true;
     if (type == 4) {
         if (next_is(l2, s2, gabi::guest_addr("sea"))) { /* "sea" */
-            dScnPlyAPI_requestSceneChange(gabi::ea(i_this), dScnPly::fpcNm_PLAY_SCENE_e,
-                                          (u32)(s32)(s16)l_wipeType.mTypes[9], 5, 0);
             type = 9;
-            requestWipe = false;
         } else {
             type = next_is(l3, s3, gabi::guest_addr("Obombh")) ? 8 : 3;
         } /* "Obombh" */
     }
-    if (requestWipe)
-        dScnPlyAPI_requestSceneChange(gabi::ea(i_this), dScnPly::fpcNm_PLAY_SCENE_e,
-                                      (u32)(s32)(s16)l_wipeType.mTypes[type], 5,
-                                      0); /* l_wipeType[type] */
+    const BOOL accepted = dScnPlyAPI_requestSceneChange(
+        gabi::ea(i_this), dScnPly::fpcNm_PLAY_SCENE_e, (u32)(s32)(s16)l_wipeType.mTypes[type], 5, 0);
+    if (!accepted && fork60::enabled())
+        return;
     {
         s32 hour = dScnPlyAPI_getDaytimeHour(); /* dKy_getdaytime_hour() */
         if (dScnPlyAPI_checkEventNightStop())   /* dKy_checkEventNightStop() */
@@ -181,7 +181,9 @@ static BOOL dScnPly_Draw(dScnPly::dScnPly_ply_c *i_this) {
         dScnPlyAPI_clearBackgroundMoveFlags(
             gabi::ea(&dScnPly_gameInfo()->play)); /* dComIfG_Bgsp()->ClrMoveFlag() */
     }
-    if (simulate && !dScnPlyAPI_checkOverlap() && !dScnPlyAPI_resetToOpening(gabi::ea(i_this)) && i_this != 0 &&
+    // FORK: only one stage transaction, after the last physical step.
+    if (simulate && (!fork60::enabled() || t60::tick30()) &&
+        !dScnPlyAPI_checkOverlap() && !dScnPlyAPI_resetToOpening(gabi::ea(i_this)) && i_this != 0 &&
         (s16)i_this->mProcName == dScnPly::fpcNm_PLAY_SCENE_e &&
         (s8)dScnPly_gameInfo()->play.mNextStage.enable !=
             0) /* !IsPeek, !resetToOpening, PLAY_SCENE, isEnableNextStage */

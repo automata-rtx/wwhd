@@ -31,8 +31,9 @@ inline Pair* current(st_class* a) {
     if (!fork60::stalfos::pair()) return nullptr;
     if (sampling && sampling->actor == a) return sampling;
     if (!t60::tick30() || t60::first_step()) return nullptr;
+    const unsigned now = fork60::hit_clock::stamp();
     for (auto& p : pairs)
-        if (p.actor == a && p.process == a->mBsPcId && p.step + 1 == t60_step_counter())
+        if (p.actor == a && p.process == a->mBsPcId && p.step + 1 == now)
             return &p;
     return nullptr;
 }
@@ -186,8 +187,20 @@ inline void place(st_class* a, st_p* b) {
     MtxScale(1, sx, sy, sx);
 }
 
+inline bool headTurn(st_class* a, unsigned frame) {
+    const unsigned key = gabi::ea(&a->mNoHitTimer);
+    return a->mHeadState && wwhd_t60_latch_pending(key + 5, frame) &&
+           wwhd_t60_latch_pending(key + 6, a->mBsPcId);
+}
 inline bool unread(st_class* a) {
-    if (a->mNoHitTimer == 1 && hybrid::expiredMid(a)) return false;
+    if (a->mNoHitTimer == 1 && hybrid::expiredMid(a)) {
+        // Discard protected hits on the first vulnerable midpoint. If
+        // the closing reader missed its turn, registering the head again
+        // would clear a hit accepted on that very midpoint.
+        auto& head = a->mBodySph[0];
+        return (head.mObjTg.mRPrm & 1) && headTurn(a, a->mFrameCounter) &&
+               hybrid::received(a, gabi::ea(&head), head.mObjTg.mHitObj);
+    }
     for (auto& s : a->mBodySph)
         if (s.mObjTg.mRPrm & 1) return true;
     return false;
@@ -229,6 +242,13 @@ inline void target(st_class* a, unsigned index, Point p, bool submit) {
         fork60::contact::sphere(fork60::contact::Skeleton, &s, &a->mStts, &s.mSph.mCenter, s.mSph.mRadius);
     if (!submit || !(s.mObjTg.mSPrm & 1) || (s.mObjAt.mSPrm & 1)) return;
     fork60::stalfos::intact(gabi::ea(a), a->mBsPcId);
+    if (index == 0 && a->mHeadState && a->mNoHitTimer == 1 && hybrid::expiredMid(a)) {
+        // Remember the skull's own turn. The scene can advance while its
+        // closing reader is absent. A later close cannot reuse this marker.
+        const unsigned key = gabi::ea(&a->mNoHitTimer);
+        wwhd_t60_latch_set(key + 5, a->mFrameCounter);
+        wwhd_t60_latch_set(key + 6, a->mBsPcId);
+    }
     s.mObjCo.mSPrm = co & ~1u;
     collision_register(gabi::ea(&s));
     s.mObjCo.mSPrm = co;
@@ -258,7 +278,7 @@ inline void midpoint(st_class* a, const StCollisionJoints& joints) {
             phase(a, true, false);
             // Keep the terminal countdown visible until the process
             // actually leaves the actor list (draw and the linked half).
-            wwhd_t60_latch_set(gabi::ea(&a->mParts[15]) + 8, t60_step_counter() + 1);
+            wwhd_t60_latch_set(gabi::ea(&a->mParts[15]) + 8, fork60::hit_clock::stamp() + 1);
             wwhd_t60_latch_set(gabi::ea(&a->mParts[15]) + 9, a->mBsPcId);
             fopAcM_delete(a);
         }
@@ -274,9 +294,10 @@ inline void midpoint(st_class* a, const StCollisionJoints& joints) {
     if (!lower && !upper && !broken && !a->mHeadState && a->mPartsAttached == 25 &&
         !a->mParts[11].mDetached) return;
     if (*at<be<u8>>(stGetGameInfoWithLinkage<u32>(), 0x5292)) return;
+    const unsigned now = fork60::hit_clock::stamp();
     Pair* pair = nullptr;
     for (auto& x : pairs) {
-        if (x.actor && x.step == t60_step_counter()) {
+        if (x.actor && x.step == now) {
             if (x.actor == a && x.process == a->mBsPcId) return;
         } else if (!pair) pair = &x;
     }
@@ -284,7 +305,7 @@ inline void midpoint(st_class* a, const StCollisionJoints& joints) {
     *pair = {};
     pair->actor = a;
     pair->process = a->mBsPcId;
-    pair->step = t60_step_counter();
+    pair->step = now;
     if (lower || a->mUpperSeparate) {
         const unsigned id = a->mUpperBodyEntityId;
         const unsigned address = find_actor(id);

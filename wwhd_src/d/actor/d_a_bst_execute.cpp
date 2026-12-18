@@ -1,5 +1,6 @@
 // Gohdan per-frame head control, animation, transforms, and collision.
 #include "d/actor/d_a_bst_execute.h"
+#include "d/actor/d_a_tower_hybrid.h"
 #include "d/actor/d_a_bst_t60.h" /* true60 (*): the whole frame on the tick30 step (the whole-frame form rule addendum) */
 using namespace bst_execute_names;
 const gc_tu_data gc_tu = {.safeString = 0x1000B714};
@@ -222,13 +223,15 @@ static f32 bstCos(s32 angle) { return cM_scos(static_cast<s16>(angle)); }
 /* inlined into daBst_Execute */
 static void bstExecuteTransformAndCollision(bst_class* actor, f32 zero, f32 half, f32 one) {
     bst_class* a = actor;
+    const bool first = fork60::boss::middle();
     Mtx34* matrix = bstExecuteFixedMatrix();
     s16 frequency = static_cast<s16>(bstExecuteTuning().mRegS[6]),
         frame = static_cast<s16>(a->mUpdateLastFacingDirIfMultipleOf32);
-    f32 sx = bstSin(frame * (frequency + 700));
+    auto phase=[first](int t,int w) {return t*w+(first ? w/2 : 0);};
+    f32 sx = bstSin(phase(frame,frequency+700));
     f32 magnitude = static_cast<f32>(a->mMoveParam.z);
-    f32 sy = bstSin(frame * (frequency + 750)), cz = bstCos(frame * (frequency + 720));
-    cLib_addCalc0(&a->mMoveParam.z, one, one);
+    f32 sy = bstSin(phase(frame,frequency+750)), cz = bstCos(phase(frame,frequency+720));
+    if (!first) cLib_addCalc0(&a->mMoveParam.z, one, one);
     mDoExt_McaMorf* morph = a->mpMorf;
     f32 scaleZ = static_cast<f32>(a->scale.z);
     J3DModel* model = morph->mpModel.get();
@@ -240,12 +243,12 @@ static void bstExecuteTransformAndCollision(bst_class* actor, f32 zero, f32 half
         z = static_cast<f32>(a->current.pos.z);
     BstExecute_matrixTranslate(matrix, gabi::fmadds(sx, magnitude, x),
                                gabi::fmadds(sy, magnitude, y), gabi::fmadds(cz, magnitude, z));
-    s16 first = static_cast<s16>(a->mHeadHurtAngle);
+    s16 hurt = static_cast<s16>(a->mHeadHurtAngle);
     frame = static_cast<s16>(a->mUpdateLastFacingDirIfMultipleOf32);
     f32 fiveHundred = static_cast<f32>(bstExecuteConstants().mFiveHundred),
         tuning = static_cast<f32>(bstExecuteTuning().mRegF[14]);
-    f32 firstStrength = gabi::fmuls_ppc((f32)first, gabi::fadds_ppc(tuning, fiveHundred));
-    f32 sine = bstSin(frame * 0x2100), cosine = bstCos(frame * 0x2300);
+    f32 firstStrength = gabi::fmuls_ppc((f32)hurt, gabi::fadds_ppc(tuning, fiveHundred));
+    f32 sine = bstSin(phase(frame,0x2100)), cosine = bstCos(phase(frame,0x2300));
     s16 second = static_cast<s16>(a->mImpactShakeTimer);
     bst_class* head = bstExecuteActor(bstExecuteGlobals().boss);
     s16 yaw = (s16)gabi::ftoi(gabi::fmuls_ppc(sine, firstStrength));
@@ -253,20 +256,20 @@ static void bstExecuteTransformAndCollision(bst_class* actor, f32 zero, f32 half
     f32 oneFifty = static_cast<f32>(bstExecuteConstants().mOneFifty);
     s16 headFrame = static_cast<s16>(head->mUpdateLastFacingDirIfMultipleOf32);
     f32 secondStrength = gabi::fmuls_ppc((f32)second, gabi::fadds_ppc(tuning, oneFifty));
-    sine = bstSin(headFrame * 0x3600);
-    cosine = bstCos(headFrame * 0x4300);
+    sine = bstSin(phase(headFrame,0x3600));
+    cosine = bstCos(phase(headFrame,0x4300));
     s16 third = static_cast<s16>(a->mPitchShakeTimer);
     s16 extraYaw = (s16)gabi::ftoi(gabi::fmuls_ppc(sine, secondStrength));
     s16 extraPitch = (s16)gabi::ftoi(gabi::fmuls_ppc(cosine, secondStrength));
     f32 hundred = static_cast<f32>(bstExecuteConstants().mHundred);
-    cosine = bstCos(headFrame * 0x3A00);
+    cosine = bstCos(phase(headFrame,0x3A00));
     f32 thirdStrength = gabi::fmuls_ppc((f32)third, gabi::fadds_ppc(tuning, hundred));
     s16 lastPitch = (s16)gabi::ftoi(gabi::fmuls_ppc(cosine, thirdStrength));
     f32 thirty = static_cast<f32>(bstExecuteConstants().mThirty),
         decay = static_cast<f32>(bstExecuteTuning().mRegF[3]);
     yaw = (s16)(yaw + extraYaw);
     pitch = (s16)(pitch + extraPitch + lastPitch);
-    cLib_addCalc0(&a->mSwayAngle, one, gabi::fadds_ppc(decay, thirty));
+    if (!first) cLib_addCalc0(&a->mSwayAngle, one, gabi::fadds_ppc(decay, thirty));
     s16 shape = static_cast<s16>(a->shape_angle.y);
     cMtx_YrotM(matrix, (s16)(shape + yaw));
     shape = static_cast<s16>(a->shape_angle.x);
@@ -281,9 +284,9 @@ static void bstExecuteTransformAndCollision(bst_class* actor, f32 zero, f32 half
     z = static_cast<f32>(a->mBodyOffsetZ);
     BstExecute_translateMultiply(gabi::fadds_ppc(tx, x), gabi::fadds_ppc(ty, y),
                                  gabi::fadds_ppc(tz, z));
-    cLib_addCalc0(&a->mBodyOffsetX, one, static_cast<f32>(bstExecuteConstants().mFive));
-    cLib_addCalc0(&a->mBodyOffsetY, one, static_cast<f32>(bstExecuteConstants().mTen));
-    cLib_addCalc0(&a->mBodyOffsetZ, one, static_cast<f32>(bstExecuteConstants().mFive));
+    if (!first) cLib_addCalc0(&a->mBodyOffsetX, one, static_cast<f32>(bstExecuteConstants().mFive));
+    if (!first) cLib_addCalc0(&a->mBodyOffsetY, one, static_cast<f32>(bstExecuteConstants().mTen));
+    if (!first) cLib_addCalc0(&a->mBodyOffsetZ, one, static_cast<f32>(bstExecuteConstants().mFive));
     // GHS loads all twelve floats before writing a matrix copy.
     f32 values[12];
     for (u32 i = 0; i < 12; ++i)
@@ -345,7 +348,8 @@ static void bstExecuteTransformAndCollision(bst_class* actor, f32 zero, f32 half
             oneEighty = static_cast<f32>(bstExecuteConstants().mOneEighty);
         BstExecute_setCylinderRadius(&a->mHeadHurtCyl.mCyl, gabi::fadds_ppc(radius, oneEighty));
         dComIfG_inf_c* play = bstExecutePlay(BstExecute_play());
-        BstExecute_setCollision(&play->play.mCcS, &a->mHeadHurtCyl);
+        if (!first || !fork60::tower::pending(a->mHeadHurtCyl))
+            BstExecute_setCollision(&play->play.mCcS, &a->mHeadHurtCyl);
         u32 collisionFlags = static_cast<u32>(a->mHandHurtCyl.mObjTg.mSPrm);
         f32 oneFifty = static_cast<f32>(bstExecuteConstants().mOneFifty),
             seventy = static_cast<f32>(bstExecuteConstants().mSeventy);
@@ -363,7 +367,9 @@ static void bstExecuteTransformAndCollision(bst_class* actor, f32 zero, f32 half
         radius = static_cast<f32>(bstExecuteTuning().mRegF[9]);
         BstExecute_setCylinderRadius(&a->mHandHurtCyl.mCyl, gabi::fadds_ppc(radius, hundred));
         play = bstExecutePlay(BstExecute_play());
-        BstExecute_setCollision(&play->play.mCcS, &a->mHandHurtCyl);
+        if (!first || !fork60::tower::pending(a->mHandHurtCyl) ||
+            (a->mActionType==ACTION_HEAD_DAMAGE_e && a->mDamage==3))
+            BstExecute_setCollision(&play->play.mCcS, &a->mHandHurtCyl);
         f32 eyeOffset = static_cast<f32>(bstExecuteTuning().mRegF[11]),
             twoFifty = static_cast<f32>(bstExecuteConstants().mTwoFifty);
         local.z = zero;
@@ -389,21 +395,22 @@ static void bstExecuteTransformAndCollision(bst_class* actor, f32 zero, f32 half
             bool open = false;
             if (!timer)
                 open = static_cast<s8>(a->mEyeHealth[i]) > 0;
-            else
+            else if (!first)
                 a->mEyeCloseTimer[i] = (s16)(timer - 1);
-            if (open)
+            if (open && !first)
                 cLib_addCalcAngleS2(&a->mEyelidAngle[i], 0, 8, 0x200);
-            else {
+            else if (!open) {
                 s16 target = (s16)(static_cast<s16>(bstExecuteTuning().mRegS[8]) + 11000);
                 transformed.y = gabi::fadds_ppc((f32)transformed.y, hiddenHeight);
-                cLib_addCalcAngleS2(&a->mEyelidAngle[i], target, 1, 0x400);
+                if (!first) cLib_addCalcAngleS2(&a->mEyelidAngle[i], target, 1, 0x400);
             }
             dCcD_Sph* sphere = &a->mEyeSphs[i];
             BstExecute_setSphereCenter(&sphere->mSph, &transformed);
             radius = static_cast<f32>(bstExecuteTuning().mRegF[14]);
             BstExecute_setSphereRadius(&sphere->mSph, gabi::fadds_ppc(radius, sixty));
             play = bstExecutePlay(BstExecute_play());
-            BstExecute_setCollision(&play->play.mCcS, sphere);
+            if (!first || !fork60::tower::pending(*sphere))
+                BstExecute_setCollision(&play->play.mCcS, sphere);
         }
     } else {
         s16 action = static_cast<s16>(a->mActionType);
@@ -432,7 +439,8 @@ static void bstExecuteTransformAndCollision(bst_class* actor, f32 zero, f32 half
             f32 radius = gabi::fadds_ppc(static_cast<f32>(bstExecuteTuning().mRegF[14]), fifty);
             BstExecute_setSphereRadius(&sphere->mSph, gabi::fadds_ppc(radius, extraRadius));
             dComIfG_inf_c* play = bstExecutePlay(BstExecute_play());
-            BstExecute_setCollision(&play->play.mCcS, sphere);
+            if (!first || !fork60::tower::pending(*sphere))
+                BstExecute_setCollision(&play->play.mCcS, sphere);
         }
         morph = a->mpMorf;
         model = morph->mpModel.get();
@@ -457,7 +465,8 @@ static void bstExecuteTransformAndCollision(bst_class* actor, f32 zero, f32 half
             f32 radius = gabi::fadds_ppc(static_cast<f32>(bstExecuteTuning().mRegF[15]), sixtyFive);
             BstExecute_setSphereRadius(&sphere->mSph, gabi::fadds_ppc(radius, extraRadius));
             dComIfG_inf_c* play = bstExecutePlay(BstExecute_play());
-            BstExecute_setCollision(&play->play.mCcS, sphere);
+            if (!first || !fork60::tower::pending(*sphere))
+                BstExecute_setCollision(&play->play.mCcS, sphere);
         }
         u8 part = static_cast<u8>(a->mBstPartType);
         f32 tx = gabi::fadds_ppc(static_cast<f32>(bstExecuteTuning().mRegF[15]), hundred);
@@ -483,7 +492,8 @@ static void bstExecuteTransformAndCollision(bst_class* actor, f32 zero, f32 half
             oneFifty = static_cast<f32>(bstExecuteConstants().mOneFifty);
         BstExecute_setCylinderRadius(&a->mHandHurtCyl.mCyl, gabi::fadds_ppc(radius, oneFifty));
         dComIfG_inf_c* play = bstExecutePlay(BstExecute_play());
-        BstExecute_setCollision(&play->play.mCcS, &a->mHandHurtCyl);
+        if (!first || !fork60::tower::pending(a->mHandHurtCyl))
+            BstExecute_setCollision(&play->play.mCcS, &a->mHandHurtCyl);
     }
     u32 eyeX = static_cast<u32>(bstExecuteWords(&a->eyePos.x));
     u32 eyeY = static_cast<u32>(bstExecuteWords(&a->eyePos.y));
@@ -494,6 +504,7 @@ static void bstExecuteTransformAndCollision(bst_class* actor, f32 zero, f32 half
     bstExecuteWords(&a->attention_info.position.z) = eyeZ;
     if (part == Type_HEAD_e) {
         BstExecute_beamMove(actor);
+        if (!first) {
         BstExecute_demoCamera(actor);
         s8 roomState = static_cast<s8>(a->mRoomState);
         if (roomState == 0)
@@ -540,7 +551,7 @@ static void bstExecuteTransformAndCollision(bst_class* actor, f32 zero, f32 half
                     step = static_cast<f32>(roomState == 3   ? bstExecuteConstants().mColorFall
                                             : roomState == 4 ? bstExecuteConstants().mDecay
                                                              : bstExecuteConstants().mColorStep);
-                cLib_addCalc0(&a->mRoomColorBlend, one, step);
+                if (!first) cLib_addCalc0(&a->mRoomColorBlend, one, step);
             }
         }
         u32 messageState = static_cast<u32>(bstExecuteGlobals().msg);
@@ -556,6 +567,7 @@ static void bstExecuteTransformAndCollision(bst_class* actor, f32 zero, f32 half
                 BstExecute_messageState(message, 19);
                 bstExecuteGlobals().msg = 0xFFFFFFFF;
             }
+        }
         }
         bool soundStarted = false;
         for (u32 i = 0; i < 2; ++i) {
@@ -579,6 +591,11 @@ static void bstExecuteTransformAndCollision(bst_class* actor, f32 zero, f32 half
             origin.y = zero;
             origin.z = zero;
             MtxPosition(&origin, &attached->current.pos);
+            if (first) {
+                attached->eyePos.copy(attached->current.pos);
+                attached->attention_info.position.copy(attached->current.pos);
+                continue;
+            }
             attached->max_health = 2;
             u8 health = static_cast<u8>(a->mEyeHealth[i]);
             attached->health = health;
@@ -612,6 +629,38 @@ static void bstExecuteTransformAndCollision(bst_class*, f32, f32, f32);
 
 /* 020E54A0 */
 static BOOL daBst_Execute(bst_class* actor) {
+    if (!fork60::step()) return TRUE;
+    if (fork60::boss::paired() && actor->mBstPartType==Type_HEAD_e)
+        fork60::tower::headActive();
+    auto& played = fork60::tower::bstPlayed[(u8)actor->mBstPartType];
+    const float dt = t60::dt();
+    if (fork60::boss::middle()) {
+        if (!bstExecuteGlobals().mPause) {
+            played.immune.tick(actor,actor->mState,true);
+            played.sound.tick(actor,actor->mDamageTimer,true);
+            played.shake.tick(actor,actor->mHeadHurtAngle,true);
+            const int immunity=actor->mState, sound=actor->mDamageTimer;
+            const bool open=actor->mActionType==ACTION_HEAD_DAMAGE_e && actor->mDamage==3;
+            BstExecute_move(actor);
+            played.caught=open && actor->mDamage==4;
+            if (!immunity && actor->mState) {
+                played.immune.start(actor,actor->mState);
+                played.shake.start(actor,actor->mHeadHurtAngle);
+            }
+            if (!sound && actor->mDamageTimer) played.sound.start(actor,actor->mDamageTimer);
+            const int action = actor->mActionType;
+            if (action != ACTION_STAY_e && action != ACTION_END_DEMO_e) {
+                BstExecute_correctPosition(&actor->mAcch, &bstExecutePlay(BstExecute_play())->play.mBgS);
+                BstExecute_setGroundUpY(&actor->mAcch, 0.f);
+            }
+            BstExecute_morphPlay(actor->mpMorf, &actor->eyePos, 0, 0);
+            played.mark(actor);
+            played.anm = gabi::ea(actor->mpMorf->mpAnm.get());
+            played.frame = actor->mpMorf->mFrameCtrl.mFrame;
+        }
+        bstExecuteTransformAndCollision(actor,0,.5f,1);
+        return TRUE;
+    }
     /* true60: the whole frame on the tick30 step (end at every return) */
     t60w::Guard<bst_class> t60g(actor, bst_t60::ops());
     if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
@@ -629,18 +678,18 @@ static BOOL daBst_Execute(bst_class* actor) {
     a->mUpdateLastFacingDirIfMultipleOf32 = (s16)(frame + 1);
     for (u32 i = 0; i < 5; ++i) {
         s16 value = static_cast<s16>(a->mTimers[i]);
-        if (value)
+        if (value && !(i==0 && fork60::boss::paired() && played.follows(a) && played.caught))
             a->mTimers[i] = (s16)(value - 1);
     }
     s16 invulnerability = static_cast<s16>(a->mState);
     s16 damage = static_cast<s16>(a->mDamageTimer);
-    if (invulnerability)
+    if (invulnerability && !played.immune.tick(actor,a->mState,false))
         a->mState = (s16)(invulnerability - 1);
     s16 firstHurt = static_cast<s16>(a->mHeadHurtAngle);
-    if (damage)
+    if (damage && !played.sound.tick(actor,a->mDamageTimer,false))
         a->mDamageTimer = (s16)(damage - 1);
     s16 secondHurt = static_cast<s16>(a->mImpactShakeTimer);
-    if (firstHurt)
+    if (firstHurt && !played.shake.tick(actor,a->mHeadHurtAngle,false))
         a->mHeadHurtAngle = (s16)(firstHurt - 1);
     s16 thirdHurt = static_cast<s16>(a->mPitchShakeTimer);
     if (secondHurt)
@@ -707,7 +756,11 @@ static BOOL daBst_Execute(bst_class* actor) {
             BstExecute_setGroundUpY(&a->mAcch, zero);
         }
         mDoExt_McaMorf* morph = a->mpMorf;
+        const bool finish = fork60::boss::paired() && played.follows(a) &&
+            played.anm == gabi::ea(morph->mpAnm.get()) && played.frame == morph->mFrameCtrl.mFrame;
+        if (finish) t60_set_dt(dt);
         BstExecute_morphPlay(morph, &a->eyePos, 0, 0);
+        if (finish) t60_set_dt(1.f);
         if (static_cast<s8>(a->mBodyAnmOn)) {
             BstExecute_animatorPlay(a->mpTevRegAnimator);
             BstExecute_animatorPlay(a->mpTexMtxAnimator);

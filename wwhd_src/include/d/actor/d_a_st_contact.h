@@ -1,7 +1,7 @@
 // FORK: the parts path can publish individual blade targets. Only a
 // complete active joint set opts into split projectile segments.
 #pragma once
-#include "d/fork_hybrid.h"
+#include "d/fork_hit_clock.h"
 
 namespace fork60::stalfos {
 inline bool pair() { return t60::steps() == 2 && mode() == 1; }
@@ -11,13 +11,15 @@ inline bool bone(unsigned offset) {
 }
 
 // Runtime latch keys inside mBodySph[0]. The collision server and actor
-// can have private statics in separate decomp units.
+// can have private statics in separate decomp units. Match the active
+// midpoint used by blade::Sweep, including a pause before the close.
 inline void mark(unsigned actor, unsigned process) {
-    wwhd_t60_latch_set(actor + 0x669, t60_step_counter());
+    wwhd_t60_latch_set(actor + 0x669, hit_clock::stamp());
     wwhd_t60_latch_set(actor + 0x66a, process);
 }
 inline void intact(unsigned actor, unsigned process) {
     mark(actor, process);
+    // Projectile history still requires consecutive raw submissions.
     wwhd_t60_latch_set(actor + head + 3, t60_step_counter());
     wwhd_t60_latch_set(actor + head + 4, process);
 }
@@ -27,7 +29,7 @@ inline bool projectile(unsigned actor, unsigned process) {
            wwhd_t60_latch_pending(actor + head + 4, process);
 }
 inline bool registered(unsigned actor, unsigned process) {
-    return pair() && wwhd_t60_latch_pending(actor + 0x669, t60_step_counter() - unsigned(t60::tick30())) &&
+    return pair() && wwhd_t60_latch_pending(actor + 0x669, hit_clock::stamp() - unsigned(t60::tick30())) &&
            wwhd_t60_latch_pending(actor + 0x66a, process);
 }
 

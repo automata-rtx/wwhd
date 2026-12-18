@@ -55,7 +55,10 @@ struct Sweep {
         // pass. Check both identities, but don't inherit outbound hits.
         if (!middle && first) return;
         if (middle) {
-            if (step != now) { step = now; count = 0; }
+            // Registration is specific to this Move. A freeze does not
+            // restart the shaft or erase a hit on its first segment.
+            const unsigned active = hit_clock::stamp();
+            if (step != active) { step = active; count = 0; }
             if (count == 0x100) return;
             prior = &attacks[count++];
             prior->owner = source;
@@ -65,25 +68,25 @@ struct Sweep {
             const unsigned point = source.actor + (offset == 0x82c ? 0x458 : 0x314);
             for (unsigned i = 0; i < 3; ++i)
                 prior->start[i] = gabi::load<unsigned>(point + i*4);
-        } else if (now - step == 1) {
+        } else if (hit_clock::stamp() - step == 1) {
             for (unsigned i = 0; i < count; ++i)
                 if (attacks[i].owner.same(source)) { prior = &attacks[i]; break; }
         }
     }
-    bool allow(cCcD_Obj* tg) {
+    bool allow(cCcD_Obj* tg, bool splitBoss = false, bool firstOnly = false) {
         if (!base) return !invalid;
         target = blade::owner(tg);
         if (target.actor && gabi::load<unsigned>(target.actor + 4) != target.process) return false;
         const short profile = target.actor ? gabi::load<short>(target.actor + 0xe) : 0;
-        fast = target.actor && (blade::receiver(profile) ||
+        fast = target.actor && (splitBoss || blade::receiver(profile) ||
                blade::splitTarget(target, profile, tg, false) || pickup::boomTarget(base, target)) &&
                !t60_held(target.process);
-        clipSegment = fast && (profile == 0xbe || profile == 0x5b);
+        clipSegment = fast && (splitBoss || profile == 0xbe || profile == 0x5b || profile == 0x59);
         // Only use the cylinder address as a history key, never as a pickup actor.
         if (fast && !middle && !prior && pickup::boomTarget(base, target)) return false;
-        if (profile == 0x5b) target.actor = gabi::ea(tg);
+        if (profile == 0x5b || profile == 0x59 || splitBoss) target.actor = gabi::ea(tg);
         if (middle) return fast;
-        return !(stopped && fast) && !(prior && prior->delivered(target));
+        return !(stopped && fast && !firstOnly) && !(prior && prior->delivered(target));
     }
     bool secondArc() const { return !middle && prior && fast; }
     bool reached(const cXyz& point) const {

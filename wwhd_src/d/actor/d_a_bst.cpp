@@ -2,6 +2,7 @@
 // HD: expanded lighting/collision layouts and compiler-generated code are
 // retained.
 #include "d/actor/d_a_bst_base.h"
+#include "d/actor/d_a_tower_hybrid.h"
 #include "d/actor/d_a_bst_t60.h" /* true60 (*): the draw's light states on the tick30 draw (rule 14) */
 
 using namespace bst_move_names;
@@ -395,9 +396,18 @@ static void beam_move(bst_class *i_this) {
     for (u32 i = 0; i < 10; ++i) {
         if ((s8)(bstBaseActor(address)->mBeamState[i]) == 0)
             continue;
+        const bool first = fork60::boss::middle();
+        const bool flying = i_this->mBeamState[i] == 2;
+        if (first && !flying) continue;
+        auto& path = fork60::tower::beamPaths[i];
+        cXyz from;
+        from.copy(i_this->mBeamPos[i]);
+        const bool split = flying && fork60::boss::paired() &&
+            path.advance(i_this, i_this->mBeamPos[i], i_this->mBeamSpeed[i], first);
+        fork60::boss::tag(i_this->mCcD_beams[i]);
         u32 position = gabi::ea(&bstBaseActor(address)->mBeamPos[i]);
         u32 velocity = gabi::ea(&bstBaseActor(address)->mBeamSpeed[i]);
-        BstBase_PSVECAdd(bstBaseAddress<cXyz>(position), bstBaseAddress<cXyz>(velocity),
+        if (!split) BstBase_PSVECAdd(bstBaseAddress<cXyz>(position), bstBaseAddress<cXyz>(velocity),
                          bstBaseAddress<cXyz>(position));
         f32 z = (f32)(bstBaseAddress<cXyz>(position)->z),
             y = (f32)(bstBaseAddress<cXyz>(position)->y),
@@ -413,7 +423,7 @@ static void beam_move(bst_class *i_this) {
         mtx_copy(&bstMoveModel(model)->mBaseTransformMtx, &bstBaseModelMatrix());
         f32 target = (f32)(bstMoveTuning().mRegF[4]) + five;
         f32 step = (f32)(bstMoveTuning().mRegF[5]) + half;
-        BstBase_cLib_addCalc(&bstBaseActor(address)->mBeamLength[i], target, one, step);
+        if (!first) BstBase_cLib_addCalc(&bstBaseActor(address)->mBeamLength[i], target, one, step);
         y = (f32)(bstBaseAddress<cXyz>(position)->y);
         z = (f32)(bstBaseAddress<cXyz>(position)->z);
         x = (f32)(bstBaseAddress<cXyz>(position)->x);
@@ -438,6 +448,10 @@ static void beam_move(bst_class *i_this) {
             cXyz end;
             BstBase_cXyz_subtract(bstBaseAddress<cXyz>(position), &difference,
                                   bstBaseAddress<cXyz>(velocity));
+            if (split) {
+                difference.copy(from);
+                difference.y = path.start.y; // horizontal native wall probe
+            }
             start.x = (f32)difference.x;
             start.z = (f32)difference.z;
             f32 elevated = (f32)difference.y + fifty;
@@ -487,6 +501,14 @@ static void beam_move(bst_class *i_this) {
         } else
             BstBase_sphereMove(bstBaseAddress<dCcD_Sph>(sphere), bstBaseAddress<cXyz>(position));
         play = BstBase_dComIfGp_get();
+        if (split) {
+            auto& impulse = i_this->mCcD_beams[i].mGObjAt.mVec;
+            if (hit) {
+                impulse.x = i_this->mBeamPos[i].x - path.start.x;
+                impulse.y = i_this->mBeamPos[i].y - path.start.y;
+                impulse.z = i_this->mBeamPos[i].z - path.start.z;
+            } else impulse.copy(i_this->mBeamSpeed[i]);
+        }
         BstBase_collisionSet(&reinterpret_cast<dComIfG_inf_c *>(play)->play.mCcS,
                              bstBaseAddress<dCcD_Sph>(sphere));
     }
@@ -924,6 +946,10 @@ static void damage_check(bst_class *i_this) {
         if (other < 2) {
             u32 hand = (u32)bstBaseGlobals().hand[other];
             if ((s16)(bstBaseActor(hand)->mActionType) >= ACTION_DOWN_ATTACK_e) {
+                if (fork60::boss::paired()) {
+                    set_hand_AT(bstBaseActor(hand),0);
+                    set_hand_CO(bstBaseActor(hand),0);
+                }
                 bstBaseActor(hand)->mActionType = ACTION_FLY_e;
                 hand = (u32)bstBaseGlobals().hand[other];
                 bstBaseActor(hand)->mDamage = 0;

@@ -9,6 +9,8 @@
  * Canonical GameCube methods use the shared Link declarations; HD adapters retain the fixed GHS ABI.
  */
 #include "d/actor/d_a_player_main_04b.h"
+#include "d/actor/d_a_player_swim_hybrid.h"
+#include "d/actor/d_a_player_arrival_hybrid.h" // FORK
 #include "d/actor/d_a_player_anm_t60.h"
 #include "d/actor/d_a_player_atnentry_t60.h" /* true60 */
 #include "true60.h"
@@ -927,6 +929,10 @@ static bool lk_walkStep(daPy_lk_c* p) {
 
 #if defined(GABI_GAME_BUILD) && GABI_T60
 namespace hybridLink {
+extern "C" __attribute__((visibility("default"))) Swim* wwhd_fork_swim() {
+    static Swim stroke{};
+    return &stroke;
+}
 extern "C" __attribute__((visibility("default"))) Walk* wwhd_fork_walk() {
     static Walk command{};
     return &command;
@@ -4225,6 +4231,7 @@ static inline void lk_playerInitTail(u32 self, u32 demo, u32 extraFlg) {
     u32 event = player04bSetStartDemo(dComIfGp_ea() + 0x52E8, demo);
     u32 flags = player->mNoResetFlg0;
     player->mEventIdx = event;
+    hybridLink::arrival::begin(player); // FORK: pair this shutter arrival with its floor check
     player->mNoResetFlg0 = flags | extraFlg | 0x100;
     player->mDemo.mStick = 1.0f;
     auto& lava = player04b::backgroundChecks(player)->mLavaGndChk;

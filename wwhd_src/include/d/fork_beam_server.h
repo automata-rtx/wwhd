@@ -2,6 +2,7 @@
 #pragma once
 #include "d/fork_beam.h"
 #include "d/fork_blade_server.h"
+#include "d/actor/d_a_bpw_hybrid.h"
 
 namespace fork60::beam {
 // Temporary per-Move data, bounded by the 0x500 registrations in mpObj.
@@ -41,7 +42,8 @@ inline void prepare(Scene* scene) {
         const auto src = blade::owner(body);
         if (!src.actor || gabi::load<unsigned>(src.actor+4) != src.process) continue;
         const short profile = gabi::load<short>(src.actor+14);
-        if (profile == 0x110 || profile == 0x16f || profile == 0x1e || profile == 0x1d5) {
+        if (profile == 0x110 || profile == 0x16f || profile == 0x1e || profile == 0x1d5 ||
+            (profile == 0xd3 && gabi::ea(body)-src.actor == jalhalla::body)) {
             receiver();
             break;
         }
@@ -97,11 +99,14 @@ inline void observe(unsigned ray, unsigned target, blade::Id lamp, short kind) {
     }
 }
 inline void accepted(cCcD_Obj* ray, cCcD_Obj* tg) {
-    if (!split() || !t60::tick30() || !(ray->mObjAt.mType & 0x800000)) return;
+    if (!split() || !(ray->mObjAt.mType & 0x800000)) return;
     const auto lamp = blade::owner(tg);
     if (!lamp.actor || gabi::load<unsigned>(lamp.actor+4) != lamp.process) return;
     const short kind = gabi::load<short>(lamp.actor+14);
     const unsigned target = gabi::ea(tg), field = target-lamp.actor;
+    if (kind == 0xd3 && field == jalhalla::body && ray->mObjAt.mType == 0x800000)
+        jalhalla::illuminate(target,lamp.process);
+    if (!t60::tick30()) return;
     if ((kind == 0xa8 && field == 0x79ec) || (kind == 0x16f && field == 0xaac) ||
         kind == 0x110 || kind == 0x1e || (kind == 0x1d5 && field == 0x464))
         observe(gabi::ea(ray),target,lamp,kind);
@@ -138,6 +143,22 @@ inline void sample(Scene* scene, Cross cross) {
                 gabi::load<unsigned>(lamp.actor+4) != lamp.process) continue;
             const short kind = gabi::load<short>(lamp.actor+14);
             const unsigned target = gabi::ea(tri), field = target-lamp.actor;
+            if (kind == 0xd3 && field == jalhalla::body) {
+                // dCcS::ChkAtTgHitAfterCross consecutive-hit veto, without
+                // mutating either party's APIDs or spending a callback.
+                const unsigned flags = gabi::load<unsigned>(address+0x50);
+                if ((flags & 1) && !(tri->mObjTg.mSPrm & 16) &&
+                    gabi::load<unsigned>(gabi::ea(ray->mStts.get())+0x2c)==lamp.process) continue;
+                if (!(flags & 4) && (gabi::load<unsigned>(target+0x94) & 2) &&
+                    gabi::load<unsigned>(gabi::ea(tri->mStts.get())+0x34)==source.process) continue;
+                if (ray->mObjAt.mType == 0x800000 &&
+                    stamped(target+jalhalla::sample,lamp.process) &&
+                    !(ray->mObjAt.mSPrm & cCcD_AtSPrm_NoTgHitInfSet_e) &&
+                    !scene->ChkNoHitAtTg(ray,tri) &&
+                    cross(ray,tri))
+                    jalhalla::illuminate(target,lamp.process);
+                continue;
+            }
             const bool cylinder = (kind == 0xa8 && field == 0x79ec) ||
                                   (kind == 0x16f && field == 0xaac);
             if (!cylinder && kind != 0x1e && kind != 0x110 &&

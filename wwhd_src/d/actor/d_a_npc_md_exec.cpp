@@ -1203,13 +1203,24 @@ void daNpc_Md_c::checkPlayerRoom() {
     }
 }
 
-static inline void md_stepDown(daNpc_Md_c* a) {
+static inline void md_stepDown(daNpc_Md_c* a, bool pairedWalk) {
     f32 gndY = a->mAcch.GetGroundH();
     f32 delta = gndY - a->current.pos.y;
     if (delta < 0.001f && delta >= -30.1f && a->speed.y < 0.001f) {
         a->speed.y = 0.0f;
         a->current.pos.y = gndY;
         a->mAcch.m_flags = a->mAcch.m_flags | dBgS_Acch::GROUND_HIT;
+        // This snap follows a missed GroundCheck. Record the carrier at
+        // contact, before a later actor can move it and lose its Move flag.
+        auto* poly = static_cast<cBgS_PolyInfo*>(&a->mAcch.m_gnd);
+        if (pairedWalk && !(a->mAcch.m_flags & dBgS_Acch::GRND_NONE) && poly->mpBgW &&
+            gabi::call<BOOL>(0x02008254, dComIfG_Bgsp(), poly) &&
+            gabi::call<BOOL>(0x024EEABC, dComIfG_Bgsp(), poly)) {
+            a->mAcch.m_flags = (a->mAcch.m_flags & ~u32(dBgS_Acch::GROUND_AWAY)) | dBgS_Acch::GROUND_FIND;
+            const float dt = t60_set_dt(.5f);
+            gabi::call(0x024EFBC0, dComIfG_Bgsp(), poly, a);
+            t60_set_dt(dt);
+        }
     }
 }
 
@@ -1229,7 +1240,7 @@ static inline void md_freeMove(daNpc_Md_c* a) {
     const bool airborne = fly && a->mActionStatus == 2;
     auto* step = hybridCompanion::begin<true>(a, jump || airborne, wind, airborne);
     if (step && walk && !a->mAcch.ChkGroundHit()) {
-        md_stepDown(a);
+        md_stepDown(a, true);
         step->checked.read(a->current.pos);
     }
     if (step) {
@@ -1380,10 +1391,11 @@ BOOL daNpc_Md_c::execute() {
             mdExec_endRipple(&mRippleCb); // HD: dPa_rippleEcallBack::end (GameCube remove())
         }
         if (!mAcch.ChkGroundHit()) {
-            if (md_pmf_is(&mCurrPlayerActionFunc, WALK_PLAYER_ACTION /* walkPlayerAction */) ||
+            const bool walking = md_pmf_is(&mCurrPlayerActionFunc, WALK_PLAYER_ACTION);
+            if (walking ||
                 md_pmf_is(&mCurrNpcActionFunc, SEARCH_NPC_ACTION /* searchNpcAction */) ||
                 md_pmf_is(&mCurrNpcActionFunc, WAIT_NPC_ACTION /* waitNpcAction */)) {
-                md_stepDown(this);
+                md_stepDown(this, walking && step && step->confirmed);
             }
         }
         if (mAcch.GetGroundH() != -1000000000.0f) {

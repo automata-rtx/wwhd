@@ -7,6 +7,7 @@
  * verified against cking.rpx. "HD:" marks where WWHD's code differs from the GameCube source.
  */
 #include "d/actor/d_a_fgmahou.h"
+#include "d/actor/d_a_phantom_hybrid.h"
 #include "d/actor/d_a_fgmahou_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule addendum) */
 
 #define FGMAHOU_VTBL 0x1000F058    /* fgmahou_class vtable (HD virtual destructor) */
@@ -127,7 +128,44 @@ static inline void move(fgmahou_class *i_this) {
     int temp2 = 1;
     f32 temp3 = 0.0f;
 
+    const bool split = phantom60::pair() && i_this->mState != 0;
+    const bool mid = phantom60::middle();
+    fgmahou_t60::Arc scratch{};
+    auto& arc = split ? fgmahou_t60::arcs[i_this] : scratch;
+    const bool continuing = split && arc.follows(i_this) && arc.state == i_this->mState;
+    const s16 startYaw=i_this->home.angle.y, startPitch=i_this->home.angle.x;
+    if (split && mid) {
+        arc.aimed = false;
+        arc.begin(i_this);
+        arc.velocity.read(i_this->speed);
+        arc.pendingAim = false;
+    }
+    if (continuing && arc.pendingAim) {
+        i_this->mTargetPos.y = float(i_this->mTargetPos.y) - (cM_rndFX(50.f)+50.f);
+        arc.pendingAim = false;
+    }
+    bool bounce = false;
     i_this->mStts.Move();
+    // Read the generation just dispatched. A spent projectile cannot be
+    // submitted again, including on a half that ends on terrain.
+    const bool struck = split && i_this->mAtSph.ChkAtHit();
+    const bool returned = split && i_this->mTgSph.ChkTgHit();
+    auto steer = [&](int straight) {
+        if (continuing && arc.aimed) {
+            i_this->home.angle.y = arc.yaw;
+            i_this->home.angle.x = arc.pitch;
+        } else if ((continuing ? arc.distance : temp3) > REG0_F(0x11)+500.f &&
+                   i_this->mState < straight) {
+            const float dt = mid ? t60_set_dt(1.f) : t60::dt();
+            aim_at_target(i_this);
+            if (mid) {
+                t60_set_dt(dt);
+                arc.aimed=true;
+                arc.yaw=i_this->home.angle.y;
+                arc.pitch=i_this->home.angle.x;
+            }
+        } else if (!mid) i_this->mState = straight;
+    };
 
     switch (i_this->mState) {
     case 0: {
@@ -173,15 +211,11 @@ static inline void move(fgmahou_class *i_this) {
         if (i_this->mTimers[0] != 0) {
             break;
         }
-        if (temp3 > REG0_F(0x11) + 500.0f && i_this->mState < 2) {
-            aim_at_target(i_this);
-        } else {
-            i_this->mState = 2;
-        }
+        steer(2);
 
         // HD: the ball only reports a hit to Phantom Ganon when the At hit object's actor is
         // process 0xA8 (GameCube: any At hit)
-        if (i_this->mAtSph.ChkAtHit()) {
+        if (split ? struck : i_this->mAtSph.ChkAtHit()) {
             dCcD_GObjInf *obj = fgmahouGetAtHitObj(&i_this->mAtSph);
             if (obj != nullptr) {
                 dCcD_Stts *stts = obj->mStts;
@@ -198,7 +232,7 @@ static inline void move(fgmahou_class *i_this) {
             }
         }
 
-        if (!i_this->mTgSph.ChkTgHit()) {
+        if (!(split ? returned : i_this->mTgSph.ChkTgHit())) {
             break;
         }
 
@@ -220,13 +254,17 @@ static inline void move(fgmahou_class *i_this) {
         i_this->mTargetPos.y = ey;
         f32 ez = fganon2->eyePos.z;
         i_this->mTargetPos.z = ez;
-        f32 r = cM_rndFX(50.0f) + 50.0f;
+        bounce = true;
+        arc.aimed = false;
+        arc.pendingAim = mid;
+        f32 r = mid ? 0.f : cM_rndFX(50.0f) + 50.0f;
         s16 hy = i_this->home.angle.y;
         s16 hx = i_this->home.angle.x;
         i_this->home.angle.y = (s16)(hy - 0x8000);
         i_this->home.angle.x = (s16)-hx;
         i_this->mTargetPos.y = ey - r;
         i_this->mTimers[0] = (s16)(REG8_S(9) + 5);
+        phantom60::started(i_this->mTimers[0], i_this->mBsPcId);
         i_this->mReflectFrame = 1;
         i_this->shape_angle.x = (s16)i_this->home.angle.x;
         i_this->shape_angle.y = (s16)i_this->home.angle.y;
@@ -242,11 +280,7 @@ static inline void move(fgmahou_class *i_this) {
         if (i_this->mTimers[0] != 0) {
             break;
         }
-        if (temp3 > REG0_F(0x11) + 500.0f && i_this->mState < 7) {
-            aim_at_target(i_this);
-        } else {
-            i_this->mState = 7;
-        }
+        steer(7);
         break;
     case 10:
         if (i_this->mTimers[0] == 0) {
@@ -257,15 +291,21 @@ static inline void move(fgmahou_class *i_this) {
         break;
     }
 
+    if (continuing && !bounce) temp3 = arc.distance;
+    if (mid) {
+        arc.state = i_this->mState;
+        arc.distance = temp3;
+    }
     f32 temp4 = temp3 * (REG0_F(3) + 3.0f);
     f32 lim = REG0_F(8) + 8000.0f;
     if (temp4 > lim) {
         temp4 = lim;
     }
 
-    s16 a1 = (s16)(i_this->mWeaveAngleY + (s16)(REG0_S(6) + 0xDAC));
+    const s16 dy = REG0_S(6) + 0xDAC, dx = REG0_S(7) + 0xCE4;
+    s16 a1 = (s16)(i_this->mWeaveAngleY + (continuing ? dy-dy/2 : dy));
     i_this->mWeaveAngleY = a1;
-    s16 a2 = (s16)(i_this->mWeaveAngleX + (s16)(REG0_S(7) + 0xCE4));
+    s16 a2 = (s16)(i_this->mWeaveAngleX + (continuing ? dx-dx/2 : dx));
     i_this->mWeaveAngleX = a2;
 
     s16 temp5 = (s16)gabi::ftoi(cM_ssin(a1) * temp4);
@@ -285,7 +325,19 @@ static inline void move(fgmahou_class *i_this) {
         MtxPosition(diff2, &i_this->speed);
     }
 
-    if (temp2 <= 1) {
+    if (split) {
+        fgmahou_t60::advance(i_this, arc, continuing, bounce);
+        if (mid) {
+            if (arc.aimed) {
+                i_this->home.angle.y = s16(startYaw+s16(arc.yaw-startYaw)/2);
+                i_this->home.angle.x = s16(startPitch+s16(arc.pitch-startPitch)/2);
+            }
+            i_this->mWeaveAngleY = (s16)(a1 - (dy-dy/2));
+            i_this->mWeaveAngleX = (s16)(a2 - (dx-dx/2));
+            i_this->shape_angle.y = (s16)(i_this->home.angle.y + gabi::ftoi(cM_ssin(i_this->mWeaveAngleY)*temp4));
+            i_this->shape_angle.x = (s16)(i_this->home.angle.x + gabi::ftoi(cM_ssin(i_this->mWeaveAngleX)*temp4*.75f));
+        }
+    } else if (temp2 <= 1) {
         PSVECAdd(&i_this->current.pos, &i_this->speed, &i_this->current.pos);
     } else {
         for (int i = 0; i < temp2; i++) {
@@ -299,16 +351,19 @@ static inline void move(fgmahou_class *i_this) {
     temp6->z = i_this->current.pos.z;
 
     if (i_this->mTimers[1] == 0) {
-        i_this->mTgSph.SetC(temp6);
-        dComIfG_Ccsp_Set(&i_this->mTgSph);
-        i_this->mAtSph.SetC(temp6);
-        dComIfG_Ccsp_Set(&i_this->mAtSph);
+        if (!split) {
+            i_this->mTgSph.SetC(temp6);
+            dComIfG_Ccsp_Set(&i_this->mTgSph);
+            i_this->mAtSph.SetC(temp6);
+            dComIfG_Ccsp_Set(&i_this->mAtSph);
+        }
         i_this->mAcch.CrrPos(dComIfG_Bgsp());
 
-        if (fopAcM_searchPlayerDistance(i_this) > 5000.0f || i_this->mAtSph.ChkAtHit() ||
+        if (fopAcM_searchPlayerDistance(i_this) > 5000.0f || (split ? struck : i_this->mAtSph.ChkAtHit()) ||
             (i_this->mAcch.m_flags &
              (dBgS_Acch::GROUND_HIT | dBgS_Acch::WALL_HIT | dBgS_Acch::ROOF_HIT)) != 0) {
             i_this->mDeleteTimer = 0x32;
+            phantom60::started(i_this->mDeleteTimer, i_this->mBsPcId);
             i_this->health = 1;
 
             JPABaseEmitter *pEmtr =
@@ -321,10 +376,15 @@ static inline void move(fgmahou_class *i_this) {
                 pEmtr2, fgmahouAnmMtx(i_this->mpMorf->getModel(), YDKSP00_JNT_HEAD_e));
 
             fopAcM_seStartCurrent_nn(i_this, JA_SE_OBJ_PG_EBALL_EXP_L, 0);
+        } else if (split && !i_this->mDeleteTimer) {
+            i_this->mTgSph.SetC(&i_this->current.pos);
+            dComIfG_Ccsp_Set(&i_this->mTgSph);
+            i_this->mAtSph.SetC(&i_this->current.pos);
+            dComIfG_Ccsp_Set(&i_this->mAtSph);
         }
     }
 
-    if (i_this->mReflectFrame != 0) {
+    if (!mid && i_this->mReflectFrame != 0) {
         s16 v = (s16)(i_this->mReflectFrame + 1);
         if (v > 8) {
             i_this->mReflectFrame = 0;
@@ -336,19 +396,19 @@ static inline void move(fgmahou_class *i_this) {
 
 /* 0213D594 */
 BOOL daFgmahou_Execute(fgmahou_class *i_this) {
-    t60w::Guard<fgmahou_class> t60g(i_this, fgmahou_t60::ops()); /* true60: the whole frame on the tick30 step */
-    if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
-        return TRUE;
-    t60g.model = true;
+    return phantom60::execute(i_this, t60objw::Logic<fgmahou_class>::kOps, [&]() -> BOOL {
     dComIfGp_get(); // HD: leftover accessor call (result unused)
 
-    i_this->mAge += 1;
+    // Birth (including random weave phase and the initial two strides)
+    // is a single native action. No geometry exists before it.
+    if (phantom60::middle() && !i_this->mState) return TRUE;
+    if (!phantom60::middle()) i_this->mAge += 1;
     for (int i = 0; i < 2; i++) {
         if (i_this->mTimers[i] != 0) {
-            i_this->mTimers[i] -= 1;
+            phantom60::count(i_this->mTimers[i], i_this->mBsPcId);
         }
     }
-    if (i_this->field_0x2DE != 0) {
+    if (!phantom60::middle() && i_this->field_0x2DE != 0) {
         i_this->field_0x2DE -= 1;
     }
 
@@ -356,8 +416,8 @@ BOOL daFgmahou_Execute(fgmahou_class *i_this) {
     if (cnt == 0) {
         move(i_this);
     } else {
-        cnt = (s8)(cnt - 1);
-        i_this->mDeleteTimer = cnt;
+        phantom60::count(i_this->mDeleteTimer, i_this->mBsPcId);
+        cnt = i_this->mDeleteTimer;
         if (cnt == 0) {
             fopAcM_delete(i_this);
             return TRUE;
@@ -388,6 +448,7 @@ BOOL daFgmahou_Execute(fgmahou_class *i_this) {
 
     i_this->eyePos.copy(i_this->current.pos);
     return TRUE;
+    });
 }
 
 /* 0213E328 */
@@ -395,6 +456,7 @@ BOOL daFgmahou_IsDelete(fgmahou_class *i_this) { return TRUE; }
 
 /* 0213E330 */
 BOOL daFgmahou_Delete(fgmahou_class *i_this) {
+    fgmahou_t60::arcs.erase(i_this);
     dComIfG_resDelete(&i_this->mPhs, ARC_DELETE);
     if (i_this->mpEmitter) {
         JPABaseEmitter_becomeInvalidEmitter(i_this->mpEmitter);

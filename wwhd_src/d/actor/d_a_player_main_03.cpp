@@ -11,6 +11,8 @@
  * HD folds the GameCube HIO values (m_HIO->...) into constants; they are written as literals.
  */
 #include "d/actor/d_a_player_main_03.h"
+#include "d/actor/d_a_player_swim_hybrid.h"
+#include "d/actor/d_a_player_arrival_hybrid.h" // FORK
 #include "d/actor/d_a_player_anm_t60.h"
 #include "sead/ElementAt.h"
 #include "port_hooks.h"
@@ -31,6 +33,7 @@
 #include "d/actor/d_a_player_terrain_hybrid.h"
 #include "d/actor/d_a_player_walk_hybrid.h"
 #include "d/fork_contact.h"
+#include "d/fork_trap_contact.h"
 #include "d/actor/d_a_player_cohold_t60.h" /* true60 */
 #include "d/actor/d_a_player_swimrise_t60.h"
 #include "d/actor/d_a_player_footga_t60.h"
@@ -1982,7 +1985,8 @@ cXyz* daPy_lk_c::getDamageVec(dCcD_GObjInf* hitObj) {
             (gabi::at<LinkActionDamageActor>(ac)->mDamageActorType == 0x1A8 ||
              (ac != 0 && gabi::at<LinkActionDamageActor>(ac)->mDamageActorType == 0x87))) {
             // HD: for these two actors the direction comes from the actor's position
-            cXyz_mi(&current.pos, &d, &gabi::at<fopAc_ac_c>(ac)->current.pos);
+            if (!fork60::trap::direction(hitObj, mBsPcId, ac, d))
+                cXyz_mi(&current.pos, &d, &gabi::at<fopAc_ac_c>(ac)->current.pos);
         } else {
             cXyz_mi(&current.pos, &d, &hitObj->mGObjTg.mHitPos /* GetTgHitPosP() */);
         }
@@ -4775,6 +4779,15 @@ void daPy_lk_c::posMoveFromFootPos() {
     const bool part = walking && walk.matches(this, 0) && walk.partial;
     if (!t60::first_step() && (part || (previousWalk && !walk.matches(this, 0))))
         hybridLink::remainder.begin(this);
+    auto& swim = *hybridLink::wwhd_fork_swim();
+    const bool stroke = mCurProc == LinkMotionConstants::daPyProc_SWIM_MOVE_e &&
+                        swim.recent(this, 0) && (swim.partial || t60::first_step()) &&
+                        mNormalSpeed == swim.end;
+    if (!t60::first_step() && (stroke || swim.recent(this, 1)))
+        hybridLink::remainder.begin(this);
+    // Animation selection above used the original end speed. Publish the
+    // physical half speed here before the next command can read it.
+    if (stroke && swim.partial) mNormalSpeed = (swim.start + swim.end) * .5f;
     f32 r = m3598;
     // A terminal stop changes to WAIT (no toe travel). Do not create
     // a spurious outward step that would have to reverse on arrival.
@@ -4855,7 +4868,8 @@ void daPy_lk_c::posMoveFromFootPos() {
     }
     lkT60_footGaEnd(mAcch.m_flags, *static_cast<cBgS_PolyInfo *>(&mAcch.m_gnd), mGroundCode);
     u32 z0, x0, y0;
-    if (!(std::fabs(v) < 0.05f)) {
+    float strokeDx = 0, strokeDz = 0;
+    if (!(std::fabs(v) < 0.05f) || stroke) {
         s32 proc = mCurProc;
         speedF = v;
         if (proc == LinkMotionConstants::daPyProc_SWIM_MOVE_e) {
@@ -4876,9 +4890,19 @@ void daPy_lk_c::posMoveFromFootPos() {
             f32 k = num / den;
             /* true60 (d_a_player_heading_t60.h): on a turning frame's earlier steps the stroke's
              * heading is the frame's whole turn; dt 1: current.angle.y */
-            u16 ay = (u16)lkT60_swimMoveHeading(current.angle.y);
+            u16 ay = stroke ? (u16)swim.yaw : (u16)lkT60_swimMoveHeading(current.angle.y);
             speed.x = k * cM_ssin(ay);
             speed.z = k * cM_scos(ay);
+            if (stroke) {
+                // The stroke factor is fixed over the native interval.
+                // Each independent half adds dv/4 to its final speed for
+                // movement, even when a reversal passes through zero. A
+                // normal closing step already uses the full chord.
+                const float correction = .25f * (swim.end - swim.start) *
+                                         (.6f + .4f * std::fabs(c)) / den;
+                strokeDx = correction * cM_ssin(ay);
+                strokeDz = correction * cM_scos(ay);
+            }
         } else if (proc == LinkMotionConstants::daPyProc_CUT_ROLL_e && dComIfGp_event_runCheck() &&
                    LK_demoType == 0 && LK_demoMode != 0x2B /* DEMO_CUT_ROLL_e */) {
             speed.x = 0.0f;
@@ -4941,6 +4965,11 @@ void daPy_lk_c::posMoveFromFootPos() {
     // A velocity-first half interval travels v0/2 + 3*(v1-v0)/8.
     // Give the move hook its corresponding rate. Publish the actual
     // halfway velocity below, before execute takes the next speed sample.
+    const float strokeX = stroke ? (float)speed.x : 0, strokeZ = stroke ? (float)speed.z : 0;
+    if (stroke) {
+        speed.x = strokeX + strokeDx;
+        speed.z = strokeZ + strokeDz;
+    }
     const float endX = part ? (float)speed.x : 0, endZ = part ? (float)speed.z : 0;
     if (part) {
         speed.x = stopped ? 0.f : (float)(.25 * mOldSpeed.x + .75 * endX);
@@ -5033,6 +5062,10 @@ void daPy_lk_c::posMoveFromFootPos() {
             speed.x = cutX;
             speed.z = cutZ;
         }
+    }
+    if (stroke) {
+        speed.x = strokeX;
+        speed.z = strokeZ;
     }
     if (part) {
         speed.x = (mOldSpeed.x + endX) * .5f;
@@ -5714,6 +5747,8 @@ void daPy_lk_c::checkFallCode() {
     u32 gnd = gabi::ea(static_cast<cBgS_PolyInfo *>(&mAcch.m_gnd));
     s32 exitId = LinkMotionApi::getExitId(dComIfG_Bgsp(), gnd);
     s32 room = LinkMotionApi::getRoomId(dComIfG_Bgsp(), gnd);
+    // FORK: before any exit side effects, including during the fade.
+    if (hybridLink::arrival::returning(this, exitId, room, [] { return LinkActionApi::isOverlapPeek() == 1; })) return;
     u32 ship = gabi::ea(dComIfGp_getShipActor());
     if (exitId == 0x3F) {
         return;

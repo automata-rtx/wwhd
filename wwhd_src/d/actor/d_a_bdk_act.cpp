@@ -8,6 +8,7 @@
  * cking.rpx. "HD:" marks where WWHD's code differs from the GameCube source.
  */
 #include "d/actor/d_a_bdk_act.h"
+#include "d/actor/d_a_tower_hybrid.h"
 
 using gabi::fadds_ppc;
 using gabi::fsubs_ppc;
@@ -390,6 +391,21 @@ void start(bdk_class *i_this) {
 /* 0206D0FC */
 void t_down(bdk_class *i_this) {
     fopAc_ac_c *actor = i_this;
+    if (fork60::boss::paired() && !t60::tick30()) {
+        if (i_this->mState==1 || i_this->mState==2) {
+            int t=i_this->mTimers[0];
+            if (t>0) --t;
+            if (i_this->mState==1 && t>0x50) return;
+            cLib_addCalc2(&actor->current.pos.x,BdkAct_statics().center_pos.x,.1f,actor->speedF);
+            cLib_addCalc2(&actor->current.pos.z,BdkAct_statics().center_pos.z,.1f,actor->speedF);
+            if (t<0x46) cLib_addCalc2(&actor->speedF,10.f,1.f,.5f);
+            if (!t) {
+                actor->current.pos.y+=actor->speed.y;
+                actor->speed.y-=5.f;
+            }
+        }
+        return;
+    }
     switch (i_this->mState) {
     case 0:
         anm_init(i_this, dRes_INDEX_BDK_BCK_TO_DAMAGE_T1_e, 1.0f, 0, 0.0f, -1, 0);
@@ -472,24 +488,26 @@ void t_down(bdk_class *i_this) {
 void t_fly(bdk_class *i_this) {
     fopAc_ac_c *actor = i_this;
     fopAc_ac_c *player = dComIfGp_getPlayer(0);
+    const bool first = fork60::boss::paired() && !t60::tick30();
     i_this->mLookAtPlayer = 1;
-    i_this->mDamageTimer = 5;
-    fopAc_ac_c *bdkobj = (fopAc_ac_c *)fpcM_Search(BdkActSearch::obj_s_sub, actor);
+    if (!first) i_this->mDamageTimer = 5;
+    fopAc_ac_c *bdkobj = first ? nullptr : (fopAc_ac_c *)fpcM_Search(BdkActSearch::obj_s_sub, actor);
     f32 dVar11 = -500.0f;
     f32 dVar12 = 0.0f;
     f32 dVar10 = 20.0f;
-    if (i_this->mFrameCounter == 100) {
+    if (!first && i_this->mFrameCounter == 100) {
         dComIfGs_onSwitch_bdk(0x80, fopAcM_GetRoomNo(actor));
         fpcM_Search(BdkActSearch::kamome_delete_sub, actor);
     }
 
-    switch (i_this->mState) {
+    if (first && i_this->mState == 1) i_this->mTargetPos.copy(player->current.pos);
+    switch (first && i_this->mState != 2 && i_this->mState != 10 ? -99 : int(i_this->mState)) {
     case -10:
         anm_init(i_this, dRes_INDEX_BDK_BCK_TOBITATU1_e, 5.0f, 0, 1.0f, dRes_INDEX_BDK_BAS_TOBITATU1_e, 0);
         i_this->mState = i_this->mState + 1;
         break;
     case -9:
-        if (i_this->mpMorf->isStop()) {
+        if (!first && i_this->mpMorf->isStop()) {
             i_this->mState = 0;
         }
         break;
@@ -522,18 +540,18 @@ void t_fly(bdk_class *i_this) {
     case 2:
         if (gabi::ftoi(i_this->mpMorf->getFrame()) >= REG0_S(3) + 0x2B &&
             gabi::ftoi(i_this->mpMorf->getFrame()) <= REG0_S(4) + 0x32) {
-            wind_set(i_this, &actor->current.pos);
+            if (!first) wind_set(i_this, &actor->current.pos);
             i_this->mAttackPart = 1;
             dVar11 = fadds_ppc(REG8_F(8), 150.0f);
             dVar10 = 300.0f;
             fopAc_ac_c *obj = i_this->mp2598;
-            if (obj != nullptr && gabi::ftoi(i_this->mpMorf->getFrame()) == 0x30) {
+            if (!first && obj != nullptr && gabi::ftoi(i_this->mpMorf->getFrame()) == 0x30) {
                 obj->mParameters = 0xF; /* fopAcM_SetParam */
                 i_this->mp2598 = nullptr;
                 bdk_seStart_a(actor, JA_SE_CM_DK_PECK, 0);
             }
         }
-        if (i_this->mpMorf->isStop()) {
+        if (!first && i_this->mpMorf->isStop()) {
             i_this->mTurnSpeedRate = 0.0f;
             i_this->mState = 0;
         }
@@ -541,7 +559,7 @@ void t_fly(bdk_class *i_this) {
     case 10:
         if (gabi::ftoi(i_this->mpMorf->getFrame()) >= REG0_S(3) + 0x17 &&
             gabi::ftoi(i_this->mpMorf->getFrame()) <= REG0_S(4) + 0x32) {
-            wind_set(i_this, &actor->current.pos);
+            if (!first) wind_set(i_this, &actor->current.pos);
             s32 lim = REG0_S(5) + 0x23;
             s32 frame = gabi::ftoi(i_this->mpMorf->getFrame());
             dVar12 = fadds_ppc(REG8_F(9), -50.0f);
@@ -552,9 +570,11 @@ void t_fly(bdk_class *i_this) {
             }
         }
         if (i_this->mFootCCSph[0].ChkAtHit() || i_this->mFootCCSph[1].ChkAtHit()) {
+            if (first) for (auto& foot : i_this->mFootCCSph)
+                if (foot.ChkAtHit()) foot.ClrAtHit();
             bdk_seStart_a(actor, JA_SE_CM_DK_FOOT_ATK_COL, 0);
         }
-        if (i_this->mpMorf->isStop()) {
+        if (!first && i_this->mpMorf->isStop()) {
             i_this->mTurnSpeedRate = 0.0f;
             i_this->mState = 0;
         }
@@ -594,7 +614,7 @@ void t_fly(bdk_class *i_this) {
                   gabi::fmuls_ppc(dVar10, i_this->mTurnSpeedRate));
     cLib_addCalc2(&i_this->mTurnSpeedRate, 1.0f, 1.0f, 0.02f);
 
-    if (player->current.pos.y > fadds_ppc(REG0_F(3), 9250.0f)) {
+    if (!first && player->current.pos.y > fadds_ppc(REG0_F(3), 9250.0f)) {
         i_this->mAction = ACTION_T_LASTATTACK;
         i_this->mState = 0;
     }
@@ -636,6 +656,11 @@ void t_lastattack(bdk_class *i_this) {
         cLib_addCalcAngleS2(&actor->current.angle.y, (s16)(angle + 0x8000), 2, 0x800);
     }
 
+    if (fork60::boss::paired() && !t60::tick30()) {
+        const float f=i_this->mpMorf->getFrame();
+        if (i_this->mState==4 && f>10 && f<15) i_this->mAttackPart=1;
+        return;
+    }
     switch (i_this->mState) {
     case 0:
         actor->speed.y = fadds_ppc(REG0_F(6), 80.0f);

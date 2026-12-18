@@ -8,6 +8,7 @@
  * defines mDoExt_J3DModelPacketS (the reflection packets other actors use as well).
  */
 #include "d/actor/d_a_bgn_main.h"
+#include "d/actor/d_a_bgn_hybrid.h"
 #include "d/t60_draw.h"
 #include "d/actor/d_a_bgn_t60.h" /* true60: the parts' light states */
 
@@ -754,19 +755,21 @@ void part_control_0(bgn_class* i_this, int param_2, part_s* param_3, move_s* par
     for (s32 i = 1; i < (s32)((u32)param_2 + 1); i++, param_3++) {
         part_s* prev = param_3 - 1;
         f32 fVar3 = dVar11 * prev->mPartScale;
-        f32 y2 = param_3->mPartPos.y + dVar10;
+        phantom60::Point from;
+        const float dt = bgn60::source(i_this,param_3->mPartPos,param_4->mCut!=0,from);
+        f32 y2 = from.y + dVar10*dt;
         if (!(y2 > fVar3))
             y2 = fVar3;
         f32 m2f4 = param_4->mLimbShakeAmplitude;
-        f32 dx = param_3->mPartPos.x - prev->mPartPos.x;
+        f32 dx = from.x - prev->mPartPos.x;
         f32 sn = cM_ssin(param_4->mPhaseSin + i * (REG0_S(3) + 8000));
-        f32 dz = param_3->mPartPos.z - prev->mPartPos.z;
-        f32 temp_f25 = dz + local_e8->z;
+        f32 dz = from.z - prev->mPartPos.z;
+        f32 temp_f25 = dz + local_e8->z*dt;
         s16 iVar5 = (s16)gabi::ftoi(sn * m2f4);
         f32 temp_f26 = y2 - prev->mPartPos.y;
         f32 cs = cM_scos(param_4->mPhaseCos + i * (REG0_S(4) + 9000));
         s16 iVar2 = (s16)gabi::ftoi(cs * m2f4);
-        f32 temp_f30 = dx + local_e8->x;
+        f32 temp_f30 = dx + local_e8->x*dt;
         s16 a = cM_atan2s(temp_f26, temp_f25);
         f32 zz = temp_f25 * temp_f25;
         prev->mPartAngle.x = (s16)(iVar5 - a);
@@ -838,11 +841,11 @@ void part_mtx_set(bgn_class* i_this, int param_2, part_s* param_3, int param_4, 
     local_8c->x = 0.0f;
     local_8c->y = 0.0f;
     for (s32 i = 0; i < param_2; i++, param_3++) {
-        if (i_this->mCoreHitFrame == param_3->mPartCoreHitFrame) {
+        if (!phantom60::middle() && i_this->mCoreHitFrame == param_3->mPartCoreHitFrame) {
             param_3->mPartArrowHitEffectTimer = 100;
             param_3->mPartArrowHitFlashTimer = 50;
         }
-        if (param_3->mPartArrowHitFlashTimer != 0)
+        if (!phantom60::middle() && param_3->mPartArrowHitFlashTimer != 0)
             param_3->mPartArrowHitFlashTimer = (s16)(param_3->mPartArrowHitFlashTimer - 1);
         cLib_addCalcAngleS2(&param_3->mPartAngle.z, i_this->mBodyAngle.y, 4, 0x2000);
         f32 y = param_3->mPartPos.y;
@@ -951,6 +954,7 @@ void part_mtx_set(bgn_class* i_this, int param_2, part_s* param_3, int param_4, 
                 local_8c->x = 0.0f;
             }
         }
+        if (phantom60::middle()) continue;
         if (param_3->mPartArrowHitEffectTimer != 0) {
             s16 t = (s16)(param_3->mPartArrowHitEffectTimer - 1);
             param_3->mPartArrowHitEffectTimer = t;
@@ -1000,7 +1004,7 @@ void start(bgn_class* i_this) {
         i_this->mMove[i].mPoseTarget.y = bgnPoses.mAngles[11][i].y;
         i_this->mMove[i].mPoseTarget.z = bgnPoses.mAngles[11][i].z;
     }
-    if (i_this->mTimers[0] == 0) {
+    if (!phantom60::middle() && i_this->mTimers[0] == 0) {
         i_this->mAction = 0;
         i_this->mDanceCount = 1;
         i_this->mDanceType = 0;
@@ -1013,17 +1017,22 @@ void tail_attack(bgn_class* i_this) {
     fopAc_ac_c* player = dComIfGp_getPlayer(0);
     switch ((u16)i_this->mMode) {
     case 0:
+        if (phantom60::middle()) break;
         i_this->mMoveSpeed = 0.0f;
         i_this->mMode = 1;
         i_this->mC764 = 0;
         i_this->mTimers[0] = 100;
         break;
     case 1:
-        actor->shape_angle.y = (s16)(actor->shape_angle.y + i_this->mC764);
-        if (i_this->mTimers[0] > 0x28) {
+        actor->shape_angle.y = (s16)(actor->shape_angle.y + phantom60::share(i_this->mC764));
+        if (i_this->mTimers[0] > 0x28 + int(phantom60::middle())) {
+        if (!phantom60::middle()) {
+            const float saved = t60_set_dt(1.f);
             cLib_addCalcAngleS2(&i_this->mC764, 0x800, 1, 0x80);
-            cLib_addCalc2(&actor->current.pos.x, player->current.pos.x, 0.1f, i_this->mMoveSpeed);
-            cLib_addCalc2(&actor->current.pos.z, player->current.pos.z, 0.1f, i_this->mMoveSpeed);
+            t60_set_dt(saved);
+        }
+            cLib_addCalc2(&actor->current.pos.x, player->current.pos.x, 0.1f, bgn60::limit(i_this));
+            cLib_addCalc2(&actor->current.pos.z, player->current.pos.z, 0.1f, bgn60::limit(i_this));
             cLib_addCalc2(&i_this->mMoveSpeed, REG0_F(19) + 15.0f, 1.0f, 0.2f);
             for (s32 i = 0; i < BGN_TAIL_MAX(); i++) {
                 OnAtSetBit(&i_this->mTailParts[i].mPartSph);
@@ -1031,11 +1040,15 @@ void tail_attack(bgn_class* i_this) {
             i_this->mMove[7].mPoseTarget.z = (s16)gabi::ftoi(REG0_F(3) + -600.0f);
             cLib_addCalc2(&i_this->mBodyOffset.y, -550.0f, 0.1f, 20.0f);
         } else {
+        if (!phantom60::middle()) {
+            const float saved = t60_set_dt(1.f);
             cLib_addCalcAngleS2(&i_this->mC764, 0, 1, 0x20);
+            t60_set_dt(saved);
+        }
             cLib_addCalc2(&i_this->mBodyOffset.y, 0.0f, 0.1f, 5.0f);
             i_this->mMove[7].mPoseTarget.z = 0;
         }
-        if (i_this->mTimers[0] == 0) {
+        if (!phantom60::middle() && i_this->mTimers[0] == 0) {
             i_this->mAction = 0;
             i_this->mMode = 0;
         }
@@ -1067,7 +1080,7 @@ void damage(bgn_class* i_this) {
         }
         break;
     case 2:
-        if (i_this->mTimers[0] == 0) {
+        if (!phantom60::middle() && i_this->mTimers[0] == 0) {
             if (i_this->mMove[7].mCut != 0) {
                 i_this->mAction = 4;
             } else {
@@ -1077,8 +1090,7 @@ void damage(bgn_class* i_this) {
         }
         break;
     }
-    i_this->mBodyOffset.y = i_this->mBodyOffset.y + actor->speed.y;
-    actor->speed.y = actor->speed.y - (REG0_F(4) + 10.0f);
+    phantom60::fall(i_this->mBodyOffset.y,actor->speed.y,-(REG0_F(4)+10.f),t60::dt());
     if (!(i_this->mBodyOffset.y > 0.0f)) {
         i_this->mBodyOffset.y = 0.0f;
         actor->speed.y = 0.0f;
@@ -1099,8 +1111,8 @@ void head_recover(bgn_class* i_this) {
     case 0:
         cLib_addCalc2(&i_this->mBodyOffset.y, 4000.0f, 0.2f, (REG0_F(10) + 100.0f) * i_this->mCalcSpeed);
         cLib_addCalc2(&i_this->mCalcSpeed, 1.0f, 1.0f, 0.02f);
-        actor->shape_angle.y = (s16)(actor->shape_angle.y + 0x200);
-        if (!(i_this->mBodyOffset.y < 3990.0f)) {
+        actor->shape_angle.y = (s16)(actor->shape_angle.y + phantom60::share(0x200));
+        if (!phantom60::middle() && !(i_this->mBodyOffset.y < 3990.0f)) {
             i_this->mMode = 1;
             i_this->mMove[4].mCut = 0;
             i_this->mMove[3].mCut = 0;
@@ -1118,9 +1130,9 @@ void head_recover(bgn_class* i_this) {
         break;
     case 1:
         if (i_this->mTimers[0] == 0) {
-            actor->shape_angle.y = (s16)(actor->shape_angle.y + -0x400);
+            actor->shape_angle.y = (s16)(actor->shape_angle.y + phantom60::share(-0x400));
             cLib_addCalc2(&i_this->mBodyOffset.y, 0.0f, 0.05f, REG0_F(10) + 200.0f);
-            if (i_this->mBodyOffset.y < 5.0f) {
+            if (!phantom60::middle() && i_this->mBodyOffset.y < 5.0f) {
                 i_this->mAction = 0;
                 i_this->mMode = 0;
             }
@@ -1138,6 +1150,10 @@ void hensin(bgn_class* i_this) {
     cLib_addCalc2(&actor->current.pos.z, 0.0f, 0.05f, 50.0f);
     switch ((u16)i_this->mMode) {
     case 0:
+        if (phantom60::middle()) {
+            phantom60::fall(i_this->mBodyOffset.y,actor->speed.y,-(REG0_F(4)+10.f),.5f);
+            break;
+        }
         i_this->mMode = 1;
         for (s32 i = 0; i < 8; i++) {
             i_this->mMove[i].mCut = 1;
@@ -1150,8 +1166,7 @@ void hensin(bgn_class* i_this) {
     case 2:
     case 3:
     case 4: {
-        i_this->mBodyOffset.y = i_this->mBodyOffset.y + actor->speed.y;
-        actor->speed.y = actor->speed.y - (REG0_F(4) + 10.0f);
+        phantom60::fall(i_this->mBodyOffset.y,actor->speed.y,-(REG0_F(4)+10.f),t60::dt());
         f32 floor = REG0_F(2) + -1000.0f;
         if (!(i_this->mBodyOffset.y > floor)) {
             i_this->mBodyOffset.y = floor;
@@ -1225,7 +1240,7 @@ void hensin(bgn_class* i_this) {
             cLib_addCalc2(&i_this->mFogFade, 1.0f, 1.0f, REG0_F(15) + 0.005f);
         }
         cLib_addCalc2(&i_this->mRedRopeSway, REG0_F(9) + 250.0f, 1.0f, REG0_F(10) + 50.0f);
-        if (i_this->mKSubCount == 280) {
+        if (!phantom60::middle() && i_this->mKSubCount == 280) {
             i_this->mMode = 10;
             i_this->mTimers[0] = (s16)(REG0_S(6) + 300);
             i_this->mTimers[1] = (s16)(REG0_S(7) + 0x96);
@@ -1248,6 +1263,7 @@ void hensin(bgn_class* i_this) {
         cLib_addCalc2(&actor->speed.y, 50.0f, 1.0f, 0.2f);
         if (i_this->mTimers[0] <= 100) {
             cLib_addCalc0(&i_this->mPartLengthScale, 1.0f, 0.02f);
+            if (phantom60::middle()) break;
             s16 t = i_this->mTimers[0];
             if (t == 100) {
                 mDoAud_seStart(JA_SE_CM_BGN_D_TO_T_1, nullptr, 0,
@@ -1313,7 +1329,7 @@ void hensin(bgn_class* i_this) {
 // chase)
 void action_s(bgn_class* i_this, move_s* param_2, int param_3) {
     s16 t = param_2->mLimbShakeTimer;
-    if (t != 0) {
+    if (!phantom60::middle() && t != 0) {
         t = (s16)(t - 1);
         param_2->mLimbShakeTimer = t;
     }
@@ -1322,9 +1338,9 @@ void action_s(bgn_class* i_this, move_s* param_2, int param_3) {
         target = gabi::fadds_ppc(gabi::fmadds((f32)t, REG0_F(2) + 20.0f, 300.0f), REG0_F(13));
     }
     cLib_addCalc2(&param_2->mLimbShakeAmplitude, target, 0.5f, REG0_F(8) + 200.0f);
-    param_2->mPhaseSin = (s16)(param_2->mPhaseSin + (param_3 * 3 + REG0_S(5) + 2600));
-    param_2->mPhaseCos = (s16)(param_2->mPhaseCos + (param_3 * 3 + REG0_S(6) + 2300));
-    if (param_2->m2FE != 0)
+    param_2->mPhaseSin = (s16)(param_2->mPhaseSin + phantom60::share(param_3 * 3 + REG0_S(5) + 2600));
+    param_2->mPhaseCos = (s16)(param_2->mPhaseCos + phantom60::share(param_3 * 3 + REG0_S(6) + 2300));
+    if (!phantom60::middle() && param_2->m2FE != 0)
         param_2->m2FE = (s16)(param_2->m2FE - 1);
     if (l_HIO().mPoseEditMode != 0) {
         param_2->mCut = 0;
@@ -1411,9 +1427,11 @@ void action_s_himo(bgn_class* i_this, move_s* param_2, int param_3) {
         cXyz* pcVar5 = &param_2->mHimo[1];
         cXyz* out = pcVar4 + 1;
         for (s32 i = 1; i < 60; i++, pcVar5++, out++) {
-            f32 x = gabi::fsubs_ppc(pcVar5[0].x, pcVar5[-1].x);
-            f32 y2 = gabi::fadds_ppc(gabi::fsubs_ppc(pcVar5[0].y, 40.0f), REG0_F(13));
-            f32 z = gabi::fsubs_ppc(pcVar5[0].z, pcVar5[-1].z);
+            phantom60::Point from;
+            float dt = bgn60::source(i_this,*pcVar5,true,from);
+            f32 x = gabi::fsubs_ppc(from.x,pcVar5[-1].x);
+            f32 y2 = gabi::fadds_ppc(gabi::fsubs_ppc(from.y,40.f*dt),REG0_F(13)*dt);
+            f32 z = gabi::fsubs_ppc(from.z,pcVar5[-1].z);
             bool bVar9;
             f32 y;
             if (y2 < 0.0f) {
@@ -1448,7 +1466,7 @@ void action_s_himo(bgn_class* i_this, move_s* param_2, int param_3) {
             out->y = pcVar5[0].y;
             out->z = nz;
             s16 c746 = i_this->mFrameCounter;
-            if (bVar9 && (c746 & 7) == 0 && (((c746 >> 3) ^ i) & 0xF) == 0) {
+            if (!phantom60::middle() && bVar9 && (c746 & 7) == 0 && (((c746 >> 3) ^ i) & 0xF) == 0) {
                 BgnVectorWords* pc = bgnWords(pcVar5);
                 bgnWords(local_c4)->x = pc->x;
                 bgnWords(local_c4)->y = pc->y;
@@ -1480,7 +1498,7 @@ void action_s_himo(bgn_class* i_this, move_s* param_2, int param_3) {
         gabi::Local<cXyz> sum;
         local_70->y = 0.0f;
         cLib_addCalc0(&param_2->mSwayAmplitude, 1.0f, 25.0f);
-        if (param_2->mPluckTimer != 0)
+        if (!phantom60::middle() && param_2->mPluckTimer != 0)
             param_2->mPluckTimer = (s16)(param_2->mPluckTimer - 1);
         cMtx_YrotS(calc_mtx(), (s16)(param_3 * (REG0_S(2) + 13000)));
 
@@ -1491,13 +1509,13 @@ void action_s_himo(bgn_class* i_this, move_s* param_2, int param_3) {
             if (t != 0) {
                 fVar3 = gabi::fmuls_ppc(gabi::fmuls_ppc(s, (f32)(s16)param_2->mPluckTimer),
                                         gabi::fadds_ppc(REG0_F(12), 10.0f));
-                s16 c746 = i_this->mFrameCounter;
+                float c746 = float(i_this->mFrameCounter)+(phantom60::middle()?.5f:0.f);
                 local_70->x = gabi::fmuls_ppc(cM_scos(c746 * (REG0_S(3) + 0x5800)), fVar3);
                 local_70->z = gabi::fmuls_ppc(cM_scos(c746 * (REG0_S(5) + 0x5200)), fVar3);
             } else {
                 fVar3 = gabi::fmuls_ppc(gabi::fmuls_ppc(s, param_2->mSwayAmplitude),
                                         gabi::fmuls_ppc((f32)(59 - i), 0.01666667f));
-                s16 c746 = i_this->mFrameCounter;
+                float c746 = float(i_this->mFrameCounter)+(phantom60::middle()?.5f:0.f);
                 local_70->x = gabi::fmuls_ppc(
                     cM_scos(c746 * (REG0_S(3) + 200) + i * (REG0_S(4) + 2000)), fVar3);
                 local_70->z = gabi::fmuls_ppc(

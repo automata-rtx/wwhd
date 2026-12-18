@@ -17,17 +17,25 @@ inline bool midpoint() {
 template<class Timer>
 inline void attackWait(Timer& wait, unsigned id) {
     wait = 5;
-    if (pair() && t60::tick30())
-        wwhd_t60_latch_set(gabi::ea(&wait) + 1, t60_step_counter() ^ id);
+    if (pair()) {
+        // Keep the actor and the live step separate. A recycled slot can
+        // otherwise match a stale XOR of the two after a pause.
+        const unsigned key = gabi::ea(&wait);
+        wwhd_t60_latch_set(key, id);
+        const unsigned now = hit_clock::stamp();
+        wwhd_t60_latch_set(key + 1, t60::tick30() ? now : ~now);
+    }
 }
 template<class Timer>
 inline void countAttackWait(Timer& wait, unsigned id, bool first) {
     if (!wait) return;
     bool due = first;
-    if (pair() && wwhd_t60_latch_pending(gabi::ea(&wait) + 1, (t60_step_counter()-1) ^ id)) {
+    const unsigned key = gabi::ea(&wait);
+    if (pair() && wwhd_t60_latch_pending(key, id) &&
+        wwhd_t60_latch_pending(key + 1, hit_clock::stamp() - 1)) {
         due = t60::tick30();
         if (!due || wait > 1)
-            wwhd_t60_latch_set(gabi::ea(&wait) + 1, t60_step_counter() ^ id);
+            wwhd_t60_latch_set(key + 1, hit_clock::stamp());
     }
     if (due) wait = wait - 1;
 }

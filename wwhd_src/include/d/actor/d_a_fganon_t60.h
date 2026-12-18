@@ -1,3 +1,4 @@
+// Legacy True only for the whole-frame description below. Hybrid executes both physical halves.
 /* d_a_fganon_t60.h (WWHD, true 60 build, 2026-11-19): Phantom Ganon (d_a_fganon.cpp,
  * fganon_class) on a general step length (dt = 1/N). Decomp build only.
  * Separate file: the actor's source keeps thin calls.
@@ -17,10 +18,43 @@
  * the original. Negative control: T60C_NEGCTRL runs daFganon_Execute on every step at dt. */
 #pragma once
 #include "d/t60_objw.h"
+#include "d/actor/d_a_phantom_hybrid.h"
 
 struct fganon_class;
 namespace fganon_t60 {
 static inline const t60w::Ops<fganon_class>& ops() { return t60objw::Logic<fganon_class>::kOps; }
 /* the draw's light state: the tick30 step's draw only (rule 14) */
 static inline bool drawStep() { return t60objw::drawStep(); }
-}  // namespace fganon_t60
+
+// Input is the live virtual checkBottleSwing result. The caller has
+// already advanced this flight and sampled Link on the same half.
+template<class Boss>
+inline bool inBottleRange(Boss* a, unsigned player, bool swing, float range) {
+    if (!swing || !player || a->mBallState!=4 || a->mBallNoHitTimer || a->mBallHitSelf ||
+        a->mBallTgSph.mSph.mCenter.x==-20000.f || (a->mBallAtSph.mObjAt.mRPrm & 1) ||
+        gabi::load<short>(player+14)!=0xa8 || t60_held(gabi::load<unsigned>(player+4))) return false;
+    auto eye = gabi::at<fopAc_ac_c>(player)->eyePos.get();
+    auto p = a->mBallPos.get();
+    float x=eye.x-p.x, y=eye.y-p.y-30.f, z=eye.z-p.z;
+    return range>0.f && x*x+y*y+z*z < range*range;
+}
+
+struct Motion : phantom60::Flight {
+    float turn, recoil, halfRecoil, sway, halfSway;
+    // HD applies distance before reducing it. Split even the last,
+    // sub-seven impulse over both samples, including the velocity change.
+    template<class A> float kick(A* a, float v) {
+        if (follows(a) && recoil > 0.f && halfRecoil == v) {
+            a->mKnockbackDist = recoil > 7.f ? recoil-7.f : 0.f;
+            return .5f*recoil;
+        }
+        recoil = v;
+        halfRecoil = v > 7.f ? v-3.5f : .5f*v;
+        a->mKnockbackDist = halfRecoil;
+        return .5f*v;
+    }
+    short action;
+    phantom60::Point previous;
+};
+inline std::unordered_map<const void*,Motion> motions;
+}

@@ -328,7 +328,7 @@ u32 dScnPlyAPI_nextDrawQueue(u32);
 u32 dScnPlyAPI_createMessageHeap(u32);
 void dScnPlyAPI_destroyMessageHeap(u32);
 BOOL dScnPlyAPI_checkOverlap();
-void dScnPlyAPI_requestSceneChange(u32, u32, u32, u32, u32);
+BOOL dScnPlyAPI_requestSceneChange(u32, u32, u32, u32, u32);
 void dScnPlyAPI_destroySceneBase(u32, u32);
 void dScnPlyAPI_drawProcess(u32);
 void dScnPlyAPI_deleteProcess(u32);

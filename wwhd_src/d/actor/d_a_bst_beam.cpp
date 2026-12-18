@@ -1,4 +1,5 @@
 #include "d/actor/d_a_bst_beam.h"
+#include "d/actor/d_a_tower_hybrid.h"
 
 static BstBeamChargeEffects charge_e_name;
 
@@ -13,13 +14,16 @@ static void beamSound(fopAc_ac_c* actor, u32 id, bool actorCheck = true) {
 
 /* 020E9F08 */
 static void beam_attack(bst_class* actor) {
+    const bool first = fork60::boss::paired() && !t60::tick30();
     bst_class* i_this = actor;
     BstBeamPlay* play = BstBeam_getPlay();
     s16 timer = i_this->mBombArrowDropTimer;
     fopAc_ac_c* player = play->mpPlayer;
-    i_this->mEyeCloseTimer[0] = 10;
-    i_this->mEyeCloseTimer[1] = 10;
-    if (timer < 120) i_this->mBombArrowDropTimer = 120;
+    if (!first) {
+        i_this->mEyeCloseTimer[0] = 10;
+        i_this->mEyeCloseTimer[1] = 10;
+        if (timer < 120) i_this->mBombArrowDropTimer = 120;
+    }
     gabi::Local<cXyz> actor_vec;
     cXyz_mi(&player->current.pos, actor_vec.get(), &actor->current.pos);
     f32 dx = actor_vec->x, dz = actor_vec->z;
@@ -33,6 +37,7 @@ static void beam_attack(bst_class* actor) {
     cLib_addCalcAngleS2(&actor->shape_angle.x, static_cast<s16>(-pitch), 4, 0x800);
     f32 height = REG0_F(11);
     cLib_addCalc2(&actor->current.pos.y, gabi::fadds_ppc(height, 400.0f), 0.05f, 30.0f);
+    if (first) return;
     s16 state = i_this->mDamage;
     bool finished = false;
     switch (state) {

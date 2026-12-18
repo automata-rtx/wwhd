@@ -31,6 +31,8 @@
 #include "d/t60_whole.h"
 #include "d/d_com_inf_game.h" /* (dComIfG_Bgsp) */
 #include "d/t60_held_pic.h"
+#include "d/actor/fork_lift_carrier.h"
+#include "d/actor/fork_surface_rate.h"
 #include "d/t60_carry_floor.h" /* the plane floor (t60cf::floorAt) */
 #include <cstdlib>
 
@@ -481,6 +483,8 @@ static inline bool riderHoldNc() {
 }
 static inline void riderHold(u32 actor, const void* acch) {
 #if defined(GABI_GAME_BUILD) && GABI_T60
+    // FORK: a midpoint touch that ended cannot bind the next pair.
+    if (fork60::enabled() && !t60::tick30()) return;
     if (!acch || t60::steps() <= 1 || riderHoldNc())
         return;
     const u32 ac = gabi::ea(acch);
@@ -491,9 +495,12 @@ static inline void riderHold(u32 actor, const void* acch) {
     if (!gabi::call<BOOL>(0x02008254, bgs, gnd) /* cBgS::ChkPolySafe */ || !gabi::call<BOOL>(0x024EEABC, bgs, gnd) /* dBgS::ChkMoveBG */)
         return;
     const u32 carrier = gabi::call<u32>(0x02008438, bgs, (u32)*gabi::at<be<u16>>(gnd + 2)) /* cBgS::GetActorPointer */;
-    if (carrier == 0 || carrier == actor)
+    if (carrier == 0 || carrier == actor || fork60::lift::stepping(carrier))
         return;
-    if (t60_converted((s16)gabi::at<fopAc_ac_c>(carrier)->mProfName) && !t60wc::ranThisFrame(carrier))
+    const s16 profile = gabi::at<fopAc_ac_c>(carrier)->mProfName;
+    if (fork60::enabled() && fork60::surface_rate::managed(profile)
+            ? fork60::surface_rate::physical(carrier)
+            : t60_converted(profile) && !t60wc::ranThisFrame(carrier))
         return; /* (a per-step carrier: its BG moves on every step) */
     t60_hold30_request(*gabi::at<be<u32>>(actor + 4) /* base.mBsPcId */);
 #else

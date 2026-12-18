@@ -9,6 +9,7 @@
 #include "d/actor/d_a_ship_t60.h"
 #include "d/t60conv.h"
 #include "d/actor/fork_sailing.h"
+#include "d/actor/fork_ship_ride.h"
 #include "d/fork_hybrid.h"
 
 u32 g_ship60TillerWholeStep = 0xFFFFFFFFu; /* true60 (frame form) */
@@ -127,12 +128,68 @@ struct Ship60Orbit {
     f32 o0x, o0z;      /* the frame-start position */
     f32 ex, ez;        /* the previous step's anchored end */
     f32 travel, span;  /* sum of speedF x dt, sum of dt in this frame */
+    // Hybrid may enter the circle on either half. Finish only the same
+    // uninterrupted pull, including when that crosses a frame boundary.
+    bool pending;
+    u32 shipId, whirlId;
+    f32 centreX, centreZ, radialStep, middleSpeed, endSpeed, endRadius, endAngle;
+    bool release;
 };
 static Ship60Orbit s_ship60Orbit;
 /* a later step of the frame whose previous step ran the orbit: the latch continues */
 static inline bool ship60_orbitContinues(const void* owner) {
     return s_ship60Orbit.valid && s_ship60Orbit.owner == owner && !t60::first_step() &&
            t60_step_counter() - s_ship60Orbit.stamp == 1;
+}
+
+// The inner whirl uses the new speed for both arc and chord. The
+// midpoint is the velocity-first sum at t=.5, before the same table
+// quantization and chord normalization used by the native placement.
+static void shipHybridWhirl(daShip_c* ship, f32 target, f32 step) {
+    auto& o = s_ship60Orbit;
+    fopAc_ac_c* centre = ship->mWhirlActor;
+    if (o.pending && o.owner == ship && o.shipId == ship->mBsPcId &&
+        t60_step_counter() - o.stamp == 1 && o.whirlId == centre->mBsPcId &&
+        o.centreX == centre->current.pos.x && o.centreZ == centre->current.pos.z &&
+        o.radialStep == step && o.middleSpeed == ship->speedF &&
+        o.ex == ship->current.pos.x && o.ez == ship->current.pos.z) {
+        o.pending = false;
+        ship->speedF = o.endSpeed;
+        ship->mForceMoveDist = o.endRadius;
+        ship->mForceMoveAngle = o.endAngle;
+        o.travel = o.endSpeed;
+        o.span = 1.f;
+        if (o.release) ship->mTargetSpeed = 10000.f;
+    } else {
+        const f32 start = ship->speedF, radius = ship->mForceMoveDist;
+        const f32 angle = ship->mForceMoveAngle;
+        o.shipId = ship->mBsPcId;
+        o.whirlId = centre->mBsPcId;
+        o.centreX = centre->current.pos.x;
+        o.centreZ = centre->current.pos.z;
+        o.radialStep = step;
+        o.o0x = ship->current.pos.x;
+        o.o0z = ship->current.pos.z;
+        {
+            Ship60Dt1<> native(true);
+            o.release = cLib_addCalc(&ship->speedF, target, .1f, 5.f, 1.f) < 3.f;
+            cLib_chaseF(&ship->mForceMoveDist, 0.f, step);
+        }
+        o.endSpeed = ship->speedF;
+        o.endRadius = ship->mForceMoveDist;
+        const f32 turn = o.endRadius > 0.f ? std::fabs(o.endSpeed) / o.endRadius : 0.f;
+        const f32 initial = radius > 0.f ? std::fabs(start) / radius : 0.f;
+        o.endAngle = angle + turn;
+        o.middleSpeed = (start + o.endSpeed) * .5f;
+        ship->speedF = o.middleSpeed;
+        ship->mForceMoveDist = (radius + o.endRadius) * .5f;
+        ship->mForceMoveAngle = angle + (.125f * initial + .375f * turn);
+        o.travel = .125f * start + .375f * o.endSpeed;
+        o.span = .5f;
+        o.pending = true;
+    }
+    ship->mForceMoveAngleSpeed = ship->mForceMoveDist > 0.f ?
+        std::fabs((f32)ship->speedF) / ship->mForceMoveDist : 0.f;
 }
 
 static inline cXyz* ship_exec_staticVec(be<u32>& guard, cXyz& value, f32 x, f32 y, f32 z) {
@@ -310,8 +367,48 @@ static inline void ship_sightLaunch(daShip_c* s) {
     sight.mAngle.x = ax;
 }
 
+#if defined(GABI_GAME_BUILD) && GABI_T60
+// Frame flags stay visible to other readers. Only carry an unconsumed
+// opening edge through the close for the same mounted Link.
+static struct ShipRideDelivery {
+    unsigned hull, rider, stamp, flags, pending;
+    bool mounted;
+} s_shipRide;
+
+static void shipPublishRide(daShip_c* ship) {
+    if (fork60::mode() != 1 || t60::steps() != 2) return;
+    auto* link = dComIfGp_getLinkPlayer();
+    const bool mounted = link && (ship_playerStatus0() & daPyStts0_SHIP_RIDE_e);
+    const unsigned rider = mounted ? (unsigned)link->mBsPcId : 0;
+    const unsigned flags = ship->mStateFlag & (daSFLG_JUMP_e | daSFLG_LAND_e);
+    const unsigned now = t60_step_counter();
+    unsigned pending = flags;
+    if (!t60::first_step() && s_shipRide.hull == ship->mBsPcId && now - s_shipRide.stamp == 1) {
+        pending &= ~s_shipRide.flags;
+        if (s_shipRide.mounted && s_shipRide.rider == rider)
+            pending |= s_shipRide.pending & flags;
+    }
+    s_shipRide = {ship->mBsPcId, rider, now, flags, mounted ? pending : 0u, mounted};
+}
+
+extern "C" __attribute__((visibility("default"))) unsigned wwhd_fork_take_ship_ride(unsigned shipId, unsigned linkId) {
+    if (!s_shipRide.mounted || s_shipRide.hull != shipId || s_shipRide.rider != linkId ||
+        s_shipRide.stamp != t60_step_counter()) return 0;
+    const unsigned pending = s_shipRide.pending;
+    s_shipRide.pending = 0;
+    return pending;
+}
+#endif
+
 /* 02477A24 */
 BOOL daShip_c::execute() {
+    // The room and inhibit checks below already read Link's guest fields.
+    if (fork60::mode() == 1 && !dComIfGp_getLinkPlayer()) {
+        // Missing the opening clear must not replay last frame's edges
+        // when the player returns on the close.
+        if (ship60_first()) offStateFlg(daSFLG_JUMP_e | daSFLG_LAND_e);
+        return TRUE;
+    }
     // HD: in the Tower of the Gods the boat waits at a fixed place
     if (daShip_checkSirenInside_fs()) { /* true60 (the process-order read rule addendum): Link's frame-start room */
         current.pos.x = 4.011528f;
@@ -582,6 +679,8 @@ BOOL daShip_c::execute() {
                     speedF = 0.0f;
                 }
             }
+            const bool splitWhirl = sailing::active() && !mTornadoActor && mWhirlActor && mWhirlCircleFlg;
+            f32 whirlTarget = 0.f;
             if ((u8)ship_exec_play()->mEventRun == 0 && !checkStateFlg(daSFLG_FLY_e) &&
                 (mTornadoActor || mWhirlActor)) {
                 speedF = prev_speedF;
@@ -601,7 +700,8 @@ BOOL daShip_c::execute() {
                         fVar4 *= 1.2f;
                     }
                 }
-                firstDecrementShipSpeed(fVar4);
+                if (splitWhirl) whirlTarget = fVar4;
+                else firstDecrementShipSpeed(fVar4);
             }
             s16 d = (s16)ship60_share(s_ship60ForceTurn, this, (s16)m03B8); /* true60: a turn per frame */
             current.angle.y = (s16)(current.angle.y + d);
@@ -641,16 +741,19 @@ BOOL daShip_c::execute() {
                 /* true60 (Ship60Orbit): a later step continues the stored orbit (setXxxActor re-snapped it) */
                 const bool orbit60 = t60::dt() != 1.0f && (mTornadoActor || mWhirlCircleFlg);
                 const bool orbit60Cont = orbit60 && ship60_orbitContinues(this);
-                if (orbit60Cont) {
-                    mForceMoveDist = s_ship60Orbit.dist;
-                    mForceMoveAngle = s_ship60Orbit.angle;
+                if (splitWhirl) {
+                    shipHybridWhirl(this, whirlTarget, step);
+                } else {
+                    if (orbit60Cont) {
+                        mForceMoveDist = s_ship60Orbit.dist;
+                        mForceMoveAngle = s_ship60Orbit.angle;
+                    }
+                    cLib_chaseF(&mForceMoveDist, 0.0f, step);
+                    f32 r = std::fabs((f32)speedF) / mForceMoveDist;
+                    mForceMoveAngleSpeed = r;
+                    mForceMoveAngle = t60::dt() != 1.0f ? mForceMoveAngle + r * t60::dt() : mForceMoveAngle + r;
                 }
-                cLib_chaseF(&mForceMoveDist, 0.0f, step);
-                f32 r = std::fabs((f32)speedF) / mForceMoveDist;
-                // true60 (the per-step movement rule): the orbit advances by r (radians per frame) x dt per step; the rate stays per frame
-                f32 a = t60::dt() != 1.0f ? mForceMoveAngle + r * t60::dt() : mForceMoveAngle + r;
-                mForceMoveAngleSpeed = r;
-                mForceMoveAngle = a;
+                const f32 a = mForceMoveAngle;
                 bool r23 = false;
                 if (mTornadoActor) {
                     s16 ang = ShipExec_radToAngle(a);
@@ -673,19 +776,24 @@ BOOL daShip_c::execute() {
                 if (r23 && orbit60) {
                     /* true60 (Ship60Orbit): the chord from the frame-start position, rescaled to the frame's travel */
                     Ship60Orbit& o = s_ship60Orbit;
-                    if (!orbit60Cont) {
-                        o.o0x = old.pos.x;
-                        o.o0z = old.pos.z;
-                        o.ex = old.pos.x;
-                        o.ez = old.pos.z;
-                        o.travel = 0.0f;
-                        o.span = 0.0f;
+                    if (!splitWhirl) {
+                        if (!orbit60Cont) {
+                            o.o0x = old.pos.x;
+                            o.o0z = old.pos.z;
+                            o.ex = old.pos.x;
+                            o.ez = old.pos.z;
+                            o.travel = 0.0f;
+                            o.span = 0.0f;
+                        }
+                        o.pending = false;
+                        o.travel += (f32)speedF * t60::dt();
+                        o.span += t60::dt();
                     }
-                    o.travel += (f32)speedF * t60::dt();
-                    o.span += t60::dt();
                     const f32 cx = (f32)current.pos.x - o.o0x;
                     const f32 cz = (f32)current.pos.z - o.o0z;
-                    const f32 len = std::sqrt(cx * cx + cz * cz);
+                    // Native cXyz_abs uses PSVECSquareMag's fused z term.
+                    const f32 len = splitWhirl ? std_sqrtf(gabi::fmadds(cz, cz, cx * cx)) :
+                        std::sqrt(cx * cx + cz * cz);
                     f32 nx = current.pos.x, nz = current.pos.z;
                     if (len > 1.0f * o.span) {
                         const f32 k = o.travel / len;
@@ -695,15 +803,15 @@ BOOL daShip_c::execute() {
                         nx = cx * k + o.o0x;
                         nz = cz * k + o.o0z;
                     }
-                    current.pos.x = (f32)old.pos.x + (nx - o.ex);
-                    current.pos.z = (f32)old.pos.z + (nz - o.ez);
+                    current.pos.x = splitWhirl ? nx : (f32)old.pos.x + (nx - o.ex);
+                    current.pos.z = splitWhirl ? nz : (f32)old.pos.z + (nz - o.ez);
                     o.ex = nx;
                     o.ez = nz;
                     o.dist = mForceMoveDist;
                     o.angle = mForceMoveAngle;
                     o.stamp = t60_step_counter();
                     o.owner = this;
-                    o.valid = true;
+                    o.valid = !splitWhirl;
                 } else if (r23) {
                     gabi::Local<cXyz> sp114;
                     cXyz_mi(&current.pos, sp114.get(), &old.pos);
@@ -833,6 +941,9 @@ BOOL daShip_c::execute() {
     setYPos();
     if (airborne && !checkStateFlg(daSFLG_FLY_e))
         sailing::shipWaterTimer.reset(this);
+#if defined(GABI_GAME_BUILD) && GABI_T60
+    shipPublishRide(this);
+#endif
 
     f32 diff = mWaterY - current.pos.y;
     gabi::at<ShipExecTrack>(gabi::ea(mTrack))->mBaseY = mWaterY; /* mTrack.setWaterY */
@@ -1036,6 +1147,7 @@ BOOL daShip_c::execute() {
     ship60_eyePos(s_ship60Eye, this, ship_exec_counter, jnt_mtx, &eyePos);
 
     fopAc_ac_c* link = dComIfGp_getLinkPlayer();
+    if (fork60::mode() == 1 && !link) return TRUE;
     /* true60 (the process-order read rule): the ship runs before Link in the process line; its attention /
      * talk reads of Link's position and eye take his frame-start state at N > 1 (A reads his previous frame end).
      * linkPos / linkEye point at the live fields unless process-order read gives the frame-start copy (d_a_ship_t60.h ship60_fsActor);

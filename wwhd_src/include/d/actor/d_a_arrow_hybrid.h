@@ -3,6 +3,7 @@
 #include "d/actor/d_a_projectile_hybrid.h"
 #include "d/actor/fork_arrow_segment.h"
 #include "d/fork_projectile.h"
+#include "d/fork_hit_clock.h"
 
 namespace hybridArrow {
 // The capsule hit point is on the swept tip. Advancing the origin all
@@ -12,7 +13,7 @@ static inline void stopAt(daArrow_c* a, const cXyz& hit) {
                        hit.z - .25f * a->speed.z);
 }
 
-enum class Surface { None, Wall, Water };
+enum class Surface { None, Wall, Water, WetTip };
 
 // setItemWaterEffect also emits the splash. Probe the same surface without
 // effects until Move has delivered the part of the shot above the water.
@@ -58,7 +59,7 @@ static inline Surface firstSurface(daArrow_c* a, cXyz* end, bool blocked) {
             }
         }
     }
-    if (!enter) return Surface::None;
+    if (!enter) return Surface::WetTip;
     pos.copy(*end);
     return Surface::Water;
 }
@@ -67,22 +68,53 @@ static inline Surface firstSurface(daArrow_c* a, cXyz* end, bool blocked) {
 // next read, including terrain or water awaiting a nearer actor hit.
 struct Flight {
     daArrow_c* actor;
-    u32 id, step;
+    u32 id, step, stamp;
     float x, y, z;
     Surface surface;
-    bool waiting, removed, moving;
+    bool waiting, removed, moving, native, pausable;
+    float vx, vy, vz;
     float tipX, tipY, tipZ;
     s16 yaw, shapeYaw;
+    void date(daArrow_c* a) {
+        step = t60_step_counter();
+        stamp = fork60::hit_clock::stamp();
+        pausable = !(a->actor_status & fopAcStts_NOPAUSE_e);
+    }
+    bool expired() const {
+        return t60_step_counter() - step > 1 &&
+               (!pausable || fork60::hit_clock::stamp() - stamp > 1);
+    }
     bool previous(daArrow_c* a) const {
         const auto& p = a->current.pos;
-        return actor == a && id == a->mBsPcId && t60_step_counter() - step == 1 &&
-               p.x == x && p.y == y && p.z == z;
+        if (actor != a || id != a->mBsPcId || p.x != x || p.y != y || p.z != z) return false;
+        // The next live actor turn can follow several paused collision
+        // passes. An actor exempt from pause still owes every raw turn.
+        return t60_step_counter() - step == 1 ||
+               (pausable && !(a->actor_status & fopAcStts_NOPAUSE_e) &&
+                fork60::hit_clock::stamp() - stamp == 1);
+    }
+    void remember(daArrow_c* a, Surface hit, bool whole) {
+        *this = {};
+        actor = a;
+        id = a->mBsPcId;
+        date(a);
+        x = a->current.pos.x;
+        y = a->current.pos.y;
+        z = a->current.pos.z;
+        surface = hit;
+        native = whole;
+        vx = a->speed.x;
+        vy = a->speed.y;
+        vz = a->speed.z;
+    }
+    bool sameHeading(daArrow_c* a) const {
+        return vx == a->speed.x && vy == a->speed.y && vz == a->speed.z;
     }
     // Keep the moving mesh sample current while slow targets still own
     // a test of the original, stationary capsule. MoveBgProc keys its
     // history by &mImpactPos. Leave launch and facing intact for a shield.
     void waitForSlow(daArrow_c* a, void* poly) {
-        step = t60_step_counter();
+        date(a);
         waiting = true;
         if (surface != Surface::Wall) return;
         removed = !cBgS_ChkPolySafe(dComIfG_Bgsp(), poly);
@@ -115,7 +147,7 @@ static inline Flight* find(daArrow_c* a) {
     Flight* free = nullptr;
     for (auto& f : flights) {
         if (f.actor == a) return &f;
-        if (!free && (!f.actor || t60_step_counter() - f.step > 1)) free = &f;
+        if (!free && (!f.actor || f.expired())) free = &f;
     }
     return free;
 }

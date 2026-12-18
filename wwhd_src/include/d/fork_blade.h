@@ -5,12 +5,15 @@
 
 namespace fork60::blade {
 inline bool active() { return mode() == 1 && t60::steps() == 2; }
+// The Skull Hammer uses the same three cut capsules. Its own reach is
+// already built by setSwordAtCollision, without the sword's scale.
+inline bool hammer(unsigned item) { return item == 0x33; }
 
-// Orca's lesson still runs once per frame. Only expose its existing guard
-// to a sword on the extra Move. In particular don't clear an unread hit,
+// Orca's lesson still runs once per frame.
+// Only expose an existing target to a sword. Don't clear an unread hit,
 // register a second push or spend another tick of the effect cooldown.
-template<class Cylinder, class Submit>
-inline void lessonGuard(Cylinder& guard, unsigned id, Submit submit) {
+template<class Shape, class Submit>
+inline void swordTarget(Shape& guard, unsigned id, Submit submit) {
     if (!(guard.mObjTg.mSPrm & 1) || (guard.mObjTg.mRPrm & 1)) return;
     const auto address = gabi::ea(&guard);
     wwhd_t60_latch_set(address + 1, t60_step_counter());
@@ -23,7 +26,12 @@ inline void lessonGuard(Cylinder& guard, unsigned id, Submit submit) {
     guard.mObjCo.mSPrm = co;
 }
 
-inline bool lessonSubmitted(unsigned guard, unsigned id) {
+template<class Cylinder, class Submit>
+inline void lessonGuard(Cylinder& guard, unsigned id, Submit submit) {
+    swordTarget(guard, id, submit);
+}
+
+inline bool submitted(unsigned guard, unsigned id) {
     return wwhd_t60_latch_pending(guard + 1, t60_step_counter() - unsigned(t60::tick30())) &&
            wwhd_t60_latch_pending(guard + 2, id);
 }

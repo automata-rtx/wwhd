@@ -8,6 +8,7 @@
  */
 #include "d/actor/d_a_bmdhand.h"
 #include "d/actor/d_a_bmdhand_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule), the draw's light state */
+#include "d/actor/d_a_bmd_btd_hybrid.h"
 
 enum {
     dRes_INDEX_BMDHAND_BCK_FOOK_HIRAKU_e = 5,
@@ -101,6 +102,7 @@ void control3(bmdhand_class* i_this) {
 
 static inline void control1(bmdhand_class* i_this) {
     fopAc_ac_c* actor = i_this;
+    const float dt = fork60::forest::middle() ? .5f : 1.f;
     i_this->mChain[0].mPos.copy(actor->current.pos);
     hand_s* hand_i = &i_this->mChain[1];
     cMtx_YrotS(calc_mtx(), actor->current.angle.y);
@@ -109,17 +111,17 @@ static inline void control1(bmdhand_class* i_this) {
     gabi::Local<cXyz> local_ac;
     gabi::Local<cXyz> sum;
     local_94->x = 0.0f;
-    local_94->y = i_this->mDriftY;
-    local_94->z = i_this->mDriftZ;
+    local_94->y = i_this->mDriftY * dt;
+    local_94->z = i_this->mDriftZ * dt;
     MtxPosition(local_94, local_ac);
     cLib_addCalc2(&i_this->mDriftY, -10.0f, 1.0f, 0.1f);
     cLib_addCalc2(&i_this->mDriftZ, 50.0f, 1.0f, 1.0f);
     local_94->z = i_this->mSegmentLength;
-    f32 dVar9 = i_this->mSwayAmp;
+    f32 dVar9 = i_this->mSwayAmp * dt;
     for (int i = 1; i < 0x13; i++, ++hand_i) {
         s16 t = i_this->mFrameCounter;
-        f32 c4x = cM_ssin(t * 0x44C + i * 4000) * dVar9;
-        f32 c4z = cM_scos(t * 800 + i * 4000) * dVar9;
+        f32 c4x = cM_ssin(t * 0x44C + (fork60::forest::middle() ? 0x44C / 2 : 0) + i * 4000) * dVar9;
+        f32 c4z = cM_scos(t * 800 + (fork60::forest::middle() ? 800 / 2 : 0) + i * 4000) * dVar9;
         f32 fVar1 = (i < 15) ? 1.0f : gabi::fnmsubs((f32)(i - 15), 0.2f, 1.0f);
         f32 dVar8 =
             gabi::fmadds(c4x, fVar1, gabi::fmadds(local_ac->x, fVar1, hand_i->mPos.x - hand_i[-1].mPos.x));
@@ -165,7 +167,7 @@ static inline void control2(bmdhand_class* i_this) {
     hand_s* hand_i = &i_this->mChain[0x12];
     for (int i = 0x12; i >= 1; i--, hand_i--) {
         f32 fVar1 = hand_i->mPos.x - hand_i[1].mPos.x;
-        f32 dVar9 = (hand_i->mPos.y - hand_i[1].mPos.y) - 10.0f;
+        f32 dVar9 = (hand_i->mPos.y - hand_i[1].mPos.y) - (fork60::forest::middle() ? 5.f : 10.f);
         f32 fVar2 = hand_i->mPos.z - hand_i[1].mPos.z;
         s16 iVar3 = cM_atan2s(fVar1, fVar2);
         s16 iVar4 = -cM_atan2s(dVar9, std_sqrtf(gabi::fmadds(fVar1, fVar1, fVar2 * fVar2)));
@@ -187,6 +189,7 @@ static inline void control2(bmdhand_class* i_this) {
 void cut_control(bmdhand_class* i_this) {
 
     fopAc_ac_c* actor = i_this;
+    const float dt = fork60::forest::middle() ? .5f : 1.f;
 
     i_this->mChain[0].mPos.copy(actor->current.pos);
     hand_s* hand_i = &i_this->mChain[1];
@@ -195,33 +198,33 @@ void cut_control(bmdhand_class* i_this) {
     gabi::Local<cXyz> local_100;
     cMtx_YrotS(calc_mtx(), actor->current.angle.y);
     local_e8->x = 0.0f;
-    local_e8->y = i_this->mDriftY;
-    local_e8->z = i_this->mDriftZ;
+    local_e8->y = i_this->mDriftY * dt;
+    local_e8->z = i_this->mDriftZ * dt;
     MtxPosition(local_e8, local_100);
     cLib_addCalc2(&i_this->mDriftY, -3.0f, 1.0f, 0.1f);
     cLib_addCalc2(&i_this->mDriftZ, 30.0f, 1.0f, 0.2f);
     cLib_addCalc0(&i_this->mSwayAmp, 1.0f, 1.0f);
     local_e8->z = i_this->mSegmentLength;
-    const f32 dVar9 = 0.5f;
+    const f32 dVar9 = 0.5f / dt;
     gabi::Local<cXyz> sum;
     for (int i = 1; i < 20; i++, hand_i++) {
         s16 t = i_this->mFrameCounter;
-        f32 mSwayAmp = i_this->mSwayAmp;
-        f32 c124x = cM_ssin(t * 0xDAC + i * 4000);
-        f32 c124y = cM_scos(t * 4000 + i * 4000);
-        f32 c124z = cM_scos(t * 0xED8 + i * 4000);
+        f32 mSwayAmp = i_this->mSwayAmp * dt;
+        f32 c124x = cM_ssin(t * 0xDAC + (fork60::forest::middle() ? 0xDAC / 2 : 0) + i * 4000);
+        f32 c124y = cM_scos(t * 4000 + (fork60::forest::middle() ? 4000 / 2 : 0) + i * 4000);
+        f32 c124z = cM_scos(t * 0xED8 + (fork60::forest::middle() ? 0xED8 / 2 : 0) + i * 4000);
         f32 factor = gabi::fnmsubs((f32)i, 0.03763158f, 1.0f);
         f32 fVar_x =
-            hand_i->mSpeed.x +
+            hand_i->mSpeed.x * dt +
             gabi::fmadds(c124x, mSwayAmp, gabi::fmadds(local_100->x, factor, hand_i->mPos.x - hand_i[-1].mPos.x));
-        f32 fVar_y = hand_i->mSpeed.y + gabi::fmadds(c124y, mSwayAmp, hand_i->mPos.y + local_100->y);
+        f32 fVar_y = hand_i->mSpeed.y * dt + gabi::fmadds(c124y, mSwayAmp, hand_i->mPos.y + local_100->y);
         f32 lim = 5.0f + boss->mGroundY;
         if (fVar_y < lim) {
             fVar_y = lim;
         }
         f32 delta_y = fVar_y - hand_i[-1].mPos.y;
         f32 fVar_z =
-            hand_i->mSpeed.z + ((hand_i->mPos.z - hand_i[-1].mPos.z + local_100->z * factor) + c124z * mSwayAmp);
+            hand_i->mSpeed.z * dt + ((hand_i->mPos.z - hand_i[-1].mPos.z + local_100->z * factor) + c124z * mSwayAmp);
         s16 iVar4 = cM_atan2s(fVar_x, fVar_z);
         s16 iVar5 = -cM_atan2s(delta_y, std_sqrtf(gabi::fmadds(fVar_x, fVar_x, fVar_z * fVar_z)));
         cMtx_YrotS(calc_mtx(), iVar4);
@@ -235,7 +238,7 @@ void cut_control(bmdhand_class* i_this) {
         hand_i->mSpeed.x = (hand_i->mPos.x - hand_i->mSpeed.x) * dVar9;
         hand_i->mSpeed.y = (hand_i->mPos.y - hand_i->mSpeed.y) * dVar9;
         hand_i->mSpeed.z = (hand_i->mPos.z - hand_i->mSpeed.z) * dVar9;
-        if ((i == 0x13) && (i_this->mBloodTimer != 0)) {
+        if ((i == 0x13) && (i_this->mBloodTimer != 0) && !fork60::forest::middle()) {
             dComIfGp_particle_setSimple(ID_AK_SN_O_BKMTENTACLEBLOOD00, &hand_i->mPos, 0xFF);
         }
     }
@@ -335,6 +338,15 @@ static inline void hand_ceiling_check(bmdhand_class* i_this, BmdhandLineCheck* l
     }
 }
 
+static inline void handCeiling(bmdhand_class* i_this) {
+    gabi::Local<BmdhandLineCheck> linChk;
+    Bmdhand_constructLineCheck(linChk);
+    gabi::Local<cXyz> local_d0;
+    gabi::Local<cXyz> local_dc;
+    hand_ceiling_check(i_this, linChk, local_d0, local_dc);
+    Bmdhand_destroyLineCheck(linChk);
+}
+
 static inline void hand_calc(bmdhand_class* i_this) {
     fopAc_ac_c* actor = i_this;
     gabi::Local<cXyz> local_b8;
@@ -342,14 +354,8 @@ static inline void hand_calc(bmdhand_class* i_this) {
 
     local_b8->y = 0.0f;
     local_b8->x = 0.0f;
-    if ((i_this->mFrameCounter & 0xF) == 0) {
-        gabi::Local<BmdhandLineCheck> linChk;
-        Bmdhand_constructLineCheck(linChk);
-        gabi::Local<cXyz> local_d0;
-        gabi::Local<cXyz> local_dc;
-        hand_ceiling_check(i_this, linChk, local_d0, local_dc);
-        Bmdhand_destroyLineCheck(linChk);
-    }
+    if ((i_this->mFrameCounter & 0xF) == 0 || (fork60::mode() == 1 && t60::steps() == 2))
+        handCeiling(i_this);
     switch (i_this->mHandStep) {
     case 0: {
         cMtx_YrotS(calc_mtx(), actor->current.angle.y);
@@ -481,28 +487,112 @@ static inline void hand_open(bmdhand_class* i_this) {
     hand_set_anm(i_this, hand_open_arc.name, dRes_INDEX_BMDHAND_BCK_FOOK_HIRAKU_e);
 }
 
+// FORK: the spring solve is anchored to the interval's chain. Preserve
+// the hand script, hit objects and parent command outside the motion block.
+struct HandMotion : fork60::forest::Pair {
+    unsigned char hand[0x420 - 0x3f4], spring[0x440 - 0x424 + sizeof(hand_s)*20];
+    bool cut, dropped, lifted;
+    void start(bmdhand_class* a) {
+        begin(a->mBsPcId);
+        memcpy(hand, &a->mHandPos, sizeof hand);
+        memcpy(spring, &a->mHandMoveRate, sizeof spring);
+    }
+    void close(bmdhand_class* a) {
+        if (!finish(a->mBsPcId)) { cut = dropped = lifted = false; return; }
+        if (!cut && (a->mHandStep > 0 && !a->mCcOffTimer && a->mAction == Bmdhand_Attached &&
+                      (a->mEyeSph.ChkTgHit() || a->mChainSph.ChkTgHit()))) cut = true;
+        if (!cut) {
+            memcpy((void*)&a->mHandPos, hand, sizeof hand);
+            memcpy((void*)&a->mHandMoveRate, spring, sizeof spring);
+        }
+    }
+};
+static HandMotion handMotion[20];
+static HandMotion& handInterval(bmdhand_class* a) {
+    return handMotion[(fopAcM_GetParam(a) & 31) % 20];
+}
+static void handRoot(bmdhand_class* i_this) {
+    gabi::Local<cXyz> local_40;
+    fopAc_ac_c* actor = i_this;
+    u32 prm = fopAcM_GetParam(actor);
+    u32 jnt = prm & 0x1F;
+    actor->current.angle.y = (s16)(jnt * -0xCCC + -13000 + boss->shape_angle.y);
+    /* HD: boss_joint_d is a bounds-checked array */
+    if (!(jnt < 20))
+        JUT_ASSERT_fail("d_a_bmdhand.cpp", 0x3AA, "(param_pnt & 0x01f) >= 0 && (param_pnt & 0x01f) < (20)");
+    if (jnt < 20) {
+        J3DModel* bmodel = boss->mpBodyMorf->getModel();
+        PSMTXCopy(Bmdhand_getAnmMtx(bmodel, boss_joint_d.values[jnt]), calc_mtx());
+    }
+    local_40->x = 0.0f;
+    local_40->y = 0.0f;
+    local_40->z = boss_joint_xad.values[prm & 3];
+    MtxPosition(local_40, &actor->current.pos);
+}
+
+static inline void handHalf(bmdhand_class* a) {
+    auto& stroke = handInterval(a);
+    stroke.start(a);
+    const float oldY = a->mHandModelPos.y;
+    handRoot(a);
+    const bool attached = a->mAction == Bmdhand_Attached;
+    stroke.cut = attached && a->mHandStep > 0 && !a->mCcOffTimer &&
+                 (a->mEyeSph.ChkTgHit() || a->mChainSph.ChkTgHit());
+    if (stroke.cut) {
+        a->mDriftY = 3.f;
+        a->mDriftZ = 40.f;
+        a->attention_info.flags = 0;
+    }
+    if (attached && !stroke.cut) {
+        handCeiling(a);
+        cLib_addCalc2(&a->mSegmentLength, 30.f, .1f, 1.f);
+        cLib_addCalc2(&a->mSwayAmp, 70.f, .1f, .5f);
+        cLib_addCalc2(&a->mHandScale, 1.f, 1.f, .01f);
+        if (a->mHandStep == 2) {
+            const bool up = a->mTimers[0] <= 21;
+            const f32 rate = up ? 1.f : .1f;
+            const f32 limit = a->mTimers[0] == 21 ? 0.f : 30.f * a->mHandMoveRate;
+            cLib_addCalc2(&a->mHandPos.x, a->mHandTargetPos.x, rate, limit);
+            cLib_addCalc2(&a->mHandPos.y, a->mCeilingPos.y - (up ? 0.f : 150.f), rate, limit);
+            cLib_addCalc2(&a->mHandPos.z, a->mHandTargetPos.z, rate, limit);
+        }
+        control1(a);
+        control2(a);
+        control3(a);
+    } else if (stroke.cut || a->mAction == Bmdhand_Cut || a->mAction == Bmdhand_BossDown ||
+               a->mAction == Bmdhand_Disappear) {
+        if (a->mAction == Bmdhand_Cut)
+            cLib_addCalc2(&a->mSegmentLength, 20.f, .1f, .5f);
+        cut_control(a);
+        cut_control3(a);
+    } else if (a->mAction == Bmdhand_Intro && a->mIntroStep >= 2) {
+        start_control1(a);
+        start_control2(a);
+        control3(a);
+    }
+    const float ceiling = a->mCeilingPos.y - 1.f;
+    stroke.dropped = a->mHandModelPos.y < ceiling && oldY >= ceiling;
+    stroke.lifted = a->mHandModelPos.y > ceiling && oldY <= ceiling;
+    fork60::forest::pose(a->mpMorf.get(), (cXyz*)nullptr);
+    a->eyePos.copy(a->mChain[6].mPos);
+    a->attention_info.position.copy(a->eyePos);
+    if (!attached || stroke.cut || a->mCcOffTimer || a->mHandStep <= 0) return;
+    a->mEyeSph.SetC(&a->eyePos);
+    // The native counter advances once, before the closing submission.
+    const unsigned joint = 3 + 4 * ((a->mFrameCounter + 1) & 3);
+    a->mChainSph.SetC(&a->mChain[joint].mPos);
+    dComIfG_Ccsp_Set(&a->mEyeSph);
+    dComIfG_Ccsp_Set(&a->mChainSph);
+}
+
 static inline void hand_move(bmdhand_class* i_this) {
     fopAc_ac_c* actor = i_this;
-    gabi::Local<cXyz> local_40;
     gabi::Local<cXyz> local_4c;
     gabi::Local<cXyz> local_58;
 
     hand_s* hand_i = i_this->mChain;
     if (boss != nullptr) {
-        u32 prm = fopAcM_GetParam(actor);
-        u32 jnt = prm & 0x1F;
-        actor->current.angle.y = (s16)(jnt * -0xCCC + -13000 + boss->shape_angle.y);
-        /* HD: boss_joint_d is a bounds-checked array */
-        if (!(jnt < 20))
-            JUT_ASSERT_fail("d_a_bmdhand.cpp", 0x3AA, "(param_pnt & 0x01f) >= 0 && (param_pnt & 0x01f) < (20)");
-        if (jnt < 20) {
-            J3DModel* bmodel = boss->mpBodyMorf->getModel();
-            PSMTXCopy(Bmdhand_getAnmMtx(bmodel, boss_joint_d.values[jnt]), calc_mtx());
-        }
-        local_40->x = 0.0f;
-        local_40->y = 0.0f;
-        local_40->z = boss_joint_xad.values[prm & 3];
-        MtxPosition(local_40, &actor->current.pos);
+        handRoot(i_this);
         if ((i_this->mAction != Bmdhand_BossDown) && (boss->mVineCommand == 3)) {
             i_this->mAction = Bmdhand_BossDown;
             i_this->mDriftY = 3.0f;
@@ -515,12 +605,14 @@ static inline void hand_move(bmdhand_class* i_this) {
             cLib_addCalc2(&i_this->mSegmentLength, 30.0f, 0.1f, 1.0f);
             cLib_addCalc2(&i_this->mSwayAmp, 70.0f, 0.1f, 0.5f);
             cLib_addCalc2(&i_this->mHandScale, 1.0f, 1.0f, 0.01f);
-            hand_calc(i_this);
-            control1(i_this);
-            control2(i_this);
-            control3(i_this);
+            if (!handInterval(i_this).cut) {
+                hand_calc(i_this);
+                control1(i_this);
+                control2(i_this);
+                control3(i_this);
+            }
             actor->attention_info.flags = fopAc_Attn_LOCKON_BATTLE_e;
-            if ((i_this->mHandStep > 0) && (i_this->mEyeSph.ChkTgHit() || (i_this->mChainSph.ChkTgHit()))) {
+            if ((i_this->mHandStep > 0) && (handInterval(i_this).cut || i_this->mEyeSph.ChkTgHit() || i_this->mChainSph.ChkTgHit())) {
                 i_this->mAction = Bmdhand_Cut;
                 fopAcM_monsSeStart(actor, JA_SE_CV_BKM_CUT_VINE_1, 0);
                 if (gabi::ea(&actor->eyePos) != 0)
@@ -646,12 +738,12 @@ static inline void hand_move(bmdhand_class* i_this) {
             actor->eyePos.copy(hand_i->mPos);
             actor->attention_info.position.copy(hand_i->mPos);
             i_this->mEyeSph.SetC(&actor->eyePos);
-            dComIfG_Ccsp_Set(&i_this->mEyeSph);
+            if (!i_this->mCcOffTimer || fork60::mode() != 1 || t60::steps() != 2) dComIfG_Ccsp_Set(&i_this->mEyeSph);
         } else {
             u32 r0 = ((i_this->mFrameCounter & 3) * 4) + 3;
             if (r0 == (u32)i) {
                 i_this->mChainSph.SetC(&hand_i->mPos);
-                dComIfG_Ccsp_Set(&i_this->mChainSph);
+                if (!i_this->mCcOffTimer || fork60::mode() != 1 || t60::steps() != 2) dComIfG_Ccsp_Set(&i_this->mChainSph);
             }
         }
     }
@@ -679,7 +771,15 @@ static void* s_a_d_sub(void* param_1, void* param_2) {
 
 /* 020B8D9C */
 static BOOL daBmdhand_Execute(bmdhand_class* i_this) {
+    if (!fork60::step()) return TRUE;
+    if (fork60::forest::middle()) {
+        boss = static_cast<BmdhandBossView*>(
+            fpcM_Search(gabi::guest_fn(reinterpret_cast<const void*>(s_a_d_sub)), i_this));
+        if (boss) handHalf(i_this);
+        return TRUE;
+    }
     /* true60: the whole frame on the tick30 step (the whole-frame form rule; end at the return) */
+    auto decision = fork60::forest::Decision{};
     t60w::Guard<bmdhand_class> t60g(i_this, bmdhand_t60::ops());
     if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
         return TRUE;
@@ -702,13 +802,17 @@ static BOOL daBmdhand_Execute(bmdhand_class* i_this) {
     if (i_this->mBloodTimer != 0) {
         i_this->mBloodTimer = i_this->mBloodTimer - 1;
     }
+    auto& stroke = handInterval(i_this);
+    if (decision.split) stroke.close(i_this);
+    else stroke.valid = stroke.cut = stroke.dropped = stroke.lifted = false;
     i_this->mHandModelPosYOld = i_this->mHandModelPos.y;
     hand_move(i_this);
+    handInterval(i_this).cut = false;
     f32 dVar4 = i_this->mCeilingPos.y - 1.0f;
-    if ((i_this->mHandModelPos.y < dVar4) && !(i_this->mHandModelPosYOld < dVar4)) {
+    if (stroke.dropped || ((i_this->mHandModelPos.y < dVar4) && !(i_this->mHandModelPosYOld < dVar4))) {
         hand_open(i_this);
     }
-    if ((i_this->mHandModelPos.y > dVar4) && !(i_this->mHandModelPosYOld > dVar4)) {
+    if (stroke.lifted || ((i_this->mHandModelPos.y > dVar4) && !(i_this->mHandModelPosYOld > dVar4))) {
         i_this->mCloseTimer = 3;
     }
     if (i_this->mCloseTimer != 0) {

@@ -10,6 +10,8 @@
  * action_tama_dousa are inlined into their WWHD callers.
  */
 #include "d/actor/d_a_wz.h"
+#include "d/actor/d_a_mini_hybrid.h"
+#include <optional>
 #include "d/actor/d_a_wz_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule addendum) */
 #include "gc_api/tu.h"
 #include "gc_api/d/d_com_inf_game.h"
@@ -148,9 +150,14 @@ void draw_SUB(wz_class* i_this) {
         // The rod follows the hand joint.
         wz_jointMtxCopy(i_this->mpMorf, wz::JOINT_HAND, i_this->mpRodMorf);
         i_this->mpRodMorf->calc();
-        enemy_fire(i_this->mEnemyFire);
+        // enemy_fire starts emitters with random lifetimes in mode 0.
+        // Mode 1 follows live joints and sets its sphere each half. The
+        // service itself counts fire time and advances the joint at close.
+        if (!hybridMini::middle() || i_this->mEnemyFire[6] == 1)
+            enemy_fire(i_this->mEnemyFire);
     }
-    settingTevStruct(dKy_getEnvlight(), TEV_TYPE_ACTOR, &i_this->current.pos, &i_this->tevStr);
+    if (!hybridMini::middle())
+        settingTevStruct(dKy_getEnvlight(), TEV_TYPE_ACTOR, &i_this->current.pos, &i_this->tevStr);
 }
 
 /* 024E23B4 */
@@ -410,7 +417,10 @@ BOOL body_atari_check(wz_class* i_this) {
         pos->y = y;
         pos->z = z;
     }
-    info->mpObj = static_cast<dCcD_GObjInf*>(i_this->mBodyCyl.GetTgHitObj());
+    // Light has already disabled and cleared this cylinder. Use the
+    // object accepted above, not a second read from an empty result.
+    info->mpObj = hybridMini::paired() ? hit :
+        static_cast<dCcD_GObjInf*>(i_this->mBodyCyl.GetTgHitObj());
     wz_ccAtCheck(i_this, info.get());
     u8 kind = i_this->mHitKind;
     if (kind == wz::HIT_CRITICAL || kind == wz::HIT_HAMMER || kind == wz::HIT_HAMMER_CRITICAL ||
@@ -603,7 +613,7 @@ static BOOL daWZ_IsDelete(wz_class *) { return TRUE; }
 
 /* 024E78C0 */
 void fuwafuwa_calc(wz_class *i_this) {
-  s16 a = (s16)(i_this->mFuwaAngle + 0x7D0);
+  s16 a = (s16)(i_this->mFuwaAngle + (t60::dt() == .5f && hybridMini::paired() ? 1000 : 2000));
   f32 base = i_this->mBaseY + 15.0f;
   i_this->mFuwaAngle = a;
   i_this->current.pos.y = gabi::fmadds(cM_ssin(a), 5.0f, base);
@@ -921,6 +931,11 @@ static void wz_summonGroup(wz_class *i_this, s32 num, s32 row, cXyz *pos,
 
 /* 024E9384 */
 void action_summon_dousa(wz_class *i_this) {
+  if (hybridMini::middle()) {
+    wz_morfPlay(i_this);
+    mDoExt_baseAnm_play(gabi::at<void>(i_this->mpBtkAnm.v));
+    return;
+  }
   dComIfGp_get();
   u8 cnt = 0;
   u8 st = i_this->mMode;
@@ -2257,8 +2272,17 @@ static inline void wz_tamaNext(wz_class *i_this, f32 x, f32 y, f32 z) {
 }
 
 // HD: GHS inlined these GameCube action helpers into Execute.
+struct WzStep {
+  hybridMini::Fall fall;
+  bool ball, stopped, fire, aim, pauseAction, animated, knocked;
+  float drag;
+  s16 stun;
+  bool element, lethalDemo, vanish, terminal, newlyHit;
+  s16 spin;
+};
+
 /* inlined into daWZ_Execute */
-static void action_dousa(wz_class *i_this) {
+static void action_dousa(wz_class *i_this, const WzStep* sample) {
   dComIfGp_get();
   switch (i_this->mMode) {
   case 0: {
@@ -2372,7 +2396,7 @@ static void action_dousa(wz_class *i_this) {
     u32 morf;
     if ((u8)wz::state(i_this)->mWeaponKind != 1) {
       morf = i_this->mpMorf.v;
-      if ((f32)wz::morf(morf)->mFrameCtrl.mFrame < 38.0f) {
+      if (sample ? sample->aim : (f32)wz::morf(morf)->mFrameCtrl.mFrame < 38.0f) {
         wz::state(i_this)->mTargetAngle =
             fopAcM_searchActorAngleY(i_this, dComIfGp_getPlayer(0));
         morf = i_this->mpMorf.v;
@@ -2380,7 +2404,7 @@ static void action_dousa(wz_class *i_this) {
     } else {
       morf = i_this->mpMorf.v;
     }
-    if (wz::morf(morf)->mFrameCtrl.checkPass(35.0f)) {
+    if (sample ? sample->fire : wz::morf(morf)->mFrameCtrl.checkPass(35.0f)) {
       u8 f = (u8)wz::state(i_this)->mWeaponKind;
       if (f < 1 || (f == 1 && wz::state(i_this)->mHasActiveSummon != 0)) {
         weapon_shoot(i_this, 0);
@@ -2388,7 +2412,7 @@ static void action_dousa(wz_class *i_this) {
         weapon_shoot(i_this, 1);
       }
     }
-    if (!wz_morfStopped(i_this)) {
+    if (!(sample ? sample->stopped : wz_morfStopped(i_this))) {
       break;
     }
     wz_monsSe(i_this, 0x48D6);
@@ -2421,7 +2445,8 @@ static void action_dousa(wz_class *i_this) {
     [[fallthrough]];
   case 7: {
     s16 a = (s16)(i_this->current.angle.y -
-                  ((s16)l_debug.mVanishAngleStep + 0x700));
+                  ((s16)l_debug.mVanishAngleStep + 0x700) +
+                  (sample && sample->vanish ? sample->spin : 0));
     i_this->current.angle.y = a;
     i_this->shape_angle.y = a;
     wz::state(i_this)->mTargetAngle = a;
@@ -2501,10 +2526,10 @@ static void action_dousa(wz_class *i_this) {
     wz::state(i_this)->mTargetAngle =
         fopAcM_searchActorAngleY(i_this, dComIfGp_getPlayer(0));
   }
-  body_atari_check(i_this);
+  if (!sample) body_atari_check(i_this);
 }
 /* inlined into daWZ_Execute */
-static void action_itai(wz_class *i_this) {
+static void action_itai(wz_class *i_this, const WzStep* sample = nullptr) {
   fopAc_ac_c *player = dComIfGp_getPlayer(0);
   gabi::Local<cXyz> dpos;
   dpos->x = i_this->current.pos.x;
@@ -2525,6 +2550,10 @@ static void action_itai(wz_class *i_this) {
                         i_this->current.roomNo);
     }
     dComIfGs_onActor(i_this->setID, i_this->home.roomNo);
+  };
+  auto slow = [&]() {
+    if (sample && sample->knocked) i_this->speedF += sample->drag * .5f;
+    else cLib_addCalc0(&i_this->speedF, 1.f, 2.f);
   };
   auto damageState = [&]() {
     switch (i_this->mMode) {
@@ -2581,7 +2610,7 @@ static void action_itai(wz_class *i_this) {
           wz_monsSe(i_this, 0x48D9);
         }
         i_this->mMode = 0x28;
-        if (i_this->mIsMiniBoss) {
+        if (i_this->mIsMiniBoss && !hybridMini::middle()) {
           i_this->mAction = wz::ACTION_DEMO;
           i_this->mMode = 0x46;
           return;
@@ -2594,7 +2623,7 @@ static void action_itai(wz_class *i_this) {
       return;
     }
     case 11: {
-      cLib_addCalc0(&i_this->speedF, 1.0f, 2.0f);
+      slow();
       f32 v = i_this->speedF;
       if (std::fabs(v) < 0.2f) {
         stopDamage();
@@ -2603,14 +2632,14 @@ static void action_itai(wz_class *i_this) {
       return;
     }
     case 12:
-      cLib_addCalc0(&i_this->speedF, 1.0f, 2.0f);
-      if (wz_morfStopped(i_this)) {
+      slow();
+      if (sample ? sample->stopped : wz_morfStopped(i_this)) {
         stopDamage();
         return;
       }
       return;
     case 13: {
-      cLib_addCalc0(&i_this->speedF, 1.0f, 2.0f);
+      slow();
       if (wz::state(i_this)->mTimers[0] != 0) {
         return;
       }
@@ -2621,7 +2650,7 @@ static void action_itai(wz_class *i_this) {
       return;
     }
     case 20: {
-      if (!wz_morfStopped(i_this)) {
+      if (!(sample ? sample->stopped : wz_morfStopped(i_this))) {
         return;
       }
       if (i_this->health > 0) {
@@ -2639,7 +2668,7 @@ static void action_itai(wz_class *i_this) {
       return;
     }
     case 21:
-      if (!wz_morfStopped(i_this)) {
+      if (!(sample ? sample->stopped : wz_morfStopped(i_this))) {
         return;
       }
       anm_init(i_this, 0xF, 0.0f, 0, 1.0f, -1);
@@ -2654,7 +2683,7 @@ static void action_itai(wz_class *i_this) {
       }
       mDoExt_McaMorf *m = gabi::at<mDoExt_McaMorf>(i_this->mpMorf.v);
       (void)m;
-      if (!wz_morfStopped(i_this)) {
+      if (!(sample ? sample->stopped : wz_morfStopped(i_this))) {
         return;
       }
       i_this->mAction = wz::ACTION_NORMAL;
@@ -2675,8 +2704,8 @@ static void action_itai(wz_class *i_this) {
       [[fallthrough]];
     case 0x29:
       rod_size_set(i_this, 1);
-      cLib_addCalc0(&i_this->speedF, 1.0f, 2.0f);
-      if (!wz_morfStopped(i_this)) {
+      slow();
+      if (!(sample && sample->knocked ? sample->stopped : wz_morfStopped(i_this))) {
         return;
       }
       i_this->mMode = (u8)(i_this->mMode + 1);
@@ -2732,7 +2761,7 @@ static void action_itai(wz_class *i_this) {
     }
   };
   damageState();
-  if (i_this->health > 0) {
+  if (!sample && i_this->health > 0) {
     body_atari_check(i_this);
   }
 }
@@ -2789,7 +2818,7 @@ static void action_tama_dousa(wz_class *i_this) {
     u32 flags;
     if (i_this->mBehaviorType == wz::SUMMON_BALL) {
       /* the summon ball flies to the summon point */
-      wz_se(i_this, 0x7048, 0, false);
+      if (!hybridMini::middle()) wz_se(i_this, 0x7048, 0, false);
       f32 ty = i_this->mSummonPos.y + 300.0f;
       f32 dy = ty - i_this->current.pos.y;
       f32 dx = i_this->mSummonPos.x - i_this->current.pos.x;
@@ -2802,7 +2831,7 @@ static void action_tama_dousa(wz_class *i_this) {
       }
       flags = (u32)wz::view<wz::GroundFields>(i_this)->mAcchFlags;
     } else {
-      wz_se(i_this, 0x7047, 0, false);
+      if (!hybridMini::middle()) wz_se(i_this, 0x7047, 0, false);
       cpy_u32(gabi::ea(&wz::state(i_this)->mParticlePos.x),
               gabi::ea(&i_this->current.pos.x));
       cpy_u32(gabi::ea(&wz::state(i_this)->mParticlePos.y),
@@ -2834,6 +2863,11 @@ static void action_tama_dousa(wz_class *i_this) {
                         nullptr, nullptr);
         wz_followEnd2(i_this, 0, 1);
         fopAcM_delete(i_this);
+        if (hybridMini::paired()) {
+          i_this->speedF = 0.f;
+          i_this->mMode = 0x68;
+          return;
+        }
       }
       if (splash || (flags & 0x1000) || inSea) {
         flags = (u32)wz::view<wz::GroundFields>(i_this)->mAcchFlags;
@@ -2948,7 +2982,8 @@ static void action_tama_dousa(wz_class *i_this) {
   if (st == 0x67) {
     s16 t;
     if (i_this->mBehaviorType == wz::FIRE_BALL) {
-      i_this->shape_angle.y = (s16)(i_this->shape_angle.y + 0x100);
+      i_this->shape_angle.y = (s16)(i_this->shape_angle.y +
+          (hybridMini::paired() && t60::dt() == .5f ? 0x80 : 0x100));
       t = wz::state(i_this)->mTimers[0];
       if (t > 10) {
         if (wz::state(i_this)->mTimers[1] != 0) {
@@ -3004,18 +3039,212 @@ static void action_tama_dousa(wz_class *i_this) {
   }
 }
 
+// FORK: native physical tail. The ball rebuilds all three velocity
+// components every move. Only a body carries vertical speed forward.
+static void wz_motion(wz_class* i_this, WzStep* sample, bool first) {
+  if (i_this->mBehaviorType < wz::FIRE_BALL) {
+    if (i_this->mAction != wz::ACTION_DAMAGE &&
+        i_this->mAction != wz::ACTION_DEMO) {
+      cLib_addCalcAngleS2(&i_this->current.angle.y,
+                          (s16)wz::state(i_this)->mTargetAngle, 1, 0x500);
+      cLib_addCalcAngleS2(&i_this->shape_angle.y, i_this->current.angle.y, 1,
+                          0x500);
+    }
+    wz_morfPlay(i_this);
+  }
+  {
+    Mtx34 *m = calc_mtx();
+    mDoMtx_YrotS(m, i_this->current.angle.y);
+    mDoMtx_XrotM(calc_mtx(), i_this->current.angle.x);
+    gabi::Local<cXyz> v;
+    gabi::Local<cXyz> out;
+    v->x = 0.0f;
+    v->y = 0.0f;
+    v->z = i_this->speedF;
+    // Integrate the discrete deceleration in the direction of travel.
+    // Apply the same velocity-first quadratic through the last interval.
+    // At v=2 and drag=-2 its half displacement is +0.25, endpoint zero.
+    if (sample && sample->knocked) v->z += sample->drag*.25f;
+    MtxPosition(v, out);
+    i_this->speed.x = out->x;
+    if (i_this->mBehaviorType >= wz::FIRE_BALL) {
+      i_this->speed.y = out->y;
+    }
+    f32 g = i_this->gravity;
+    f32 sy = i_this->speed.y + g;
+    if (sample && !sample->ball)
+      sy = first ? sample->fall.begin(i_this->speed.y, g) : sample->fall.advance(i_this->speed.y);
+    i_this->speed.z = out->z;
+    if (sy < -100.0f) {
+      sy = -100.0f;
+    }
+    i_this->speed.y = sy;
+  }
+  fopAcM_posMove(i_this, nullptr);
+  if (sample && sample->knocked) {
+    gabi::Local<cXyz> dir, vel;
+    dir->set(0.f, 0.f, i_this->speedF);
+    MtxPosition(dir, vel);
+    i_this->speed.x = vel->x;
+    i_this->speed.z = vel->z;
+  }
+  if (sample && !sample->ball) i_this->current.pos.y += sample->fall.correction();
+  i_this->eyePos.copy(i_this->current.pos);
+  if (i_this->mBehaviorType < wz::FIRE_BALL) {
+    BG_check(i_this);
+    if (i_this->mAction != wz::ACTION_DAMAGE &&
+        i_this->mAction != wz::ACTION_DEMO && i_this->mMode != 7) {
+      fuwafuwa_calc(i_this);
+    }
+    {
+      f32 y = i_this->current.pos.y + 190.0f;
+      f32 z = i_this->current.pos.z, x = i_this->current.pos.x;
+      i_this->attention_info.position.z = z;
+      i_this->attention_info.position.x = x;
+      i_this->attention_info.position.y = y;
+      f32 add = (f32)l_debug.mEyeHeight + 120.0f;
+      i_this->eyePos.y = i_this->eyePos.y + add;
+    }
+    wz_setCylinderCenter(&i_this->mBodyCyl.mCyl,
+                         &i_this->current.pos);           /* cM3dGCyl::SetC */
+    wz_setCylinderHeight(&i_this->mBodyCyl.mCyl, 170.0f); /* SetH */
+    wz_setCylinderRadius(&i_this->mBodyCyl.mCyl, 50.0f);  /* SetR */
+    if (!(sample && sample->element)) cCcS_Set_wz((&i_this->mBodyCyl));
+  } else {
+    u8 type = i_this->mBehaviorType;
+    if (type != 12 && type != 13 &&
+        !(hybridMini::paired() && (i_this->mMode == 104 ||
+          (i_this->mMode == 103 && (type != wz::FIRE_BALL || !wz::state(i_this)->mTimers[0]))))) {
+      BG_check(i_this);
+      wz_setSphereCenter(&i_this->mBallSph.mSph,
+                         &i_this->current.pos); /* cM3dGSph::SetC */
+      wz_setSphereRadius(&i_this->mBallSph.mSph,
+                         (f32)wz::state(i_this)->mBallRadius); /* SetR */
+      cCcS_Set_wz((&i_this->mBallSph));
+      if (!first) dCcMassS_Mng_Set_wz((&i_this->mBallSph), 1);
+    }
+  }
+}
+
+static bool wz_begin(wz_class* a, WzStep& s) {
+  if (a->mBehaviorType >= wz::FIRE_BALL) {
+    s.ball = true;
+    if (a->mAction == wz::ACTION_SUMMON) {
+      action_summon_dousa(a); // only the two animation clocks on this half
+    } else if (a->mAction == wz::ACTION_BALL) {
+      if (a->mMode == 100 || a->mMode == 101) {
+        // The original expires before travel. Leave any pending result
+        // intact for its ordered water/ground/expiry/At/Tg poll at close.
+        if (wz::state(a)->mTimers[2] == 1) return true;
+        action_tama_dousa(a);
+        if (a->mMode != 101) {
+          s.pauseAction = true;
+          s.terminal = a->mMode == 104;
+          if (s.terminal) return true;
+        }
+      } else if (a->mMode == 104) {
+        return true; // one burst/delete at close, no more active sphere
+      } else if (a->mMode == 103 && a->mBehaviorType == wz::FIRE_BALL) {
+        a->shape_angle.y = s16(a->shape_angle.y + 0x80);
+      }
+    }
+  } else {
+    if (a->mEnableSpawnSwitch != 0xFF && !dComIfGs_isSwitch(a->mEnableSpawnSwitch, l_stayRoom))
+      return false;
+    if (a->mAction == wz::ACTION_DEMO) return false;
+    auto& ctrl = wz::morf(a->mpMorf.v)->mFrameCtrl;
+    s.stopped = wz_morfStopped(a);
+    if (a->mAction == wz::ACTION_NORMAL && a->mMode == 5) {
+      const float dt = t60_set_dt(1.f);
+      s.fire = ctrl.checkPass(35.f);
+      s.aim = ctrl.mFrame < 38.f;
+      t60_set_dt(dt);
+    }
+    // Damage owns a new hit before a cast, warp, or last stun step can
+    // clear the cylinder. Pending mode 10 must first consume its hit kind.
+    if (a->health > 0 && !(a->mAction == wz::ACTION_DAMAGE && a->mMode == 10) &&
+        a->mBodyCyl.ChkTgHit() && body_atari_check(a)) {
+      s.pauseAction = s.newlyHit = true;
+      s.element = a->mFreezeDuration || a->mLightShrinkTimer;
+    } else if (a->mAction == wz::ACTION_NORMAL) {
+      if ((a->mMode < 4 || s.aim) && wz::state(a)->mWeaponKind != 1)
+        wz::state(a)->mTargetAngle = fopAcM_searchActorAngleY(a, dComIfGp_getPlayer(0));
+      if (a->mMode == 3) rod_size_set(a,0);
+      if (a->mMode == 6 || a->mMode == 7) {
+        s.vanish = true;
+        s.spin = s16(l_debug.mVanishAngleStep+0x700)/2;
+        if (a->mMode == 6) {
+          a->speedF = a->speed.y = 0.f;
+          a->current.angle.y = a->shape_angle.y;
+          a->mBodyCyl.mObjTg.mSPrm &= ~1u;
+        }
+        a->current.angle.y = s16(a->current.angle.y-s.spin);
+        a->shape_angle.y = a->current.angle.y;
+        wz::state(a)->mTargetAngle = a->current.angle.y;
+        rod_size_set(a,1);
+      }
+    } else if (a->mAction == wz::ACTION_DAMAGE) {
+      if (a->mMode == 10) {
+        action_itai(a,&s);
+        s.pauseAction = true;
+        if (a->mMode == 13) s.stun = wz::state(a)->mTimers[0];
+        s.lethalDemo = a->mIsMiniBoss && a->mMode == 40;
+      } else if ((a->mMode >= 11 && a->mMode <= 13) || a->mMode == 40 || a->mMode == 41) {
+        if (a->mMode == 40) {
+          // Death launch installs its animation once. The next phase,
+          // child cleanup, reward and deletion all belong to close.
+          a->current.angle.y = dComIfGp_getPlayer(0)->shape_angle.y;
+          wz::state(a)->mTargetAngle = a->current.angle.y;
+          a->shape_angle.y = fopAcM_searchActorAngleY(a,dComIfGp_getPlayer(0));
+          anm_init(a,5,5.f,0,1.f,-1);
+          a->speedF = 40.f;
+          a->mMode = 41;
+          s.stopped = false;
+        }
+        if (a->mMode == 41) rod_size_set(a,1);
+        if ((a->mMode == 12 || a->mMode == 41) && s.stopped) {
+          a->speedF = 0.f;
+        } else {
+          s.knocked = true;
+          s.drag = a->speedF > 2.f ? -2.f : -float(a->speedF);
+          a->speedF += s.drag * .5f;
+        }
+      }
+    }
+  }
+  s.animated = true;
+  wz_motion(a, &s, true);
+  draw_SUB(a);
+  return true;
+}
+
 /* 024E398C */
 static BOOL daWZ_Execute(wz_class *i_this) {
-  t60w::Guard<wz_class> t60g(i_this, wz_t60::ops()); /* true60: the whole frame on the tick30 step */
-  if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
+  if (!fork60::step()) return TRUE;
+  WzStep sample{};
+  const bool first = hybridMini::middle();
+  const bool paired = hybridMini::paired() && t60::dt() == .5f;
+  const bool frozen = i_this->mBehaviorType < wz::FIRE_BALL &&
+      (i_this->mFreezeDuration || i_this->mIceTimer || i_this->mLightShrinkTimer);
+  if (first && !frozen) {
+    if (wz_begin(i_this, sample)) hybridMini::pair(i_this, sample, true);
     return TRUE;
-  t60g.model = true;
+  }
+  const bool split = !first && hybridMini::pair(i_this, sample);
+  // The guard swaps Link's state and changes dt. Neither is appropriate
+  // to a direct physical pass. Stock and legacy retain the whole form.
+  auto guard = std::optional<t60w::Guard<wz_class>>{};
+  if (!paired) {
+    guard.emplace(i_this, wz_t60::ops());
+    if (guard->skip) return TRUE;
+    guard->model = true;
+  }
   if (i_this->mBehaviorType < wz::FIRE_BALL &&
       i_this->mEnableSpawnSwitch != 0xFF &&
       !dComIfGs_isSwitch(i_this->mEnableSpawnSwitch, l_stayRoom)) {
     return TRUE;
   }
-  if ((s16)l_debug.mHoldPartner == 0 &&
+  if ((s16)l_debug.mHoldPartner == 0 && !first &&
       (u8)wz::state(i_this)->mHasSummonedPartner != 0) {
     if (fopAcM_SearchByID(i_this->mParentId) == nullptr) {
       wz::state(i_this)->mHasActiveSummon = 0;
@@ -3049,8 +3278,10 @@ static BOOL daWZ_Execute(wz_class *i_this) {
       type = i_this->mBehaviorType;
     }
     if (type < 10) {
-      fopAcM_setGbaName_wz(i_this, 0x3C, 0x11, 0x2F);
-      if (enemy_ice_wz(i_this->_A40)) {
+      if (!first) fopAcM_setGbaName_wz(i_this, 0x3C, 0x11, 0x2F);
+      // A newly accepted request starts on the next pair. Once active,
+      // enemy_ice owns both physical passes, including its own cylinder.
+      if (!sample.element && enemy_ice_wz(i_this->_A40)) {
         /* frozen: the models only follow the ice matrix */
         u32 model = morf_model(i_this->mpMorf.v);
         f32 m[12];
@@ -3076,12 +3307,20 @@ static BOOL daWZ_Execute(wz_class *i_this) {
           }
           McaMorf_calc(gabi::at<mDoExt_McaMorf_c>(i_this->mpMorf2.v));
         }
-        enemy_fire_remove(i_this->mEnemyFire);
+        if (!first) enemy_fire_remove(i_this->mEnemyFire);
         rod_size_set(i_this, 1);
-        BG_check(i_this);
+        // Shared ice already stopped at impact. A second correction here
+        // would move the pending drop away from its checked position.
+        if (!paired || (i_this->mIceTimer >= 0 && i_this->health != -128))
+          BG_check(i_this);
         return TRUE;
       }
     }
+  }
+  if (first) {
+    // The ice helper may relinquish ownership on this sample.
+    if (wz_begin(i_this,sample)) hybridMini::pair(i_this,sample,true);
+    return TRUE;
   }
   for (int i = 0; i < 5; i++) {
     s16 t = wz::state(i_this)->mTimers[i];
@@ -3090,16 +3329,36 @@ static BOOL daWZ_Execute(wz_class *i_this) {
     }
   }
 
-  switch (i_this->mAction) {
+  if (split && sample.stun) wz::state(i_this)->mTimers[0] = sample.stun;
+  if (sample.lethalDemo) {
+    i_this->mAction = wz::ACTION_DEMO;
+    i_this->mMode = 0x46;
+  }
+  // A repeat against the same locked reaction cannot replace the
+  // pending mode-10 hit kind. Observe it before re-registering the body.
+  if (split && sample.newlyHit && !sample.element)
+    (void)i_this->mBodyCyl.ChkTgHit();
+  if (split && !sample.ball && !sample.element && !sample.newlyHit &&
+      i_this->health > 0 && i_this->mAction != wz::ACTION_DEMO) {
+    if (body_atari_check(i_this)) {
+      sample.pauseAction = true;
+      sample.element = i_this->mFreezeDuration || i_this->mLightShrinkTimer;
+      sample.knocked = false;
+    }
+  }
+  if (!split || !sample.pauseAction) switch (i_this->mAction) {
   case 0:
-    action_dousa(i_this);
+    action_dousa(i_this, split ? &sample : nullptr);
     break;
   case 1:
-    action_itai(i_this);
+    action_itai(i_this, split ? &sample : nullptr);
     break;
-  case 3:
+  case 3: {
+    const float oldDt = t60_set_dt(1.f);
     action_demo(i_this);
+    t60_set_dt(oldDt);
     break;
+  }
   case 100:
     action_tama_dousa(i_this);
     break;
@@ -3110,72 +3369,12 @@ static BOOL daWZ_Execute(wz_class *i_this) {
     break;
   }
 
-  if (i_this->mBehaviorType < wz::FIRE_BALL) {
-    if (i_this->mAction != wz::ACTION_DAMAGE &&
-        i_this->mAction != wz::ACTION_DEMO) {
-      cLib_addCalcAngleS2(&i_this->current.angle.y,
-                          (s16)wz::state(i_this)->mTargetAngle, 1, 0x500);
-      cLib_addCalcAngleS2(&i_this->shape_angle.y, i_this->current.angle.y, 1,
-                          0x500);
-    }
-    wz_morfPlay(i_this);
-  }
-  {
-    Mtx34 *m = calc_mtx();
-    mDoMtx_YrotS(m, i_this->current.angle.y);
-    mDoMtx_XrotM(calc_mtx(), i_this->current.angle.x);
-    gabi::Local<cXyz> v;
-    gabi::Local<cXyz> out;
-    v->x = 0.0f;
-    v->y = 0.0f;
-    v->z = i_this->speedF;
-    MtxPosition(v, out);
-    i_this->speed.x = out->x;
-    if (i_this->mBehaviorType >= wz::FIRE_BALL) {
-      i_this->speed.y = out->y;
-    }
-    f32 g = i_this->gravity;
-    f32 sy = i_this->speed.y + g;
-    i_this->speed.z = out->z;
-    if (sy < -100.0f) {
-      sy = -100.0f;
-    }
-    i_this->speed.y = sy;
-  }
-  fopAcM_posMove(i_this, nullptr);
-  i_this->eyePos.copy(i_this->current.pos);
-  if (i_this->mBehaviorType < wz::FIRE_BALL) {
-    BG_check(i_this);
-    if (i_this->mAction != wz::ACTION_DAMAGE &&
-        i_this->mAction != wz::ACTION_DEMO && i_this->mMode != 7) {
-      fuwafuwa_calc(i_this);
-    }
-    {
-      f32 y = i_this->current.pos.y + 190.0f;
-      f32 z = i_this->current.pos.z, x = i_this->current.pos.x;
-      i_this->attention_info.position.z = z;
-      i_this->attention_info.position.x = x;
-      i_this->attention_info.position.y = y;
-      f32 add = (f32)l_debug.mEyeHeight + 120.0f;
-      i_this->eyePos.y = i_this->eyePos.y + add;
-    }
-    wz_setCylinderCenter(&i_this->mBodyCyl.mCyl,
-                         &i_this->current.pos);           /* cM3dGCyl::SetC */
-    wz_setCylinderHeight(&i_this->mBodyCyl.mCyl, 170.0f); /* SetH */
-    wz_setCylinderRadius(&i_this->mBodyCyl.mCyl, 50.0f);  /* SetR */
-    cCcS_Set_wz((&i_this->mBodyCyl));
-  } else {
-    u8 type = i_this->mBehaviorType;
-    if (type != 12 && type != 13) {
-      BG_check(i_this);
-      wz_setSphereCenter(&i_this->mBallSph.mSph,
-                         &i_this->current.pos); /* cM3dGSph::SetC */
-      wz_setSphereRadius(&i_this->mBallSph.mSph,
-                         (f32)wz::state(i_this)->mBallRadius); /* SetR */
-      cCcS_Set_wz((&i_this->mBallSph));
-      dCcMassS_Mng_Set_wz((&i_this->mBallSph), 1);
-    }
-  }
+  if (sample.terminal || (paired && i_this->mAction == wz::ACTION_BALL &&
+      i_this->mMode == 104)) return TRUE;
+  const bool moved = split && sample.animated;
+  const float dt = paired && !moved ? t60_set_dt(1.f) : t60::dt();
+  wz_motion(i_this, moved ? &sample : nullptr, false);
+  if (paired && !moved) t60_set_dt(dt);
   draw_SUB(i_this);
   cpy_u32(gabi::ea(&wz::state(i_this)->mParticlePos.x),
           gabi::ea(&i_this->current.pos.x));

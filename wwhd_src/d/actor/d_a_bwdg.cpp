@@ -4,6 +4,7 @@
 #include "gc_api/gc_api.h"
 #include "d/actor/d_a_bwdg.h"
 #include "d/fork_hybrid.h"
+#include "d/actor/fork_surface_rate.h"
 #include "d/actor/d_a_bwd.h"
 #include "d/actor/d_a_bwdg_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule), the draw's light state */
 
@@ -174,7 +175,14 @@ static BOOL daBwdg_Draw(bwdg_class* i_this) {
 
 /* 02103FA4 */
 static void wave_cont(bwdg_class* i_this, u8 r4) {
+#if defined(GABI_GAME_BUILD) && GABI_T60
+    const bool midpoint = !r4 && fork60::mode() == 1 && t60::steps() == 2 &&
+                          t60::dt() == .5f && !t60::tick30();
+#else
+    constexpr bool midpoint = false;
+#endif
     cXyz* posVtx = i_this->getPos();
+    s16 phase = i_this->mWavePhase;
     f32 cx, cz;
     f32 f31, f30, f29, f28, f27;
     if (r4 != 0) {
@@ -189,7 +197,11 @@ static void wave_cont(bwdg_class* i_this, u8 r4) {
         f30 = 0.5f;
         f31 = 0.0f;
         bwd_class* waveBoss = boss;
-        i_this->mWavePhase = (s16)(i_this->mWavePhase + waveBoss->mWaveSpeed);
+        // FORK: sample the signed increment before wrapping. The close owns
+        // the odd unit and uses the boss command live at its original turn.
+        phase = (s16)(phase + (midpoint ? waveBoss->mWaveSpeed / 2 : waveBoss->mWaveSpeed));
+        if (!midpoint)
+            i_this->mWavePhase = phase;
         waveBoss = boss;
         f27 = waveBoss->mSandBaseY;
         cx = waveBoss->mSandDentCenter.x;
@@ -214,9 +226,15 @@ static void wave_cont(bwdg_class* i_this, u8 r4) {
         }
         s16 a = (s16)gabi::ftoi(f0 * 200.0f);
         f32 step = gabi::fmadds(f3, 0.3f, f31) * f29;
-        f32 f2 = cM_ssin(i_this->mWavePhase + a);
+        f32 f2 = cM_ssin(phase + a);
+        // cLib_addCalc2 scales both damping and cap at dt=.5. Only the
+        // vertex is live at half time. Keep the full-step filter seed so
+        // crossing a clamp or changing the command cannot compound it.
+        f32 seed = i_this->mWaveHeight[i];
         cLib_addCalc2(&i_this->mWaveHeight[i], gabi::fmadds(f4 * f4, f28, f2 * f3), f30, step);
         posVtx->y = i_this->mWaveHeight[i] + f27;
+        if (midpoint)
+            i_this->mWaveHeight[i] = seed;
     }
 
     /* HD: the rotated normal is a function-local static, (0, 1, 0) rotated by -0x4A38 about X */
@@ -252,17 +270,60 @@ static void* boss_a_d_sub(void* param_1, void* param_2) {
     return nullptr;
 }
 
+// FORK: the native boss pointer is a TU global. Resolve a live BWD
+// before touching it and pin the owner to this floor's lifetime. In
+// particular a new fight can reuse both guest addresses.
+static bool bwdgOwner(bwdg_class* floor) {
+    static u32 floorId, actorId;
+    static bool bound;
+    bwd_class* live = static_cast<bwd_class*>(bwdgSearchActors(boss_a_d_sub, floor));
+    if (!live || live->mInitState != 2 || (boss != nullptr && live != boss))
+        return false;
+    // daBwdg_Create clears boss, even if a restarted scene reuses IDs.
+    if (boss != nullptr && bound && floorId == floor->mBsPcId && actorId != live->mBsPcId)
+        return false;
+    floorId = floor->mBsPcId;
+    actorId = live->mBsPcId;
+    bound = true;
+    boss = live;
+    return true;
+}
+
+// FORK: only the registered, unlocked dBgWHf with its own live and
+// previous vertex tables supports triangle-relative rider correction.
+static bool bwdgPhysical(bwdg_class* floor) {
+    if (!boss || boss->mDemoMode)
+        return false;
+    switch ((s16)boss->mAction) {
+    case 1: case 2: case 3: case 5: case 10: break; // wait, reset, pulled, bite, flight
+    default: return false;
+    }
+    const u32 mesh = gabi::ea(floor->mpBgW.get());
+    return mesh && gabi::load<u32>(mesh) < 256 &&
+           gabi::load<u32>(mesh + 4) == 0x10044560 &&
+           (gabi::load<u8>(mesh + 0x6C) & 0x83) == 3 &&
+           !(gabi::load<u32>(mesh + 0xBC) & 1) &&
+           gabi::load<u32>(mesh + 0x90) == gabi::ea(floor->getPos()) &&
+           gabi::load<u32>(mesh + 0xC0) && gabi::load<u32>(mesh + 0xC0) != gabi::ea(floor->getPos());
+}
+
 /* 021043EC */
 static BOOL daBwdg_Execute(bwdg_class* i_this) {
-    // FORK: this is Molgera's deforming sand. Keep its phase, dent,
-    // previous vertices and MoveHf on the boss's whole-frame schedule.
     if (!fork60::step())
         return TRUE;
-    /* true60: the whole frame on the tick30 step (the whole-frame form rule; end at the return; no model of its own: the
-     * sand is a packet drawn from the background's vertices) */
+    const bool pair = fork60::mode() == 1 && t60::steps() == 2 && t60::dt() == .5f;
     t60w::Guard<bwdg_class> t60g(i_this, bwdg_t60::ops());
-    if (t60g.skip) /* a step before the tick30 step: no logic */
-        return TRUE;
+    if (fork60::mode() == 1) {
+        fork60::surface_rate::publish(gabi::ea(i_this), false);
+        // Creation uses a fixed 600-unit base. Let the first close establish
+        // the live boss base before admitting riders to the new field.
+        if (t60g.skip && boss == nullptr)
+            return TRUE;
+        if (!bwdgOwner(i_this))
+            return TRUE;
+    }
+    if (t60g.skip && (!pair || !bwdgPhysical(i_this)))
+        return TRUE; // no midpoint during creation, scripted placement or teardown
     cXyz* posVtx = i_this->getPos();
     if (boss == nullptr) {
         void* b = bwdgSearchActors(boss_a_d_sub, i_this);
@@ -271,11 +332,14 @@ static BOOL daBwdg_Execute(bwdg_class* i_this) {
             return TRUE;
         }
     }
-    i_this->mFrameCounter = (s16)(i_this->mFrameCounter + 1);
+    if (!t60g.skip)
+        i_this->mFrameCounter = (s16)(i_this->mFrameCounter + 1);
     dBgWSv_CopyBackVtx(i_this->mpBgW);
     wave_cont(i_this, 0);
     dBgWSv_SetVtx(i_this->mpBgW, posVtx);
     dBgWHf_MoveHf(i_this->mpBgW);
+    if (pair && bwdgPhysical(i_this))
+        fork60::surface_rate::publish(gabi::ea(i_this), true);
     return TRUE;
 }
 
@@ -284,6 +348,7 @@ static BOOL daBwdg_IsDelete(bwdg_class* i_this) { return TRUE; }
 
 /* 021044A0 */
 static BOOL daBwdg_Delete(bwdg_class* i_this) {
+    fork60::surface_rate::publish(gabi::ea(i_this), false);
     dComIfG_resDelete(&i_this->mPhase, "Bwdg");
     if (i_this->heap) {
         cBgS_Release(dComIfG_Bgsp(), i_this->mpBgW);

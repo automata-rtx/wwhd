@@ -15,6 +15,8 @@
 #pragma once
 #include "true60.h"
 #include "d/d_event_readable.h"
+#include "d/fork_hybrid.h"
+#include "d/actor/d_a_tag_event.h"
 
 #if GABI_T60
 namespace t60evo {
@@ -23,6 +25,35 @@ struct Tag {
     bool set;
 };
 static Tag s_tag[8];
+
+// A successful order reserves a slot. Only checkStart can grant INDEMO,
+// normally on the next scene turn. Keep the identity with the slot, not
+// the step stamp (which is only for repeated requests within one frame).
+struct PendingTag {
+    u32 actor, process;
+};
+static PendingTag pending[8];
+
+static inline bool validDemo(s32 slot, const EventOrder* entry) {
+    if (slot < 0 || slot >= 8) return false;
+    const PendingTag request = pending[slot];
+    if (!request.actor || request.actor != entry->mActor1) return true;
+    auto* actor = fopAcM_SearchByID(request.process);
+    if (!actor || gabi::ea(actor) != request.actor || actor->mProfName != 0x199 ||
+        actor->mBsPcId != request.process) return false;
+    auto* tag = static_cast<daTag_Event_c*>(actor);
+    if (s16(tag->mEventIdx) != s16(entry->mEventId)) return false;
+    if (tag->mAction == daTag_Event_c::ACTION_SPE_READY) return true;
+    if (tag->mAction != daTag_Event_c::ACTION_READY &&
+        tag->mAction != daTag_Event_c::ACTION_MJ_READY) return false;
+    // getSwbit is the second byte. The third byte gates arrival only.
+    const u8 bit = u8(u32(tag->mParameters) >> 8);
+    if (bit != 255 && dComIfGs_isSwitch(bit, tag->current.roomNo)) {
+        tag->mAction = daTag_Event_c::ACTION_WAIT;
+        return false;
+    }
+    return true;
+}
 
 static inline u32 frameTag() { return *gabi::at<be<u32>>(0x101FF558); }
 
@@ -33,8 +64,11 @@ static inline bool repeat(u32 i_this, s32 cnt, u32 eventType, u32 priority, u32 
     if (t60::dt() == 1.0f)
         return false;
     if (t60::first_step()) {
-        for (Tag& t : s_tag)
-            t.set = false;
+        // Every queued slot gets its own stamp. A second midpoint order
+        // must not erase the first one's stamp before closing retries.
+        if (!fork60::enabled() || !cnt)
+            for (Tag& t : s_tag)
+                t.set = false;
         return false;
     }
     const u32 frame = frameTag(), step = t60_step_counter();
@@ -53,9 +87,16 @@ static inline bool repeat(u32 i_this, s32 cnt, u32 eventType, u32 priority, u32 
 }
 
 /* order() queued slot `cnt` on this step */
-static inline void queued(s32 cnt) {
+static inline void queued(s32 cnt, const EventOrder* entry) {
     if (cnt < 0 || cnt >= 8)
         return;
+    pending[cnt] = {};
+    if (fork60::mode() == 1 && t60::steps() == 2 && entry->mEventType == dEvtType_OTHER_e &&
+        entry->mActor1 && entry->mFlag == 1 && entry->mHindFlag == 0xffff) {
+        auto* actor = gabi::at<fopAc_ac_c>(entry->mActor1);
+        if (actor->mProfName == 0x199)
+            pending[cnt] = {u32(entry->mActor1), u32(actor->mBsPcId)};
+    }
     if (t60::dt() == 1.0f)
         s_tag[cnt].set = false; /* an unconverted / N = 1 order in the slot: nothing to repeat */
     else
@@ -63,8 +104,10 @@ static inline void queued(s32 cnt) {
 }
 } // namespace t60evo
 #define T60EVO_REPEAT(i_this, cnt, a, b, c, d, e, f, g, h) t60evo::repeat(i_this, cnt, a, b, c, d, e, f, g, h)
-#define T60EVO_QUEUED(cnt) t60evo::queued(cnt)
+#define T60EVO_QUEUED(cnt, entry) t60evo::queued(cnt, entry)
+#define T60EVO_VALID(slot, entry) t60evo::validDemo(slot, entry)
 #else
 #define T60EVO_REPEAT(i_this, cnt, a, b, c, d, e, f, g, h) false
-#define T60EVO_QUEUED(cnt) ((void)0)
+#define T60EVO_QUEUED(cnt, entry) ((void)0)
+#define T60EVO_VALID(slot, entry) ((void)(slot), true)
 #endif

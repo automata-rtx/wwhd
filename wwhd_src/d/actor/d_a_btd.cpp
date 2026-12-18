@@ -5,6 +5,7 @@
  */
 #include "d/actor/d_a_btd.h"
 #include "d/actor/d_a_btd_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule), the draw's light state */
+#include "d/actor/d_a_bmd_btd_hybrid.h"
 #include "gabi.h"
 
 namespace {
@@ -891,6 +892,18 @@ void btdActionBurst(btd_class *i_this, u32 morf) {
             btdActionParticleMatrix(morf, emitter, (u32)hahen_effindex[(4 * i) / 4] * 0x30);
     }
 }
+// FORK: the reaction may already have played a half step. Advance
+// state 20 only in the native dispatch, without restarting its blend.
+static fork60::forest::Pair rockAnimation{};
+static void rockPose(btd_class* a, bool half) {
+    if (half) {
+        rockAnimation.begin(a->mBsPcId);
+    } else if (fork60::mode() == 1 && t60::steps() == 2 &&
+               rockAnimation.finish(a->mBsPcId)) {
+        return;
+    }
+    btdActionAnimation(a, 0x2A, 3.0f, 0);
+}
 void btdActionDamage(btd_class *i_this) {
     const u32 p = gabi::ea(i_this);
     play();
@@ -943,7 +956,7 @@ void btdActionDamage(btd_class *i_this) {
         }
         break;
     case 20:
-        btdActionAnimation(btdActor(p), 0x2A, 3.0f, 0);
+        rockPose(btdActor(p), false);
         i_this->mWaveRadius = (f32)(0.0f);
         btdActionIncrement(btdActor(p));
         break;
@@ -1262,19 +1275,35 @@ void btdExecCameraStep(btd_class *i_this, be<f32> &value, f32 target, f32 multip
     f32 blend = (f32)i_this->mDemoCamSpeed;
     btdExecCalc(gabi::ea(&value), target, rate, gabi::fmuls_ppc(multiplier, blend));
 }
+struct DebrisStep : fork60::forest::Pair {
+    fork60::forest::Flight flight;
+};
+static DebrisStep debrisSteps[35];
+
 void btdExecDebrisMove(btd_class *i_this) {
+    const bool half = fork60::forest::middle();
     for (u32 i = 0; i < 35; ++i) {
         u32 piece = gabi::ea(&i_this->hahen[i]);
         if (!(u8)btdDebris(piece)->mActive)
             continue;
-        PSVECAdd(btdVector(piece + 8), btdVector(piece + 0x14), btdVector(piece + 8));
+        auto& step = debrisSteps[i];
+        auto* pieceData = btdDebris(piece);
+        const bool close = !half && fork60::mode() == 1 && step.finish(i_this->mBsPcId);
+        if (half) {
+            step.begin(i_this->mBsPcId);
+            step.flight.advance(pieceData->mPos, pieceData->mSpeed, -3.f, false);
+        } else if (close) {
+            step.flight.finish(pieceData->mPos, pieceData->mSpeed, -3.f, false);
+        } else {
+            PSVECAdd(btdVector(piece + 8), btdVector(piece + 0x14), btdVector(piece + 8));
+        }
         f32 x = (f32)btdDebris(piece)->mPos.x;
         s16 ax = (s16)btdDebris(piece)->mAngleX, ay = (s16)btdDebris(piece)->mAngleY;
         f32 y = (f32)btdDebris(piece)->mPos.y, vy = (f32)btdDebris(piece)->mSpeed.y,
             z = (f32)btdDebris(piece)->mPos.z;
-        (btdDebris(piece)->mAngleX = (s16)((s16)(ax + 0x900)));
-        (btdDebris(piece)->mAngleY = (s16)((s16)(ay + 0x600)));
-        (btdDebris(piece)->mSpeed.y = (f32)(gabi::fsubs_ppc(vy, 3.0f)));
+        (btdDebris(piece)->mAngleX = (s16)((s16)(ax + (half || close ? 0x480 : 0x900))));
+        (btdDebris(piece)->mAngleY = (s16)((s16)(ay + (half || close ? 0x300 : 0x600))));
+        if (!half && !close) (btdDebris(piece)->mSpeed.y = (f32)(gabi::fsubs_ppc(vy, 3.0f)));
         MtxTrans(x, y, z, 0);
         ay = (s16)btdDebris(piece)->mAngleY;
         btdGuest_mDoMtx_YrotM(btdExecMatrix(), ay);
@@ -1282,7 +1311,7 @@ void btdExecDebrisMove(btd_class *i_this) {
         btdGuest_mDoMtx_XrotM(btdExecMatrix(), ax);
         u32 matrix = btdExecMatrix(), model = (u32)btdDebris(piece)->model.v;
         btdExecModelMatrix(model, matrix);
-        if ((f32)btdDebris(piece)->mPos.y < -100.0f)
+        if (!half && (f32)btdDebris(piece)->mPos.y < -100.0f)
             (btdDebris(piece)->mActive = (u8)(0));
     }
 }
@@ -1291,8 +1320,16 @@ void btdExecSimple(u32 position, u32 effect) {
     btdGuest_dPa_control_c_setSimple(control, effect, position, 255, gabi::ea(&l_effectColor),
                                      gabi::ea(&l_effectColor), 0);
 }
+struct SprayStep : fork60::forest::Pair {
+    fork60::forest::Flight flight;
+    bool tracking;
+};
+static SprayStep spraySteps[50];
+
 /* inlined into move, end, daBtd_Execute */
 void btdExecSplashMove(btd_class *i_this) {
+    const bool half = fork60::forest::middle();
+    const bool split = fork60::mode() == 1 && t60::steps() == 2;
     const u32 actor = gabi::ea(i_this);
     u32 player = (u32)btdPlay()->mPlayerInfo[0].mpPlayer.v;
 
@@ -1304,17 +1341,43 @@ void btdExecSplashMove(btd_class *i_this) {
         if (status == 0)
             continue;
         if (status > 2) {
+            if (half) continue;
             s8 next = (s8)(status + 1);
             (btdSplash(splash)->mState = (s8)(next == 30 ? 0 : next));
             continue;
         }
         bool track = i == 0 && (u8)l_HIO.mSplashFollow != 0;
-        bool updateCollision;
-        if (track) {
-            btdExecCalc(splash + 4, (f32)btdPlayer(player)->current.pos.x, 1.0f, 30.0f);
+        auto& step = spraySteps[i];
+        auto* drop = btdSplash(splash);
+        // A previous accepted sweep terminates here, before the sphere
+        // can move past the victim or be assigned to a fresh splash.
+        bool hit = split && status == 2 && btdGuest_dCcD_GObjInf_ChkAtHit(sphere);
+        bool updateCollision = false;
+        const bool remaining = split && !half && step.finish(i_this->mBsPcId);
+        if (hit) {
+            step.valid = false;
+        } else if (half) {
+            step.begin(i_this->mBsPcId);
+            step.tracking = track;
+            if (track) {
+                auto& goal = btdPlayer(player)->current.pos;
+                auto& pos = drop->mPos;
+                pos.x = fork60::forest::ease(pos.x, goal.x, 1.f, 30.f);
+                pos.y = fork60::forest::ease(pos.y, goal.y + 70.f, 1.f, 30.f);
+                pos.z = fork60::forest::ease(pos.z, goal.z, 1.f, 30.f);
+                drop->mSpeed.y = -10.f;
+            } else {
+                step.flight.advance(drop->mPos, drop->mSpeed, -float(l_HIO.mSplashGravity), true);
+            }
+            updateCollision = drop->mSpeed.y < 0;
+        } else if (remaining && !step.tracking) {
+            step.flight.finish(drop->mPos, drop->mSpeed, -float(l_HIO.mSplashGravity), true);
+            updateCollision = drop->mSpeed.y < 0;
+        } else if (track) {
+            btdExecCalc(splash + 4, (f32)btdPlayer(player)->current.pos.x, 1.0f, remaining ? 15.f : 30.f);
             btdExecCalc(splash + 8, gabi::fadds_ppc((f32)btdPlayer(player)->current.pos.y, 70.0f),
-                        1.0f, 30.0f);
-            btdExecCalc(splash + 12, (f32)btdPlayer(player)->current.pos.z, 1.0f, 30.0f);
+                        1.0f, remaining ? 15.f : 30.f);
+            btdExecCalc(splash + 12, (f32)btdPlayer(player)->current.pos.z, 1.0f, remaining ? 15.f : 30.f);
             status = (s8)btdSplash(splash)->mState;
             (btdSplash(splash)->mSpeed.y = (f32)(-10.0f));
             updateCollision = true;
@@ -1326,25 +1389,27 @@ void btdExecSplashMove(btd_class *i_this) {
             if (updateCollision)
                 status = (s8)btdSplash(splash)->mState;
         }
-        bool grounded = false, hit = false;
+        bool grounded = split && updateCollision && drop->mPos.y < 0.f;
+        if (grounded) drop->mPos.y = 0.f;
         if (updateCollision) {
             if (status == 1) {
                 btdGuest_dCcD_Sph_StartCAt(sphere, splash + 4);
                 (btdSplash(splash)->mState = (s8)((u8)((u8)btdSplash(splash)->mState + 1)));
                 btdExecSetCollision(sphere);
-                grounded = (f32)btdSplash(splash)->mPos.y < 0.0f;
+                if (!split) grounded = (f32)btdSplash(splash)->mPos.y < 0.0f;
             } else {
                 btdGuest_dCcD_Sph_MoveCAt(sphere, splash + 4);
                 btdExecSetCollision(sphere);
-                grounded = (f32)btdSplash(splash)->mPos.y < 0.0f;
+                if (!split) grounded = (f32)btdSplash(splash)->mPos.y < 0.0f;
             }
         }
-        if (!grounded)
+        if (!grounded && !split)
             hit = btdGuest_dCcD_GObjInf_ChkAtHit(sphere) != 0;
         if (!grounded && !hit) {
-            btdExecSimple(splash + 4, 0x8063);
+            if (!half) btdExecSimple(splash + 4, 0x8063);
             continue;
         }
+        step.valid = false;
         if (grounded)
             (btdSplash(splash)->mPos.y = (f32)(0.0f));
         btdGuest_cXyz_op_sub(gabi::ea(&btdPlayer(player)->current.pos), &difference, splash + 4);
@@ -2313,11 +2378,44 @@ void kubi_calc(btd_class *i_this) {
     for (u8 i : storeOrder)
         (btdModel(model)->mBaseTransformMtx.m[i / 4][i % 4] = (f32)(values[i]));
     morf = (u32)i_this->mpDeadHeadMorf.v;
+    if (fork60::forest::middle()) {
+        fork60::forest::calc(btdMorph(morf));
+        return;
+    }
     btdMorph(morf)->calc();
     u32 btk = (u32)i_this->mpDeadHeadBtkAnm.v;
     btdBaseAnimation(btk)->play();
     u32 brk = (u32)i_this->mpDeadHeadBrkAnm.v;
     btdBaseAnimation(brk)->play();
+}
+
+static void headSteer(btd_class* i_this) {
+    cXyz difference;
+    cXyz vector;
+
+    i_this->mMagmaRiseCenter = (u8)(0);
+    btdGuest_cXyz_op_sub(gabi::ea(&i_this->mDeadHeadTargetPos.x), &difference, gabi::ea(&i_this->mDeadHeadPos.x));
+    f32 z = difference.z, x = difference.x, y = difference.y;
+    vector.x = x;
+    vector.y = y;
+    vector.z = z;
+    f32 distance = btdGuest_sqrtf(gabi::fmadds(x, x, gabi::fmuls_ppc(z, z)));
+    f32 factor = gabi::fadds_ppc((f32)l_debugRegisters.floats[14], 3.5f);
+    vector.y = gabi::fmadds(distance, factor, (f32)vector.y);
+    s16 yaw = cM_atan2s((f32)vector.x, (f32)vector.z);
+    z = vector.z;
+    x = vector.x;
+    i_this->mDeadHeadAngle.y = (s16)(yaw);
+    distance = btdGuest_sqrtf(gabi::fmadds(x, x, gabi::fmuls_ppc(z, z)));
+    s32 pitch = btdGuest_cM_atan2sFullResult((f32)vector.y, distance);
+    s16 negativePitch = (s16)(0u - (u32)pitch);
+    yaw = (s16)i_this->mDeadHeadAngle.y;
+    btdGuest_mDoMtx_YrotS(btdEndMatrix(), yaw);
+    btdGuest_mDoMtx_XrotM(btdEndMatrix(), negativePitch);
+    vector.x = 0.0f;
+    vector.y = 0.0f;
+    vector.z = (f32)i_this->speedF;
+    MtxPosition(&vector, &i_this->mDeadHeadSpeed);
 }
 
 /* 020F52B8 */
@@ -2455,30 +2553,7 @@ void end(btd_class *i_this) {
 
         cXyz difference;
         cXyz vector;
-
-        i_this->mMagmaRiseCenter = (u8)(0);
-        btdGuest_cXyz_op_sub(gabi::ea(&i_this->mDeadHeadTargetPos.x), &difference, gabi::ea(&i_this->mDeadHeadPos.x));
-        f32 z = difference.z, x = difference.x, y = difference.y;
-        vector.x = x;
-        vector.y = y;
-        vector.z = z;
-        f32 distance = btdGuest_sqrtf(gabi::fmadds(x, x, gabi::fmuls_ppc(z, z)));
-        f32 factor = gabi::fadds_ppc((f32)l_debugRegisters.floats[14], 3.5f);
-        vector.y = gabi::fmadds(distance, factor, (f32)vector.y);
-        s16 yaw = cM_atan2s((f32)vector.x, (f32)vector.z);
-        z = vector.z;
-        x = vector.x;
-        i_this->mDeadHeadAngle.y = (s16)(yaw);
-        distance = btdGuest_sqrtf(gabi::fmadds(x, x, gabi::fmuls_ppc(z, z)));
-        s32 pitch = btdGuest_cM_atan2sFullResult((f32)vector.y, distance);
-        s16 negativePitch = (s16)(0u - (u32)pitch);
-        yaw = (s16)i_this->mDeadHeadAngle.y;
-        btdGuest_mDoMtx_YrotS(btdEndMatrix(), yaw);
-        btdGuest_mDoMtx_XrotM(btdEndMatrix(), negativePitch);
-        vector.x = 0.0f;
-        vector.y = 0.0f;
-        vector.z = (f32)i_this->speedF;
-        MtxPosition(&vector, &i_this->mDeadHeadSpeed);
+        headSteer(i_this);
         PSVECAdd(&i_this->mDeadHeadPos, &i_this->mDeadHeadSpeed, &i_this->mDeadHeadPos);
         // Native bge is !LT; only strict LT takes the update.
         if ((f32)i_this->mDeadHeadSpeed.y < 0.0f)
@@ -2487,7 +2562,7 @@ void end(btd_class *i_this) {
         btdGuest_cXyz_op_sub(gabi::ea(&i_this->mDeadHeadTargetPos.x), &difference, gabi::ea(&i_this->mDeadHeadPos.x));
         btdEndCopy3(gabi::ea(&vector), gabi::ea(&difference));
         f32 square = PSVECSquareMag(&vector);
-        distance = btdGuest_sqrtf(square);
+        f32 distance = btdGuest_sqrtf(square);
         f32 speed = (f32)i_this->speedF;
         if (distance < gabi::fadds_ppc(speed, speed))
             i_this->mGohmaState = (s16)(0x35);
@@ -2496,20 +2571,28 @@ void end(btd_class *i_this) {
     case 0x35: {
         f32 vx = (f32)i_this->mDeadHeadSpeed.x, targetX = (f32)i_this->mDeadHeadTargetPos.x;
         i_this->mMagmaRiseCenter = (u8)(0);
-        btdGuest_cLib_addCalc2(gabi::ea(&i_this->mDeadHeadPos.x), targetX, 1.0f, std::fabs(vx));
+        const bool bounced = fork60::mode() == 1 && t60::steps() == 2 &&
+            wwhd_t60_latch_pending(gabi::ea(&i_this->mDeadHeadPos), t60_step_counter() ^ i_this->mBsPcId);
+        if (!bounced)
+            btdGuest_cLib_addCalc2(gabi::ea(&i_this->mDeadHeadPos.x), targetX, 1.0f, std::fabs(vx));
         f32 vy = (f32)i_this->mDeadHeadSpeed.y, y = (f32)i_this->mDeadHeadPos.y;
-        y = gabi::fadds_ppc(y, vy);
-        i_this->mDeadHeadPos.y = (f32)(y);
-        f32 gravity = gabi::fadds_ppc((f32)l_debugRegisters.floats[3], 5.0f),
-            targetY = (f32)i_this->mDeadHeadTargetPos.y;
-        i_this->mDeadHeadSpeed.y = (f32)(gabi::fsubs_ppc(vy, gravity));
-        if (!(y > targetY)) {
-            vy = (f32)i_this->mDeadHeadSpeed.y;
-            i_this->mDeadHeadPos.y = (f32)(targetY);
-            if (vy < -50.0f) {
+        const float gravity = l_debugRegisters.floats[3] + 5.f;
+        const float targetY = i_this->mDeadHeadTargetPos.y;
+        if (bounced) {
+            i_this->mDeadHeadPos.y = fork60::forest::halfY(y, vy, -gravity, false);
+            i_this->mDeadHeadSpeed.y = vy - .5f * gravity;
+        } else {
+            y = gabi::fadds_ppc(y, vy);
+            i_this->mDeadHeadPos.y = y;
+            i_this->mDeadHeadSpeed.y = gabi::fsubs_ppc(vy, gravity);
+        }
+        if (bounced || !(y > targetY)) {
+            vy = i_this->mDeadHeadSpeed.y;
+            if (!bounced) i_this->mDeadHeadPos.y = targetY;
+            if (bounced || vy < -50.0f) {
                 f32 bounce = gabi::fadds_ppc((f32)l_debugRegisters.floats[4], -0.3f);
                 i_this->mDemoCamShake = (f32)(40.0f);
-                i_this->mDeadHeadSpeed.y = (f32)(gabi::fmuls_ppc(vy, bounce));
+                if (!bounced) i_this->mDeadHeadSpeed.y = (f32)(gabi::fmuls_ppc(vy, bounce));
 
                 cXyz axis;
                 btdEndShock(axis);
@@ -2537,7 +2620,7 @@ void end(btd_class *i_this) {
             }
         }
         f32 vz = (f32)i_this->mDeadHeadSpeed.z, targetZ = (f32)i_this->mDeadHeadTargetPos.z;
-        btdGuest_cLib_addCalc2(gabi::ea(&i_this->mDeadHeadPos.z), targetZ, 1.0f, std::fabs(vz));
+        if (!bounced) btdGuest_cLib_addCalc2(gabi::ea(&i_this->mDeadHeadPos.z), targetZ, 1.0f, std::fabs(vz));
         btdEndCopy3(gabi::ea(&i_this->eyePos), gabi::ea(&i_this->mDeadHeadPos.x));
         break;
     }
@@ -2608,11 +2691,16 @@ void end(btd_class *i_this) {
         btdEndFollowEmitter(i_this, emitter);
 }
 
+static bool takeRock(btd_class* a, bool half);
+
 /* 020F6004 */
 void move(btd_class *i_this) {
     u32 p = gabi::ea(i_this), player = (u32)btdPlay()->mPlayerInfo[0].mpPlayer.v;
     i_this->mAtMode = (u8)(0);
     i_this->attention_info.flags = (u32)(4);
+    // If BTD precedes DR2, the first possible read of the extra
+    // sample is here. Interrupt the old attack before it can emit.
+    const bool rockRead = fork60::mode() == 1 && t60::steps() == 2 && takeRock(i_this, false);
     switch (u16((s16)i_this->mAction)) {
     case ACT_WAIT:
         btdActionWait(i_this);
@@ -2653,7 +2741,7 @@ void move(btd_class *i_this) {
         i_this->attention_info.flags = (u32)(0);
         break;
     }
-    btdGuest_damage_check(p);
+    if (!rockRead) btdGuest_damage_check(p);
     btdActionTrack(i_this, player);
 }
 
@@ -2843,51 +2931,10 @@ void btd_kankyo(btd_class *i_this) {
     btdGuest_cLib_addCalc0(gabi::ea(&i_this->mLightRate), 1.0f, 0.025f);
 }
 
-/* 020F1494 */
-BOOL daBtd_Execute(btd_class *i_this) {
-    /* true60: the whole frame on the tick30 step (the whole-frame form rule; end at the return) */
-    t60w::Guard<btd_class> t60g(i_this, btd_t60::ops());
-    if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
-        return TRUE;
+// FORK: derive the physical gates from the running attack. The named
+// action routines still own animation changes, RNG and all frame events.
+static void gohmaBody(btd_class* i_this, bool half) {
     const u32 p = gabi::ea(i_this);
-    u32 player = (u32)btdPlay()->mPlayerInfo[0].mpPlayer.v;
-    u8 stage = gabi::load<u8>(gabi::ea(&btdPlay()->mCurStage.mName[0]));
-    s8 force = (s8)i_this->mForceBossCamera;
-    if (stage == 0x58)
-        i_this->mBlurRate = (u8)(50);
-    if (force) {
-        u32 camera = btdGuest_dCam_getBody();
-        btdGuest_dCamera_c_SetTypeForce_2(camera, gabi::guest_addr("Boss01"), 0);
-    }
-    u32 floor = (u32)i_this->floor.v;
-    f32 floorY = (f32)i_this->mMagmaFloorY;
-    i_this->mMagmaRiseCenter = (u8)(1);
-    btdMagmaFloor(floor)->position.y = floorY;
-    f32 rise = gabi::fadds_ppc((f32)l_debugRegisters.floats[15], 30.0f),
-        height = (f32)i_this->mWaveRadius;
-    height = gabi::fadds_ppc(height, rise);
-    i_this->mWaveRadius = (f32)(height);
-    f32 ceiling = gabi::fadds_ppc((f32)l_debugRegisters.floats[18], 2300.0f);
-    if (height > ceiling)
-        i_this->mWaveRadius = (f32)(ceiling);
-    u32 btk = btdGuest_getBtkNative(p), brk = btdGuest_getBrkNative(p);
-    if (!(u32)kui.v)
-        (kui.v = (u32)(btdGuest_fpcEx_Search(gabi::guest_fn((const void *)&k_a_d_sub), p)));
-    if (!(u32)dr2.v)
-        (dr2.v = (u32)(btdGuest_fpcEx_Search(gabi::guest_fn((const void *)&dr2_a_d_sub), p)));
-    s16 count = (s16)i_this->mFrameCounter;
-    i_this->attention_info.distances[2] = (u8)(4);
-    i_this->mFrameCounter = (s16)((s16)(count + 1));
-    be<s16> *timers[] = {&i_this->mTimers[0], &i_this->mTimers[1], &i_this->mBlinkTimer, &i_this->mStunTimer};
-    for (be<s16> *timer : timers) {
-        s16 remaining = *timer;
-        if (remaining)
-            *timer = (s16)(remaining - 1);
-    }
-    s16 actionTimer = (s16)i_this->mActionState;
-    if (actionTimer)
-        i_this->mActionState = (s16)((s16)(actionTimer - 1));
-    btdGuest_move(p);
     f32 scale = (f32)l_HIO.mScale;
     i_this->scale.z = (f32)(scale);
     i_this->scale.y = (f32)(scale);
@@ -2908,17 +2955,18 @@ BOOL daBtd_Execute(btd_class *i_this) {
     angle = (s16)i_this->current.angle.z;
     btdGuest_mDoMtx_ZrotM(stackMatrix, angle);
     btdExecModelMatrix(model, stackMatrix);
-    t60g.model = true;
-    if (!(u8)l_HIO.mNoAnmPlay)
-        btdMorph(morf)->play(&i_this->eyePos, 0, 0);
-    btdMorph(morf)->calc();
+    if (half) {
+        fork60::forest::pose(btdMorph(morf), &i_this->eyePos, !l_HIO.mNoAnmPlay);
+    } else {
+        if (!(u8)l_HIO.mNoAnmPlay)
+            btdMorph(morf)->play(&i_this->eyePos, 0, 0);
+        btdMorph(morf)->calc();
+    }
     u8 phase = (u8)i_this->mBattlePhase;
     f32 radiusScale = phase ? 0.6f : 1.0f;
 
     cXyz hidden;
     cXyz cylinderLocal;
-    cXyz difference;
-    cXyz vector;
 
     for (u32 i = 0; i < 19; ++i) {
         u32 sphere = gabi::ea(&i_this->mAtSphs[i]);
@@ -2995,6 +3043,270 @@ BOOL daBtd_Execute(btd_class *i_this) {
         btdExecSetCollision(cylinder);
     }
     i_this->mHandCylMode = (u8)(0);
+}
+
+static void gohmaEye(btd_class* i_this) {
+    if ((u8)i_this->mBattlePhase)
+        i_this->mEyeSph.mGObjTg.mSPrm = (u32)i_this->mEyeSph.mGObjTg.mSPrm & ~1u;
+    f32 radius = gabi::fadds_ppc((f32)l_debugRegisters.floats[5], 80.0f);
+    btdGuest_cM3dGSph_SetR(gabi::ea(&i_this->mEyeSph.mSph), radius);
+    btdGuest_cM3dGSph_SetC(gabi::ea(&i_this->mEyeSph.mSph), gabi::ea(&i_this->mEyeJointPos.x));
+    btdExecSetCollision(gabi::ea(&i_this->mEyeSph));
+}
+
+// The airborne head has its own velocity and landing. Handle the
+// physical rebound immediately, but let end() own shock, smoke and timer.
+struct HeadFlight : fork60::forest::Pair {
+    fork60::forest::Point pos, speed;
+    short ax, ay, az;
+    int state;
+    bool bounced;
+    void half(btd_class* a) {
+        using namespace fork60::forest;
+        state = a->mGohmaState;
+        if (!a->mDeadHeadOn || state < 0x34 || state > 0x36) return;
+        begin(a->mBsPcId);
+        auto& x = a->mDeadHeadPos;
+        auto& v = a->mDeadHeadSpeed;
+        auto& goal = a->mDeadHeadTargetPos;
+        auto& angle = a->mDeadHeadAngle;
+        pos.read(x);
+        speed.read(v);
+        ax=angle.x; ay=angle.y; az=angle.z;
+        bounced = false;
+        if (state == 0x34) {
+            headSteer(a);
+            x.x += .5f*v.x;
+            x.y += .5f*v.y;
+            x.z += .5f*v.z;
+        } else {
+            if (state == 0x35) {
+                x.x = ease(x.x, goal.x, 1.f, std::fabs(float(v.x)));
+                x.z = ease(x.z, goal.z, 1.f, std::fabs(float(v.z)));
+            }
+            const float g = -(l_debugRegisters.floats[3] + 5.f);
+            x.y = halfY(x.y, v.y, g, false);
+            v.y += .5f*g;
+            if (x.y <= goal.y) {
+                x.y = goal.y;
+                if (state == 0x36) v.y = 0.f;
+                else if (v.y < -50.f) {
+                    v.y *= l_debugRegisters.floats[4] - .3f;
+                    bounced = true;
+                }
+            }
+        }
+        if (state == 0x36) {
+            angle.x = turn(ax, 0x2000, 2, 0x200);
+            angle.z = turn(az, 0x2000, 2, 0x200);
+        } else {
+            angle.x += (l_debugRegisters.shorts[1]+1000)/2;
+            angle.z += (l_debugRegisters.shorts[2]+1500)/2;
+        }
+        a->eyePos.copy(x);
+        btdGuest_kubi_calc(gabi::ea(a));
+    }
+    void close(btd_class* a) {
+        if (!finish(a->mBsPcId) || state != a->mGohmaState) return;
+        a->mDeadHeadAngle.x=ax; a->mDeadHeadAngle.y=ay; a->mDeadHeadAngle.z=az;
+        if (bounced) {
+            wwhd_t60_latch_set(gabi::ea(&a->mDeadHeadPos), t60_step_counter() ^ owner);
+        } else {
+            pos.write(a->mDeadHeadPos);
+            speed.write(a->mDeadHeadSpeed);
+        }
+    }
+};
+static HeadFlight headFlight{};
+
+// A valid landing can be read before DR2 commits the ride, timer,
+// vibration and sound. Never write a pending bit into a retired boss.
+static bool takeRock(btd_class* a, bool half) {
+    using namespace fork60::forest::rock;
+    if (a->mRockHitState || a->mAction == ACT_END) return false;
+    const unsigned p = gabi::ea(a);
+    const unsigned stamp = fork60::hit_clock::stamp() - unsigned(!half);
+    if (!due(p, a->mBsPcId, stamp)) return false;
+    const unsigned live = btdGuest_fpcEx_Search(gabi::guest_fn((const void*)&dr2_a_d_sub), p);
+    if (!live || !matches(p, btdDragon(live))) return false;
+    a->mRockHitState = 1;
+    btdGuest_damage_check(p);
+    if (a->mRockHitState == 2)
+        wwhd_t60_latch_set(key(p)+6, stamp);
+    return true;
+}
+
+struct GohmaPose : fork60::forest::Pair {
+    short yaw, neck, head, pitch;
+    unsigned char mouth[sizeof(Mtx34)], previous[sizeof(Mtx34)];
+    unsigned morf;
+    bool fire;
+    fork60::forest::Protection eye;
+
+    static Mtx34* nozzle(unsigned m) {
+        const u32 block = btdModel(btdMorph(m)->mpModel.v)->mpMtxBuffer.v;
+        return btdMatrix(u32(btdMatrixBuffer(block)->mpAnmMtx) + 0xAE0);
+    }
+
+    void start(btd_class* a) {
+        const u32 p = gabi::ea(a);
+        const u32 player = btdPlay()->mPlayerInfo[0].mpPlayer.v;
+        const int action = a->mAction;
+        const int type = action == ACT_ATTACK ? int(a->mAttackType) : -1;
+        const int state = a->mGohmaState;
+        const int timer = a->mTimers[0];
+        const bool normal = type == ATTACK_FIRE && state == 4 && timer == 0;
+        const bool high = (type == ATTACK_HIGH_FIRE || type == ATTACK_SIDE_FIRE) &&
+                          state == 3 && timer == 0;
+        const u32 m = btdGuest_get_anm(p);
+        const bool follow = fire && owner == a->mBsPcId && m == morf &&
+                            fork60::hit_clock::stamp() - stamp == 2;
+        begin(a->mBsPcId);
+        yaw = a->current.angle.y;
+        neck = a->mNeckAngleY;
+        head = a->mHeadAngleY;
+        pitch = a->mNeckAngleX;
+        eye.count(owner, a->mActionState, true);
+        const int before = a->mActionState;
+        if (!takeRock(a, true)) btdGuest_damage_check(p);
+        // Also cover an ordinary closing contact already read after
+        // the previous action dispatch. The pose drives live joints.
+        if (a->mAction == ACT_DAMAGE && a->mGohmaState == 20 && a->mRockHitState == 2)
+            rockPose(a, true);
+        if (a->mActionState != before)
+            eye.start(owner, a->mActionState);
+
+        const bool live = a->mAction == action && a->mGohmaState == state;
+        a->mAtMode = 0;
+        a->mHandCylMode = 0;
+        if (live && state == 2) {
+            if (type == ATTACK_JAB) a->mAtMode = 1;
+            if (type == ATTACK_PUNCH || type == ATTACK_TURNING_PUNCH) a->mAtMode = 2;
+        }
+        if (live && type == ATTACK_FIRE) {
+            if (state == 5 || state == 6) a->mAtMode = 3;
+            if (state >= 2 || timer < 16) a->mHandCylMode = 1;
+        }
+        if (live && type == ATTACK_PUNCH && (state == 3 || state == 4))
+            a->mHandCylMode = u8(a->mAttackHand + 2);
+
+        // Fire reads the previous body calculation. Save its precise
+        // matrix before publishing the new joint pose. Never sweep a
+        // reset of the expanding radius back through the arena.
+        fire = live && (normal || high);
+        morf = m;
+        if (type >= ATTACK_FIRE && type <= ATTACK_SIDE_FIRE) {
+            memcpy(mouth, nozzle(m), sizeof mouth);
+            const float size = a->mFireSize;
+            if (fire && size > 0.f) {
+                if (follow) memcpy((void*)nozzle(m), previous, sizeof previous);
+                a->mFireSize = size - .05f;
+                btdActionFireCollision(a, m, normal);
+                a->mFireSize = size;
+                memcpy((void*)nozzle(m), mouth, sizeof mouth);
+            }
+        } else morf = 0;
+
+        if (!live) {
+            a->mLookMode = 0;
+            a->mTurnMaxStep = 0;
+        } else if (action == ACT_WAIT && (state == 1 || state == 11 || state == 21)) {
+            a->mLookMode = state == 11 ? 3 : 1;
+            a->mTurnMaxStep = 0x100;
+            if (state == 11) a->mTurnTargetAngleY = s16(btdPlayer(player)->shape_angle.y + 0x4000);
+        } else if (type == ATTACK_TURNING_PUNCH && state == 1) {
+            a->mTurnScale = s16(l_debugRegisters.shorts[0] + 15);
+            a->mTurnMaxStep = s16(l_debugRegisters.shorts[1] + 0xC00);
+        } else if (type >= ATTACK_FIRE && type <= ATTACK_SIDE_FIRE) {
+            a->mLookMode = type == ATTACK_FIRE ? 2 : type == ATTACK_SIDE_FIRE ? 1 : 3;
+            if (type == ATTACK_SIDE_FIRE) {
+                a->mTurnMaxStep = 0x200;
+                if (state == 3) {
+                    auto& target = btdPlayer(player)->eyePos;
+                    const float x = target.x-a->eyePos.x, z = target.z-a->eyePos.z;
+                    a->mNeckTargetAngleX = s16(-btdGuest_cM_atan2sFullResult(
+                        target.y-a->eyePos.y, btdGuest_sqrtf(gabi::fmadds(x,x,z*z))) - 2500);
+                }
+            }
+        }
+        btdActionTrack(a, player);
+        if (action == ACT_END) headFlight.half(a);
+        gohmaBody(a, true);
+        if (morf) memcpy(previous, nozzle(morf), sizeof previous);
+        gohmaEye(a);
+        btdExecDebrisMove(a);
+        btdExecSplashMove(a);
+    }
+    void resume(btd_class* a) {
+        if (!finish(a->mBsPcId)) return;
+        headFlight.close(a);
+        a->current.angle.y = yaw;
+        a->mNeckAngleY = neck;
+        a->mHeadAngleY = head;
+        a->mNeckAngleX = pitch;
+        if (morf && morf == btdGuest_get_anm(gabi::ea(a)))
+            memcpy((void*)nozzle(morf), mouth, sizeof mouth);
+    }
+};
+static GohmaPose gohmaPose{};
+
+/* 020F1494 */
+BOOL daBtd_Execute(btd_class *i_this) {
+    if (!fork60::step()) return TRUE;
+    if (fork60::forest::middle()) {
+        gohmaPose.start(i_this);
+        return TRUE;
+    }
+    auto decision = fork60::forest::Decision{};
+    if (decision.split) gohmaPose.resume(i_this);
+    /* true60: the whole frame on the tick30 step (the whole-frame form rule; end at the return) */
+    t60w::Guard<btd_class> t60g(i_this, btd_t60::ops());
+    if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
+        return TRUE;
+    const u32 p = gabi::ea(i_this);
+    u32 player = (u32)btdPlay()->mPlayerInfo[0].mpPlayer.v;
+    u8 stage = gabi::load<u8>(gabi::ea(&btdPlay()->mCurStage.mName[0]));
+    s8 force = (s8)i_this->mForceBossCamera;
+    if (stage == 0x58)
+        i_this->mBlurRate = (u8)(50);
+    if (force) {
+        u32 camera = btdGuest_dCam_getBody();
+        btdGuest_dCamera_c_SetTypeForce_2(camera, gabi::guest_addr("Boss01"), 0);
+    }
+    u32 floor = (u32)i_this->floor.v;
+    f32 floorY = (f32)i_this->mMagmaFloorY;
+    i_this->mMagmaRiseCenter = (u8)(1);
+    btdMagmaFloor(floor)->position.y = floorY;
+    f32 rise = gabi::fadds_ppc((f32)l_debugRegisters.floats[15], 30.0f),
+        height = (f32)i_this->mWaveRadius;
+    height = gabi::fadds_ppc(height, rise);
+    i_this->mWaveRadius = (f32)(height);
+    f32 ceiling = gabi::fadds_ppc((f32)l_debugRegisters.floats[18], 2300.0f);
+    if (height > ceiling)
+        i_this->mWaveRadius = (f32)(ceiling);
+    u32 btk = btdGuest_getBtkNative(p), brk = btdGuest_getBrkNative(p);
+    if (!(u32)kui.v)
+        (kui.v = (u32)(btdGuest_fpcEx_Search(gabi::guest_fn((const void *)&k_a_d_sub), p)));
+    if (!(u32)dr2.v)
+        (dr2.v = (u32)(btdGuest_fpcEx_Search(gabi::guest_fn((const void *)&dr2_a_d_sub), p)));
+    s16 count = (s16)i_this->mFrameCounter;
+    i_this->attention_info.distances[2] = (u8)(4);
+    i_this->mFrameCounter = (s16)((s16)(count + 1));
+    be<s16> *timers[] = {&i_this->mTimers[0], &i_this->mTimers[1], &i_this->mBlinkTimer, &i_this->mStunTimer};
+    for (be<s16> *timer : timers) {
+        s16 remaining = *timer;
+        if (remaining)
+            *timer = (s16)(remaining - 1);
+    }
+    s16 actionTimer = (s16)i_this->mActionState;
+    if (actionTimer && !(decision.split &&
+        gohmaPose.eye.count(i_this->mBsPcId, i_this->mActionState, false)))
+        i_this->mActionState = (s16)((s16)(actionTimer - 1));
+    btdGuest_move(p);
+    t60g.model = true;
+    gohmaBody(i_this, false);
+    cXyz difference;
+    cXyz vector;
     u32 item = btdGuest_fpcEx_Search(gabi::guest_fn((const void *)&wepon_s_sub), p);
     if (item && (f32)btdBaseActor(item)->speedF > 10.0f) {
         btdGuest_cXyz_op_sub(gabi::ea(&btdActor(item)->current.pos), &difference,
@@ -3023,12 +3335,7 @@ BOOL daBtd_Execute(btd_class *i_this) {
         i_this->mBlinkTimer = (s16)((s16)gabi::ftoi(gabi::fadds_ppc(random, 100.0f)));
         i_this->mEyeCloseTimer = (s16)(20);
     }
-    if ((u8)i_this->mBattlePhase)
-        i_this->mEyeSph.mGObjTg.mSPrm = (u32)i_this->mEyeSph.mGObjTg.mSPrm & ~1u;
-    f32 radius = gabi::fadds_ppc((f32)l_debugRegisters.floats[5], 80.0f);
-    btdGuest_cM3dGSph_SetR(gabi::ea(&i_this->mEyeSph.mSph), radius);
-    btdGuest_cM3dGSph_SetC(gabi::ea(&i_this->mEyeSph.mSph), gabi::ea(&i_this->mEyeJointPos.x));
-    btdExecSetCollision(gabi::ea(&i_this->mEyeSph));
+    gohmaEye(i_this);
     btdBaseAnimation(btk)->play();
     btdBaseAnimation(brk)->play();
     u32 light = btdGuest_getEnvironmentLight();

@@ -5,6 +5,7 @@
 #include "f_op/f_op_actor_readable.h"
 #include "true60.h"
 #include "d/d_s_play_t60.h"
+#include "d/fork_hit_clock.h"
 #include "f_op/f_op_actor_t60.h"
 #include "f_pc/f_pc_t60.h"
 #undef fopAc_IsActor
@@ -106,10 +107,14 @@ BOOL fopAc_Execute(fopAc_ac_c* actor) {
     BOOL ret = TRUE;
     checkPosition(actor, 0x2A4, 0x2A8);
     if (!(actor->actor_status & fopAcStts_NOPAUSE_e)) {
-        if (dMenu_flag())
+        if (dMenu_flag() || fopAc_t60_isPause()) {
+            fork60::hit_clock::noteActorPause(); // FORK: keep pending contacts alive across menu freezes.
+            // A frozen rider cannot renew its own support. Carry only its
+            // existing dependency until the next real ground check.
+            if (fork60::mode() == 1 && t60::tick30() && t60_held(actor->mBsPcId))
+                t60_hold30_request(actor->mBsPcId);
             return ret;
-        if (fopAc_t60_isPause())
-            return ret;
+        }
     }
     // true60: the event condition the event system set for this 30 Hz frame is consumed once, on the tick30
     // step (a converted actor's earlier steps keep it; the event-step rule, LESSONS 10)

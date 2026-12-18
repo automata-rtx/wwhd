@@ -2,6 +2,7 @@
  * Ported from tww to the WWHD layout; verified against cking.rpx. */
 #include "d/actor/d_a_dr.h"
 #include "d/actor/d_a_dr_t60.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule addendum) */
+#include "d/fork_hybrid.h"
 const gc_tu_data gc_tu = {
     .safeString = 0x1000E054,
     .headerStatics = {0x10463BF0, 0x101B4724, 0x10463C24},
@@ -48,6 +49,11 @@ static BOOL daDr_Draw(dr_class *i_this) {
     if (dr_t60::drawStep()) /* true60: the light state on the tick30 step's draw only (rule 14) */
         g_env_light.settingTevStruct(TEV_TYPE_ACTOR, &i_this->current.pos, &i_this->tevStr);
     g_env_light.setLightTevColorType(model, &i_this->tevStr);
+    // FORK: the midpoint execute marked only its own pass as a picture.
+    // A later display pass still has that execute time and the old skeleton.
+    // Keep it out of joint history or the next blend starts half a frame late.
+    if (!fork60::step() && t60::steps() == 2)
+        t60w_picture_step(gabi::ea(i_this));
     i_this->mpMorf->entryDL();
     dSnap_RegistFig(DSNAP_TYPE_DR, i_this, &i_this->eyePos, i_this->shape_angle.y, 1.0f, 1.0f, 1.0f);
     return TRUE;

@@ -496,9 +496,21 @@ static u32 enemy_ice(u32 ice) {
     /* true60: the light-shrink and freeze timers and the move delay count 30 Hz frames on the tick30 step
      * (the 30 Hz timer rule); the particles, sounds and the deletion they trigger fire on that counting step only (the one-emitter-per-event rule) */
     bool frame = t60::tick30();
+    // FORK: -1 and -2 already encode the two terminal impacts. Keep that
+    // result on the frozen actor until its next closing execute, even if a
+    // pause or actor gate skips the rest of this pair. No elapsed-time test.
+    const bool hybrid = fork60::mode() == 1;
+    const bool pending = hybrid && ei->mFreezeTimer < 0 &&
+                         (ei->mMode == 2 || ei->mMode == 3);
+    if (pending && ei->mStts.m_apid != ac->mBsPcId) {
+        // The old cylinder belonged to a different process in this slot.
+        ei->mFreezeTimer = 0;
+        ei->mMode = 0;
+        return 0;
+    }
     s8 light = static_cast<s8>(ei->mLightShrinkTimer);
     /* a light-shrink set on an in-between step starts with the next frame, as in the original */
-    if (light && !t60dr_pending(&ei->mLightShrinkTimer)) {
+    if (!pending && light && !t60dr_pending(&ei->mLightShrinkTimer)) {
         ice_pos_scale(ice, actor, pos, sc);
         if (frame)
             ei->mLightShrinkTimer = static_cast<s8>((s8)(light + 1));
@@ -554,7 +566,9 @@ static u32 enemy_ice(u32 ice) {
     }
     u32 frozen = 0;
     bool movement = false;
-    switch (static_cast<s8>(ei->mMode)) {
+    if (pending) {
+        frozen = 1;
+    } else switch (static_cast<s8>(ei->mMode)) {
     case 0:
         ei->mStts.Init(250, 255, ac);
         ei->mCyl.Set(damageView<dCcD_SrcCyl>(0x1018F5F0));
@@ -675,6 +689,23 @@ static u32 enemy_ice(u32 ice) {
         cLib_addCalc0(&ei->mBodyLiftY, one, 3.0f);
         return 0;
     }
+    // A delivered hit belongs to the cylinder's last registered position.
+    // Stop there before another move, retaining light/fire precedence.
+    auto readIceHit = [&]() -> u32 {
+        if (ei->mFreezeTimer < 23 || !ei->mCyl.ChkTgHit())
+            return 0;
+        const u32 hit = gabi::ea(ei->mCyl.GetTgHitObj());
+        const u32 type = load<u32>(hit + 0x10);
+        if ((type & (0x100000 | 0x200)) || !(type & 0x50020))
+            return hit; // nonterminal response stays after movement
+        ei->mFreezeTimer = type & 0x10000 ? -2 : -1;
+        return 0;
+    };
+    u32 hit = 0;
+    if (hybrid && movement) {
+        hit = readIceHit();
+        movement = ei->mFreezeTimer >= 0;
+    }
     if (movement) {
         s16 delay = static_cast<s16>(ei->mMoveDelayTimer);
         if (delay == 0) {
@@ -731,6 +762,9 @@ static u32 enemy_ice(u32 ice) {
             }
         } else if (frame)
             ei->mMoveDelayTimer = static_cast<s16>((s16)(delay - 1));
+    }
+    // A wall or ground shatter also ends travel before any residual push.
+    if (movement && !(hybrid && ei->mFreezeTimer < 0)) {
         if (ice + 0x30) {
             /* true60 (the first-step push rule): the tick30 collision push spread over the frame's steps */
             if (t60::dt() != 1.0f) {
@@ -750,22 +784,26 @@ static u32 enemy_ice(u32 ice) {
         ei->mCyl.SetC(&ac->current.pos);
         u32 p = dComIfGp_ea();
         damageSetCollision(damageView<cCcS>(p + 0x26A4), damageView<dCcD_GObjInf>(ice + 0x6C));
-        if (static_cast<s16>(ei->mFreezeTimer) >= 23 && ei->mCyl.ChkTgHit()) {
-            u32 hit = gabi::ea(ei->mCyl.GetTgHitObj()), type = load<u32>(hit + 0x10);
+        if (!hybrid) hit = readIceHit();
+        if (hit) {
+            u32 type = load<u32>(hit + 0x10);
             if (type & 0x100000) {
                 ei->mLightShrinkTimer = static_cast<u8>(1);
                 t60dr_mark_set(&ei->mLightShrinkTimer); /* true60: its phase starts with the next frame */
                 ei->mFreezeTimer = static_cast<s16>(1);
             } else if (type & 0x200)
                 ei->mFreezeTimer = static_cast<s16>(1);
-            else if (type & 0x50020)
-                ei->mFreezeTimer = static_cast<s16>(type & 0x10000 ? -2 : -1);
             else
                 gabi::call(0x02518CC8, actor, hit, 0x42);
         }
     }
     f32 shiverX = zero, shiverZ = zero;
     s16 timer = static_cast<s16>(ei->mFreezeTimer);
+    auto retireCylinder = [&]() {
+        ei->mCyl.SetC(&non_pos);
+        u32 p = dComIfGp_ea();
+        damageSetCollision(damageView<cCcS>(p + 0x26A4), damageView<dCcD_GObjInf>(ice + 0x6C));
+    };
     bool shattered = false, expire = false, counted = false;
     if (timer > 0) {
         timer--; /* the frame's counted value; stored (and its expiry) on the tick30 step */
@@ -775,10 +813,32 @@ static u32 enemy_ice(u32 ice) {
             counted = true;
         }
     } else if (timer < 0) {
+        if (hybrid) {
+            if (!pending) {
+                ei->mSpeed.set(zero, zero, zero);
+                ei->mSpeedF = zero;
+                ei->mAngularVelY = 0;
+                ei->mCyl.OffAtSPrmBit(1);
+                damageWord(ac->attention_info.flags) &= ~0x10u;
+                retireCylinder();
+                t60drIceGround.erase(ice);
+                t60drPushes.erase(ice + 0x30);
+            }
+            if (!frame) {
+                ice_render(ice, actor, zero, zero, one);
+                return frozen;
+            }
+            ei->mLightShrinkTimer = 0;
+            ei->mFreezeDuration = 0;
+            // Consume before calling effect and item services. Keep the
+            // accepted variant in the local timer through those callbacks.
+            ei->mFreezeTimer = 0;
+            ei->mMode = 1;
+        }
         ice_pos_scale(ice, actor, pos, sc);
         ice_particle(0x273, pos, 0, sc);
         ice_particle(0x274, pos, 0, sc);
-        if (static_cast<s16>(ei->mFreezeTimer) == -2) {
+        if ((hybrid ? timer : static_cast<s16>(ei->mFreezeTimer)) == -2) {
             ice_particle(0x10, pos, 0, 0);
             u32 p = dComIfGp_ea(), pl = static_cast<u32>(damageWord(
                                        damageView<dComIfG_inf_c>(p)->play.mPlayerInfo[0].mpPlayer));
@@ -807,9 +867,7 @@ static u32 enemy_ice(u32 ice) {
     }
     if (expire) {
         ei->mMode = static_cast<u8>(1);
-        ei->mCyl.SetC(&non_pos);
-        u32 p = dComIfGp_ea();
-        damageSetCollision(damageView<cCcS>(p + 0x26A4), damageView<dCcD_GObjInf>(ice + 0x6C));
+        if (!hybrid || !shattered) retireCylinder();
         if (static_cast<u32>(damageWord(ac->actor_status)) & 0x2000)
             fopAcM_cancelCarryNow(ac);
         if (shattered) {

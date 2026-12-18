@@ -6,6 +6,8 @@
  * stubs. HD: movement logic below preserves the verified HD implementation.
  */
 #include "d/actor/d_a_gnd_move.h"
+#include "d/actor/d_a_gnd_hybrid.h"
+#include "d/actor/d_a_gnd_step.h"
 #include "d/actor/d_a_gnd_t60.h" /* true60: the shot read (the process-order read rule) */
 
 static GndMoveHioHD l_moveHio;
@@ -48,14 +50,79 @@ static inline void mv_se_eye(fopAc_ac_c* a, u32 id) {
         mDoAud_seStart(id, &a->eyePos, 0, dComIfGp_getReverb(fopAcM_GetRoomNo(a)));
     }
 }
+static bool kingTrackLink;
 /* inlined into gnd_move */
 static inline void mv_setTarget(gnd_class* i_this, fopAc_ac_c* pl) {
+    if (kingStep::begin()) kingTrackLink = true;
     moveState(i_this).mTargetPos.copy(pl->current.pos);
 }
 /* inlined into gnd_move */
 static inline fopAc_ac_c* mv_zelda() { return l_moveZelda.actor; }
 
 // HD: GHS shares this movement tail across the inlined states.
+// One action command per pair. Continue its steering and any extra
+// target-relative displacement after the first terrain/collision pass.
+namespace {
+struct KingCommand {
+    kingStep::Owner owner;
+    bool track, zelda, face, finish, last, hitZelda, demoZelda;
+    f32 playerX, playerZ;
+    s16 yaw, shape;
+    f32 x, y, z, homeX, homeZ, offsetX, offsetZ, gain;
+    f32 checkedX, checkedZ, goalX, goalZ;
+    void home(gnd_class* a, cXyz* target, f32 scale) {
+        gain = scale;
+        const auto& cap = moveState(a).mSavedSpeed;
+        auto& p = a->current.pos;
+        homeX = p.x; homeZ = p.z;
+        cLib_addCalc2(&p.x, target->x, scale, fabsf(cap.x));
+        cLib_addCalc2(&p.z, target->z, scale, fabsf(cap.z));
+        homeX = (p.x - homeX) * .5f;
+        homeZ = (p.z - homeZ) * .5f;
+        p.x = p.x - homeX;
+        p.z = p.z - homeZ;
+        checkedX = p.x; checkedZ = p.z;
+        goalX = target->x; goalZ = target->z;
+    }
+    void complete(gnd_class* a, fopAc_ac_c* player) {
+        auto& s = moveState(a);
+        if (track) mv_setTarget(a, player);
+        if (zelda && mv_zelda()) {
+            s.mTargetPos.x = mv_zelda()->current.pos.x + offsetX;
+            s.mTargetPos.z = mv_zelda()->current.pos.z + offsetZ;
+        }
+        const bool clipped = a->current.pos.x != checkedX || a->current.pos.z != checkedZ;
+        const s16 before = a->current.angle.y;
+        pos_move(a, 1);
+        if (a->current.angle.y == before) a->current.angle.y = yaw;
+        if (face && (player->current.pos.x != playerX || player->current.pos.z != playerZ)) {
+            s16 target = fopAcM_searchActorAngleY(a, player);
+            cLib_addCalcAngleS2(&a->shape_angle.y, target, 8, 0x800);
+        } else {
+            a->shape_angle.y = shape;
+        }
+        if (gain != 0.f) {
+            auto& p = a->current.pos;
+            cXyz* goal = zelda ? &s.mTargetPos : &player->current.pos;
+            if (clipped || goalX != goal->x || goalZ != goal->z) {
+                // A changed goal or a clipped stroke can only spend the
+                // remaining half. Never retract an accepted correction.
+                cLib_addCalc2(&p.x, goal->x, gain * .5f, fabsf(s.mSavedSpeed.x) * .5f);
+                cLib_addCalc2(&p.z, goal->z, gain * .5f, fabsf(s.mSavedSpeed.z) * .5f);
+            } else {
+                // Evaluate the residual of the native, capped displacement.
+                p.x = p.x - homeX;
+                p.z = p.z - homeZ;
+                cLib_addCalc2(&p.x, goal->x, gain, fabsf(s.mSavedSpeed.x));
+                cLib_addCalc2(&p.z, goal->z, gain, fabsf(s.mSavedSpeed.z));
+            }
+        }
+    }
+};
+static KingCommand king;
+static kingStep::Slide recoil;
+}
+
 /* inlined into gnd_move */
 static inline void mv_moveEnd(gnd_class* i_this) {
     pos_move(i_this, 0);
@@ -562,6 +629,7 @@ static inline void attack0(gnd_class* i_this) {
     }
     }
     i_this->speedF = moveState(i_this).mTargetSpeed;
+    if (kingStep::begin()) king.face = turn != 0;
     if (follow) {
         mv_setTarget(i_this, pl);
         pos_move(i_this, 0);
@@ -575,7 +643,9 @@ static inline void attack0(gnd_class* i_this) {
         s16 ang = fopAcM_searchActorAngleY(i_this, dComIfGp_getPlayer(0));
         cLib_addCalcAngleS2(&i_this->shape_angle.y, ang, 4, (s16)(turn << 12));
     }
-    if (home) {
+    if (home && kingStep::begin()) {
+        king.home(i_this, &pl->current.pos, .8f);
+    } else if (home) {
         cLib_addCalc2(&i_this->current.pos.x, pl->current.pos.x, 0.8f,
                       fabsf(moveState(i_this).mSavedSpeed.x));
         cLib_addCalc2(&i_this->current.pos.z, pl->current.pos.z, 0.8f,
@@ -701,7 +771,9 @@ static inline void mv_pzEnd(gnd_class* i_this, bool done) {
     moveState(i_this).mTargetPos.copy(*l64);
     pos_move(i_this, 0);
     cLib_addCalcAngleS2(&i_this->shape_angle.y, i_this->current.angle.y, 4, 0x2000);
-    if (done) {
+    if (done && kingStep::begin()) {
+        king.home(i_this, &moveState(i_this).mTargetPos, .2f);
+    } else if (done) {
         cLib_addCalc2(&i_this->current.pos.x, moveState(i_this).mTargetPos.x, 0.2f,
                       fabsf(moveState(i_this).mSavedSpeed.x));
         cLib_addCalc2(&i_this->current.pos.z, moveState(i_this).mTargetPos.z, 0.2f,
@@ -851,8 +923,12 @@ static inline void attackPZ(gnd_class* i_this) {
     }
     case 0xB: {
         if ((u32)frame == (u32)(REG0_S(5) + 2)) {
-            moveState(i_this).mZeldaTimer = 0x96;
-            reinterpret_cast<GndMoveZeldaHD*>(zelda0)->mHitRequest = 1;
+            if (kingStep::begin()) {
+                king.hitZelda = true;
+            } else {
+                moveState(i_this).mZeldaTimer = 0x96;
+                reinterpret_cast<GndMoveZeldaHD*>(zelda0)->mHitRequest = 1;
+            }
             mv_se(mv_zelda(), 0x2828);
             gabi::Local<cXyz> p;
             u32 vib = gabi::ea(dComIfGp_getVibration());
@@ -867,8 +943,12 @@ static inline void attackPZ(gnd_class* i_this) {
             s16 reg6 = REG0_S(6);
             e = moveState(i_this).mAttackEmitter;
             if ((u32)frame == (u32)(reg6 + 2)) {
-                moveState(i_this).mDemoMode = 4;
-                moveState(i_this).mDemoTimer = 0;
+                if (kingStep::begin()) {
+                    king.demoZelda = true;
+                } else {
+                    moveState(i_this).mDemoMode = 4;
+                    moveState(i_this).mDemoTimer = 0;
+                }
             }
         }
         if (e == 0)
@@ -891,7 +971,42 @@ static inline void attackPZ(gnd_class* i_this) {
 /* 02159FC8 */
 void gnd_move(gnd_class* i_this) {
     fopAc_ac_c* player = dComIfGp_getPlayer(0);
-    switch ((u32)(s32)moveState(i_this).mAction) {
+    const bool opening = kingStep::begin();
+    const bool continuation = kingStep::end() && king.owner.follows(i_this);
+    auto& s = moveState(i_this);
+    const s16 oldYaw = i_this->current.angle.y, oldShape = i_this->shape_angle.y;
+    if (opening) {
+        king = {};
+        kingTrackLink = false;
+        king.owner.start(i_this);
+        king.x = s.mArrowCheckPos.x;
+        king.y = s.mArrowCheckPos.y;
+        king.z = s.mArrowCheckPos.z;
+        king.zelda = s.mAction == GND_ACTION_ATTACK_ZELDA;
+        king.last = s.mAction == GND_ACTION_ATTACK_LAST;
+    }
+    if (continuation) {
+        if (king.finish) return;
+        if (king.last && (s.mAction == GND_ACTION_ATTACK_LAST || s.mAction == GND_ACTION_MOVE))
+            attack_last(i_this);
+        if (s.mAction == GND_ACTION_YA_WAIT) {
+            // ShieldReflect can request the wait between our two passes.
+            // Its placement supersedes the remaining root command.
+            yawait(i_this);
+            s.mLeftSwordAttack = s.mRightSwordAttack = 0;
+            s.mNextParryOpeningType = 0;
+        } else {
+            king.complete(i_this, player);
+        }
+        if (king.hitZelda && mv_zelda() && s.mAction == GND_ACTION_ATTACK_ZELDA) {
+            s.mZeldaTimer = 0x96;
+            reinterpret_cast<GndMoveZeldaHD*>(mv_zelda())->mHitRequest = 1;
+        }
+        if (king.demoZelda && s.mAction == GND_ACTION_ATTACK_ZELDA) {
+            s.mDemoMode = 4;
+            s.mDemoTimer = 0;
+        }
+    } else switch ((u32)(s32)moveState(i_this).mAction) {
     case GND_ACTION_MOVE:
         move0(i_this);
         break;
@@ -923,7 +1038,26 @@ void gnd_move(gnd_class* i_this) {
         yawait(i_this);
         break;
     case GND_ACTION_FINISH:
+        if (opening) king.finish = true;
         finish(i_this);
+        return;
+    }
+    if (opening) {
+        king.yaw = i_this->current.angle.y;
+        king.shape = i_this->shape_angle.y;
+        king.track = kingTrackLink;
+        king.playerX = player->current.pos.x;
+        king.playerZ = player->current.pos.z;
+        if (king.zelda && mv_zelda()) {
+            king.offsetX = s.mTargetPos.x - mv_zelda()->current.pos.x;
+            king.offsetZ = s.mTargetPos.z - mv_zelda()->current.pos.z;
+        }
+        i_this->current.angle.y = kingStep::halfTurn(oldYaw, king.yaw);
+        i_this->shape_angle.y = kingStep::halfTurn(oldShape, king.shape);
+    }
+    if (continuation && s.mAction == GND_ACTION_FINISH) {
+        s.mLeftSwordAttack = s.mRightSwordAttack = 0;
+        s.mNextParryOpeningType = 0;
         return;
     }
     if (moveState(i_this).mFightPhase >= 2 && moveState(i_this).mAction != GND_ACTION_DAMAGE)
@@ -935,23 +1069,28 @@ void gnd_move(gnd_class* i_this) {
             moveState(i_this).mCheckLightArrows = 0;
         }
     }
-    if (static_cast<s8>(moveState(i_this).mCheckLightArrows) != 0) {
+    if (!opening && static_cast<s8>(moveState(i_this).mCheckLightArrows) != 0) {
         /* the light arrows */
         bool hit = false;
         bool check = true;
         /* true60: a later-in-line shot as A reads it (process-order read, d_a_gnd_t60.h) */
-        fopAc_ac_c* shot = gndT60::shotBegin((fopAc_ac_c*)fpcM_Search(0x02154E4C /* shot_s_sub */, i_this));
+        auto* shot = static_cast<fopAc_ac_c*>(fpcM_Search(0x02154E4C /* shot_s_sub */, i_this));
+        const bool hybrid = gndHybrid::deciding();
+        if (!hybrid) shot = gndT60::shotBegin(shot);
         if (shot != nullptr) {
+            const gndHybrid::Shot sample{shot};
             gabi::Local<cXyz> d;
             gabi::Local<cXyz> v;
-            cXyz_mi(&shot->current.pos, d, &moveState(i_this).mArrowCheckPos);
+            gabi::Local<cXyz> head;
+            if (continuation) head->set(king.x, king.y, king.z);
+            cXyz_mi(sample.position(shot, v), d, continuation ? head.get() : &moveState(i_this).mArrowCheckPos);
             v->copy(*d);
             if (fpcM_GetName(shot) == 0x1D8) {
                 f32 len = std_sqrtf(PSVECSquareMag(v));
-                if (len < shot->speedF * 10.0f &&
+                if (len < sample.speed * 10.0f &&
                     reinterpret_cast<GndMoveActorFlagsHD*>(shot)->mArrowState != 0 &&
                     moveState(i_this).mFightPhase < 2) {
-                    s16 dd = i_this->shape_angle.y - shot->current.angle.y;
+                    s16 dd = i_this->shape_angle.y - sample.yaw;
                     if (dd < 0)
                         dd = -dd;
                     if ((u16)dd < 0x4000) {
@@ -968,11 +1107,11 @@ void gnd_move(gnd_class* i_this) {
                 }
             } else {
                 f32 len = std_sqrtf(PSVECSquareMag(v));
-                if (len < shot->speedF * 10.0f)
+                if (len < sample.speed * 10.0f)
                     hit = true;
             }
         }
-        gndT60::shotEnd();
+        if (!hybrid) gndT60::shotEnd();
         f32 pd = fopAcM_searchActorDistance(i_this, dComIfGp_getPlayer(0));
         if (!hit) {
             check = reinterpret_cast<GndMoveActorFlagsHD*>(player)->mArrowState != 0 &&
@@ -989,8 +1128,15 @@ void gnd_move(gnd_class* i_this) {
             moveState(i_this).mActionTimer = REG_S(10, 3) + 2;
         }
     }
+    const auto action = (s16)s.mAction;
     damage_check(i_this);
-    moveState(i_this).mCheckLightArrows = 1;
+    if (kingStep::pair() && action != s.mAction &&
+        (s.mAction == GND_ACTION_DAMAGE || s.mAction == GND_ACTION_DEFENCE)) {
+        s.mLeftSwordAttack = s.mRightSwordAttack = 0;
+        s.mNextParryOpeningType = 0;
+    }
+    if (opening && s.mAction == GND_ACTION_DAMAGE) s.mCheckLightArrows = 0;
+    if (!opening) moveState(i_this).mCheckLightArrows = 1;
     if (gabi::ea(&i_this->mStts) != 0) {
         cXyz* mv = &i_this->mStts.m_cc_move;
         i_this->current.pos.x = gabi::fadds_ppc(i_this->current.pos.x, mv->x);
@@ -1000,13 +1146,17 @@ void gnd_move(gnd_class* i_this) {
     if (moveState(i_this).mKnockbackSpeed > 0.01f) { /* ble: taken on NaN */
         gabi::Local<cXyz> p;
         gabi::Local<cXyz> o;
-        p->z = moveState(i_this).mKnockbackSpeed;
+        f32 next = 0.f;
+        p->z = kingStep::pair() ? recoil.advance(i_this, s.mKnockbackSpeed, s.mKnockbackAngle,
+                                                  REG0_F(12) + 7.f, next)
+                                : (f32)s.mKnockbackSpeed;
         p->x = 0.0f;
         p->y = 0.0f;
         mDoMtx_YrotS(calc_mtx(), moveState(i_this).mKnockbackAngle);
         MtxPosition(p, o);
         PSVECAdd(&i_this->current.pos, o, &i_this->current.pos);
-        cLib_addCalc0(&moveState(i_this).mKnockbackSpeed, 1.0f, REG0_F(12) + 7.0f);
+        if (kingStep::pair()) s.mKnockbackSpeed = next;
+        else cLib_addCalc0(&moveState(i_this).mKnockbackSpeed, 1.0f, REG0_F(12) + 7.0f);
     }
 }
 /* WWHD glue

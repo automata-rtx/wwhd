@@ -3,6 +3,7 @@
 #pragma once
 #include "d/actor/d_a_st_contact.h"
 #include "d/fork_contact.h"
+#include "d/fork_hit_clock.h"
 
 namespace Stalfos::parts { inline bool mace(st_class*, unsigned); }
 
@@ -32,8 +33,9 @@ inline Motion moves[64];
 
 inline Motion* closing(st_class* a) {
     if (!fork60::stalfos::pair() || !t60::tick30() || t60::first_step()) return nullptr;
+    const unsigned now = fork60::hit_clock::stamp();
     for (auto& m : moves)
-        if (m.actor == a && m.process == a->mBsPcId && m.step + 1 == t60_step_counter())
+        if (m.actor == a && m.process == a->mBsPcId && m.step + 1 == now)
             return &m;
     return nullptr;
 }
@@ -85,6 +87,11 @@ inline Command command(st_class* a, const HIO_c& h) {
     return c;
 }
 
+// Damage and the blade server use the same active midpoint.
+inline bool published(st_class* a) {
+    return !t60::first_step() && fork60::stalfos::registered(gabi::ea(a), a->mBsPcId);
+}
+
 // Count only actual decrements. Hit stop, event holds and ice can skip
 // executes while the global step counter keeps advancing. Check the
 // expected guest value too, so action-owned protection cannot inherit it.
@@ -93,7 +100,7 @@ inline void protect(st_class* a) {
     const unsigned key = gabi::ea(&a->mNoHitTimer);
     wwhd_t60_latch_set(key, a->mNoHitTimer);
     wwhd_t60_latch_set(key + 1, a->mBsPcId);
-    wwhd_t60_latch_set(key + 2, fork60::stalfos::registered(gabi::ea(a), a->mBsPcId));
+    wwhd_t60_latch_set(key + 2, published(a));
 }
 inline bool reopens(st_class* a) {
     const unsigned key = gabi::ea(&a->mNoHitTimer);
@@ -113,7 +120,7 @@ inline bool mayRead(st_class* a) {
     // If the midpoint was skipped, a protected closing hit can still
     // be present. Only a new registration could have replaced it.
     if (!fork60::stalfos::pair() || !t60::tick30() || !expiredMid(a)) return true;
-    return fork60::stalfos::registered(gabi::ea(a), a->mBsPcId);
+    return published(a);
 }
 
 // ChkTgHit validates the live source first. Only borrow the saved cut
@@ -364,18 +371,19 @@ inline void midpoint(st_class* a, const HIO_c& h, const StCollisionJoints& joint
                         gabi::call<BOOL>(0x024EEABC, bg, poly))) return;
     if (!poly->mpBgW && (a->mAcch.m_flags & 0x20)) return;
 
+    const unsigned now = fork60::hit_clock::stamp();
     Motion* slot = nullptr;
     for (auto& x : moves) {
-        if (!x.actor || x.step != t60_step_counter()) {
+        if (!x.actor || x.step != now) {
             if (!slot) slot = &x;
-        } else if (x.actor == a) return;
+        } else if (x.actor == a && x.process == a->mBsPcId) return;
     }
     if (!slot) return;
     auto& m = *slot;
     m = {};
     m.actor = a;
     m.process = a->mBsPcId;
-    m.step = t60_step_counter();
+    m.step = now;
     m.start.read(a->current.pos);
     m.forward = a->speedF;
     m.vy = a->speed.y;

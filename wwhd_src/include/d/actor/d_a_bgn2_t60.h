@@ -1,3 +1,4 @@
+// Legacy True only for the whole-frame description below. Hybrid executes both physical halves.
 /* d_a_bgn2_t60.h (WWHD, true 60 build, 2026-11-19): Puppet Ganon, phase 2 (the spider;
  * d_a_bgn2*.cpp, bgn2_class) on a general step length (dt = 1/N). Decomp build only.
  * Separate file: the actor's sources keep thin calls.
@@ -15,9 +16,17 @@
  * not a frame step). dt 1: the original. Negative control: T60C_NEGCTRL runs the execute on every step at dt. */
 #pragma once
 #include "d/t60_objw.h"
+#include "d/actor/d_a_phantom_hybrid.h"
 
 struct bgn2_class;
 namespace bgn2_t60 {
+struct Path : phantom60::Span {
+    phantom60::Point origin, end, half, target;
+    short heading, action;
+    int wall;
+    bool jumped;
+};
+inline std::unordered_map<const void*,Path> stride, body;
 static inline const t60w::Ops<bgn2_class>& ops() { return t60objw::Logic<bgn2_class>::kOps; }
 /* daBgn2_Create's execute call: the original at dt 1 (t60w::on() is false at dt 1, so the Guard does nothing) */
 /* as plain calls (a struct local's constructor / destructor never runs under the source glue: the CreateRun scope

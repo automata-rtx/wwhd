@@ -14,6 +14,8 @@
 #include "true60.h"
 #include "c/c_damagereaction.h"
 #include "d/t60_whole_carrier.h"
+#include "d/actor/fork_lift_carrier.h"
+#include "d/actor/fork_surface_rate.h"
 
 #include <unordered_map>
 
@@ -30,10 +32,20 @@ static std::unordered_map<u32, u32> s_lastOn;
 #if defined(GABI_GAME_BUILD) && GABI_T60
 /* a 30 Hz carrier: the actor is unconverted (or unknown), or ran in the whole form this frame */
 static inline bool thirtyHz(u32 carrier) {
+    if (carrier && fork60::enabled() &&
+        fork60::surface_rate::managed((s16)gabi::at<fopAc_ac_c>(carrier)->mProfName))
+        return !fork60::surface_rate::physical(carrier);
+    if (fork60::lift::stepping(carrier)) return false;
     return carrier == 0 || !t60_converted((s16)gabi::at<fopAc_ac_c>(carrier)->mProfName) || t60wc::ranThisFrame(carrier);
 }
 /* the hold while coupled: coupled now (on), or within kKeep frames of the last coupled frame */
 static inline void hold(u32 me, bool on) {
+    // FORK: the final support decides the next pair. The legacy map is
+    // address-only and could slow a new enemy or a rider already on land.
+    if (fork60::enabled()) {
+        if (on && t60::tick30()) t60_hold30_request(gabi::load<u32>(me + 4));
+        return;
+    }
     const u32 tag = t60wc::frameTag();
     if (on)
         s_lastOn[me] = tag;
@@ -65,7 +77,11 @@ static inline void check(damagereaction* dr, bool checked = true) {
             gabi::call<BOOL>(0x024EEABC, bgs, gabi::ea(gnd)) /* dBgS::ChkMoveBG */)
             on = thirtyHz(gabi::call<u32>(0x02008438, bgs, (u32)gnd->mBgIndex)); /* cBgS::GetActorPointer */
     }
-    if (!checked && (u32)dr->mHangBridgeId != 0xFFFFFFFFu && dr->mBodyBgCheckDelay != 0) {
+    // A moving plank can drop below the rider for a step. Only keep
+    // that coupling across an air gap with live bridge ride evidence.
+    const bool gap = fork60::enabled() && dr->mBridgeRideTimer != 0 &&
+                     (!checked || !acch->ChkGroundHit());
+    if ((gap || (!checked && dr->mBodyBgCheckDelay != 0)) && (u32)dr->mHangBridgeId != 0xFFFFFFFFu) {
         fopAc_ac_c* bridge = fopAcM_SearchByID((u32)dr->mHangBridgeId);
         on = bridge != nullptr && thirtyHz(gabi::ea(bridge));
     }

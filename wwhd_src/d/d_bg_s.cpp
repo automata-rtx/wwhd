@@ -9,8 +9,9 @@
 #if defined(GABI_GAME_BUILD) && GABI_T60
 #include "f_pc/f_pc_t60_exec_proc.h"
 #include "d/t60_whole_carrier.h"
+#include "d/actor/fork_surface_rate.h"
 #include "d/fork_passenger_motion.h"
-static fork60::passengers::Motion passengerMotion;
+static fork60::passengers::Motion passengerMotion{fork60::surface_rate::physical, gabi::at<unsigned char>};
 static fork60::passengers::History passengerHistory;
 #endif
 
@@ -891,8 +892,11 @@ bool BgSystemHD::dBgS::SphChk(u8* chk, void* user) {
 
 #if defined(GABI_GAME_BUILD) && GABI_T60
 extern "C" __attribute__((visibility("default"))) void wwhd_fork_attach(unsigned poly, unsigned pos) {
-    if (!wwhd_t60_exec_proc || t60::steps() != 2)
+    if (!wwhd_t60_exec_proc || !poly || !pos || fork60::mode() != 1 || t60::steps() != 2)
         return;
+    // A second impact replaces the tip's old support even if the new
+    // polygon has already disappeared before we can capture its vertices.
+    passengerMotion.release(wwhd_t60_exec_proc, poly, pos);
     auto* world = gabi::at<BgSystemHD::dBgS>(dComIfGp_ea() + 0x12A0);
     auto* hit = gabi::at<BgSystemHD::cBgS_PolyInfo>(poly);
     const u32 slot = hit->m_bg_index;
@@ -922,11 +926,12 @@ extern "C" __attribute__((visibility("default"))) unsigned wwhd_fork_climb(unsig
     auto* entry = sead::elementPtr(world->m_chk_element, slot);
     const u32 actor = entry->m_actor_ptr, id = entry->m_actor_id;
     auto* bg = entry->m_bgw_base_ptr.get();
-    if (!entry->ChkUsed() || !actor || !bg || bg->m_id != slot ||
+    if (!entry->ChkUsed() || !actor || !bg || bg->m_id != slot || !bg->m_crr_func ||
         gabi::load<u32>(actor + 4) != id || !passengerMotion.rigid(actor, bg)) return 0;
     // A scheduling hold stops new split admissions, but does not erase
     // motion already owed to an attached climber.
-    if (op != 2 && (t60_held(id) || (t60wc::isWhole(actor) && !fork60::lift::stepping(actor)))) return 0;
+    if (op != 2 && (t60_held(id) || (t60wc::isWhole(actor) && !passengerMotion.physical(actor) &&
+                                    !fork60::lift::stepping(actor)))) return 0;
     const u32 mesh = gabi::ea(bg);
     if (!op) return mesh;
     const auto* from = passengerMotion.previous(actor, id, mesh, slot, poly, pos, true);
@@ -956,10 +961,14 @@ static inline void MoveBgProc(BgSystemHD::dBgS* bgs, BgSystemHD::cBgS_PolyInfo* 
                               const char* file, u32 line, const char* msg, be<u32> BgVtable::* slot,
                               bool polySafe) {
 #if defined(GABI_GAME_BUILD) && GABI_T60
+    if (!fork60::step()) return;
     const bool hybrid = fork60::mode() == 1 && t60::steps() == 2;
     const bool track = slot == &BgVtable::mCrrPos && hybrid;
-    if (track)
+    if (track) {
         passengerMotion.probe(gabi::ea(polyInfo), gabi::ea(pos));
+        if (!accept && wwhd_t60_exec_proc && gabi::ea(pos) == wwhd_t60_exec_proc + 0x314)
+            passengerMotion.release(wwhd_t60_exec_proc, gabi::ea(polyInfo), 0);
+    }
 #endif
     if (accept == 0)
         return;
@@ -978,8 +987,8 @@ static inline void MoveBgProc(BgSystemHD::dBgS* bgs, BgSystemHD::cBgS_PolyInfo* 
         const bool attachment = hybrid && slot == &BgVtable::mTransPos && angle && rider &&
             ((gabi::ea(pos) == rider + 0x7C0 && gabi::load<s16>(rider + 0x0E) == 0x1D8) ||
              (gabi::ea(pos) == rider + 0x314 && gabi::load<s16>(rider + 0x0E) == 0xA9));
-        if ((track || attachment) && elm->m_actor_ptr && !(bgwp->m_flags & 0x80)) {
-            const auto* from = passengerMotion.previous(elm->m_actor_ptr, elm->m_actor_id,
+        if ((track || attachment) && elm->m_actor_ptr) {
+            auto* from = passengerMotion.previous(elm->m_actor_ptr, elm->m_actor_id,
                 gabi::ea(bgwp), bg_index, gabi::ea(polyInfo), gabi::ea(pos), attachment);
             auto apply = [&] {
                 const u32 fn = (gabi::at<BgVtable>(bgwp->__vtbl)->*slot).get();
@@ -989,9 +998,16 @@ static inline void MoveBgProc(BgSystemHD::dBgS* bgs, BgSystemHD::cBgS_PolyInfo* 
                 gabi::call_ptr(fn, bgwp, polyInfo, (u32)elm->m_actor_ptr, accept, pos,
                                hook ? nullptr : angle, hook ? angle : shape_angle);
             };
-            if ((attachment || from) && !BgAPI_cBgS_ChkPolySafe(bgs, polyInfo))
+            if ((attachment || from) && !BgAPI_cBgS_ChkPolySafe(bgs, polyInfo)) {
+                if (from) from->rider = 0;
                 return;
-            if (from && (attachment || fork60::lift::stepping(from->actor) || !t60wc::isWhole(from->actor))) {
+            }
+            if (passengerMotion.deform(from, elm->m_actor_ptr, elm->m_actor_id, bgwp,
+                                       gabi::ea(polyInfo), gabi::ea(pos), attachment, apply)) return;
+            if (bgwp->m_flags & 0x80) return;
+            if (from && !from->face.table && passengerMotion.rigid(from->actor, bgwp) &&
+                (attachment || passengerMotion.physical(from->actor) ||
+                 fork60::lift::stepping(from->actor) || !t60wc::isWhole(from->actor))) {
                 passengerMotion.correct(*from, bgwp, apply);
                 if (attachment)
                     passengerMotion.remember(from->actor, from->id, bgwp, rider, from->poly, gabi::ea(pos));
@@ -1007,7 +1023,7 @@ static inline void MoveBgProc(BgSystemHD::dBgS* bgs, BgSystemHD::cBgS_PolyInfo* 
             }
         }
         if (attachment && !t60::tick30())
-            return; // unsupported meshes have no rigid history
+            return; // unsupported meshes have no attachment history
 #endif
         if ((bgwp->m_move_flag & 1) && (!polySafe || BgAPI_cBgS_ChkPolySafe(bgs, polyInfo))) {
 #if defined(GABI_GAME_BUILD) && GABI_T60

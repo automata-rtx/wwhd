@@ -69,8 +69,25 @@ bool daNpcMn_c::_execute() {
     t60w::Guard<daNpcMn_c> t60g(this, t60npc::Logic<daNpcMn_c>::kOps); /* true60: whole frame on tick30, end at every return */
     if (t60g.skip) {
         if (hybridNpc::midpoint() && !dComIfGp_event_runCheck() &&
-            mMoveState == MOVE_PROC_WALK && !mTalkOrder && mTalk3State == TALK3_INIT && gravity == -9.0f)
-            hybridNpc::accelerate(this, mTargetSpeedF, mBckIdx == BCK_WALK ? 0.3f : 0.1f);
+            mMoveState == MOVE_PROC_WALK && !mTalkOrder && mTalk3State == TALK3_INIT &&
+            gravity == -9.0f && hybridNpc::ordinary(this)) {
+            // executeWalk checks the incoming position BEFORE moving. A wait
+            // already due clears speed immediately, unlike a later interruption.
+            // Keep the real cursor, message roll and wait timer for the action.
+            gabi::Local<dNpc_PathRun_c> route;
+            *route.get() = mPathRun;
+            bool stop = false;
+            if (route->chkPointPass(&current.pos, route->mbDir != 0)) {
+                const u8 arg = route->pointArg(route->mIdx);
+                auto* figure = arg == 0xFF ? nullptr : fopAcM_searchFromName("Figure", 0xFF, arg);
+                stop = (figure && reinterpret_cast<MnFigureView*>(figure)->mbDisplay) ||
+                       !route->nextIdxAuto();
+            }
+            if (stop)
+                hybridNpc::steer(this, [this] { speedF = 0.f; }, false);
+            else
+                hybridNpc::accelerate(this, mn_npc_dat(mNpcNo)->mWalkSpeed, mBckIdx == BCK_WALK ? 0.3f : 0.1f);
+        }
         return false;
     }
     const auto* walk = hybridNpc::decide(this);

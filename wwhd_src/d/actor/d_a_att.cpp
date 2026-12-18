@@ -7,6 +7,8 @@
  * against cking.rpx. "HD:" marks where WWHD's code differs from the GameCube source.
  */
 #include "d/actor/d_a_att.h"
+#include "d/actor/d_a_phantom_hybrid.h"
+#include "d/fork_hybrid.h"
 #include "d/t60_objw.h" /* true60: the whole frame on the tick30 step (the whole-frame form rule + addendum) */
 
 enum { JA_SE_LK_W_WEP_HIT = 0x2833, JA_SE_CM_BGN_D_STRING_PLINK = 0x5970 };
@@ -48,15 +50,16 @@ static void* boss_s_sub(void* search, void* param) {
 
 /* 020587B4 */
 static BOOL daAtt_Execute(att_class* i_this) {
-    t60w::Guard<att_class> t60g(i_this, t60objw::Logic<att_class>::kOps); /* true60: the whole frame on the tick30 step (whole-frame form) */
-    if (t60g.skip) /* true60: a step before the tick30 step: the picture only (frame interpolation) */
-        return TRUE;
+    return phantom60::execute(i_this, t60objw::Logic<att_class>::kOps, [&]() -> BOOL {
     if (i_this->mStringNo == 101) {
         i_this->eyePos.copy(i_this->current.pos);
         i_this->attention_info.position.copy(i_this->current.pos);
         /* fopAcM_OffStatus(i_this, 0): no effect */
         i_this->attention_info.flags = 0;
         i_this->mSph.SetC(&i_this->current.pos);
+        // The hook owns the attack response. Molgera polls its own
+        // mTongueSph, never this proxy. Observe the target result here.
+        if (phantom60::pair()) (void)i_this->mSph.ChkTgHit();
         dComIfG_Ccsp_Set(&i_this->mSph);
     }
 
@@ -66,21 +69,46 @@ static BOOL daAtt_Execute(att_class* i_this) {
         return TRUE;
     }
 
+    // FORK: only the eight children created in daBgn_Create own strings.
+    // In particular the tongue sphere above must never index mMove[101].
+    const bool hybrid = fork60::mode() == 1 && t60::steps() == 2;
+    if (hybrid && i_this->mStringNo >= 8) return TRUE;
     boss = (bgn_att_view_c*)fpcM_Search(boss_s_sub, i_this);
     if (boss == nullptr) {
         return TRUE;
     }
     int r30 = i_this->mStringNo;
 
+    const unsigned key = gabi::ea(&i_this->mCyl) + 0x61;
     bool hitCheck = true;
     if (i_this->mHitWaitTimer != 0) {
-        i_this->mHitWaitTimer = (s8)(i_this->mHitWaitTimer - 1);
+        const bool early = hybrid && wwhd_t60_latch_pending(key+4, i_this->mBsPcId);
+        if (!hybrid || early != bool(t60::tick30()))
+            i_this->mHitWaitTimer = (s8)(i_this->mHitWaitTimer - 1);
         if (i_this->mHitWaitTimer != 0)
             hitCheck = false;
     }
 
-    if (hitCheck && (i_this->mCyl.ChkTgHit() || i_this->mSph.ChkTgHit())) {
+    // The old registration owns this hit, even if the next pose sways.
+    // Never transfer a parked or detached string's hit across a form or
+    // owner change. Keep the original ten-count cooldown and joint poll.
+    if (hybrid) {
+        if (boss->mForm != 0 || boss->mMove[r30].mCut || boss->mMove[r30].mHitPoints <= 0)
+            hitCheck = false;
+        if ((!wwhd_t60_latch_pending(key, t60_step_counter()-1) &&
+             (phantom60::pair() || !wwhd_t60_latch_pending(key+5, t60_step_counter()-2))) ||
+            (!wwhd_t60_latch_pending(key+1, i_this->mBsPcId) ||
+             !wwhd_t60_latch_pending(key+2, boss->mBsPcId) ||
+             !wwhd_t60_latch_pending(key+3, r30))) hitCheck = false;
+    }
+    // Both shapes can report the same attack. Consume one generation
+    // together, including cooldown and detached-shape rejection.
+    const bool hitCylinder = hybrid && i_this->mCyl.ChkTgHit();
+    const bool hitSphere = hybrid && i_this->mSph.ChkTgHit();
+    if (hitCheck && (hybrid ? (hitCylinder || hitSphere)
+                            : (i_this->mCyl.ChkTgHit() || i_this->mSph.ChkTgHit()))) {
         i_this->mHitWaitTimer = 10;
+        if (hybrid) wwhd_t60_latch_set(key+4, t60::tick30() ? ~u32(i_this->mBsPcId) : u32(i_this->mBsPcId));
         bgn_att_move_s* p = &boss->mMove[r30];
         p->mHitPoints = (s8)(p->mHitPoints - 1);
         p = &boss->mMove[r30];
@@ -108,7 +136,7 @@ static BOOL daAtt_Execute(att_class* i_this) {
     bgn_att_view_c* b = boss;
     if (b->mForm == 0 &&
         (b->mAction != 0 || b->mDanceType != 0 || r30 != 7) &&
-        b->mMove[r30].mCut == 0 &&
+        b->mMove[r30].mCut == 0 && (!hybrid || b->mMove[r30].mHitPoints > 0) &&
         b->mMove[r30].mSwayAmplitude < 1.0f) {
         i_this->attention_info.flags = fopAc_Attn_LOCKON_BATTLE_e;
         i_this->mCyl.SetR(200.0f);
@@ -124,10 +152,17 @@ static BOOL daAtt_Execute(att_class* i_this) {
         i_this->mSph.SetC(&non_pos);
     }
 
+    if (hybrid) {
+        wwhd_t60_latch_set(key, t60_step_counter());
+        wwhd_t60_latch_set(key+5, t60_step_counter());
+        wwhd_t60_latch_set(key+1, i_this->mBsPcId);
+        wwhd_t60_latch_set(key+2, b->mBsPcId);
+        wwhd_t60_latch_set(key+3, i_this->attention_info.flags ? unsigned(r30) : 0xffu);
+    }
     dComIfG_Ccsp_Set(&i_this->mCyl);
     dComIfG_Ccsp_Set(&i_this->mSph);
-    t60g.model = true; /* true60: the frame reached its model step */
     return TRUE;
+    });
 }
 
 /* 02058B28 */

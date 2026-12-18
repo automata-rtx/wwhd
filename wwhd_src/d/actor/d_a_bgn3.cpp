@@ -213,6 +213,17 @@ void copyModelMatrix(u32 model, bool alternateOrder = false) {
 /* inlined into caller */
 void part_control(u32 a) {
     auto* i_this = gabi::at<bgn3_class>(a);
+    const bool mid = phantom60::middle();
+    bgn3_t60::Chain scratch{};
+    auto& chain = phantom60::pair() ? bgn3_t60::chains[a] : scratch;
+    const bool sameChain = chain.follows(i_this) && chain.action == i_this->mAction &&
+                           !bgn3_t60::paths[a].hitWall;
+    if (mid) {
+        chain.begin(i_this);
+        chain.action=i_this->mAction;
+        chain.stiffness=i_this->mPartStiffness;
+        chain.distance=i_this->mPartDistance;
+    }
     cLib_addCalcAngleS2(&i_this->shape_angle.y, static_cast<s16>(i_this->current.angle.y), 4,
                         0x1000);
     cLib_addCalcAngleS2(&i_this->shape_angle.x, static_cast<s16>(i_this->current.angle.x), 8,
@@ -257,24 +268,40 @@ void part_control(u32 a) {
     cMtx_XrotM(calc_mtx(), static_cast<s16>(i_this->shape_angle.x));
     direction.x = 0.0f;
     direction.y = 0.0f;
-    direction.z = -static_cast<f32>(i_this->mPartDistance);
+    direction.z = -(sameChain ? chain.distance : static_cast<f32>(i_this->mPartDistance));
     MtxPosition(&direction, &delta);
+    if (sameChain) stiffness = chain.stiffness;
     for (int i = 1; i < 10; ++i) {
         u32 part = firstPart + i * 0x19D8;
         u32 prev = part - 0x19D8;
         f32 floor = singleAdd(REG_F(0, 19), 70.0f) * static_cast<f32>(bgn3Part(prev)->mPart3Scale);
-        f32 y = singleAdd(singleAdd(static_cast<f32>(bgn3Part(part)->mPart3Pos.y), gravity),
-                          static_cast<f32>(bgn3Part(part)->mPart3Speed.y));
-        f32 x = static_cast<f32>(bgn3Part(part)->mPart3Pos.x);
+        auto& joint = *bgn3Part(part);
+        phantom60::Point pos{}, vel{};
+        const bool complete = sameChain && chain.half[i].same(joint.mPart3Pos) &&
+                              chain.after[i].same(joint.mPart3Speed);
+        if (complete) {
+            pos = chain.pos[i];
+            vel = chain.speed[i];
+        } else {
+            pos.read(joint.mPart3Pos);
+            vel.read(joint.mPart3Speed);
+            if (mid) {
+                chain.pos[i]=pos;
+                chain.speed[i]=vel;
+            }
+        }
+        const float dt = complete ? 1.f : t60::dt();
+        f32 y = singleAdd(singleAdd(pos.y, gravity*dt), vel.y*dt);
+        f32 x = pos.x;
         f32 prevZ = static_cast<f32>(bgn3Part(prev)->mPart3Pos.z);
         f32 prevX = static_cast<f32>(bgn3Part(prev)->mPart3Pos.x);
         if (!(y > floor))
             y = floor;
-        f32 z = static_cast<f32>(bgn3Part(part)->mPart3Pos.z);
-        f32 dx = singleAdd(x - prevX, static_cast<f32>(bgn3Part(part)->mPart3Speed.x));
-        f32 dz = singleAdd(z - prevZ, static_cast<f32>(bgn3Part(part)->mPart3Speed.z));
-        dx = singleAdd(dx, static_cast<f32>(delta.x));
-        dz = singleAdd(dz, static_cast<f32>(delta.z));
+        f32 z = pos.z;
+        f32 dx = singleAdd(x - prevX, vel.x*dt);
+        f32 dz = singleAdd(z - prevZ, vel.z*dt);
+        dx = singleAdd(dx, static_cast<f32>(delta.x)*dt);
+        dz = singleAdd(dz, static_cast<f32>(delta.z)*dt);
         f32 dy = y - static_cast<f32>(bgn3Part(prev)->mPart3Pos.y);
         s16 heading = cM_atan2s(dx, dz);
         bgn3Part(prev)->mPart3AngleY = heading;
@@ -288,25 +315,16 @@ void part_control(u32 a) {
         direction.z = separation * static_cast<f32>(bgn3Part(prev)->mPart3Scale);
         cXyz segment;
         MtxPosition(&direction, &segment);
-        u32 oldX = static_cast<u32>(bgn3Word(bgn3Part(part)->mPart3Pos.x));
-        u32 oldY = static_cast<u32>(bgn3Word(bgn3Part(part)->mPart3Pos.y));
-        bgn3Word(bgn3Part(part)->mPart3Speed.x) = oldX;
-        u32 oldZ = static_cast<u32>(bgn3Word(bgn3Part(part)->mPart3Pos.z));
-        bgn3Word(bgn3Part(part)->mPart3Speed.y) = oldY;
-        bgn3Word(bgn3Part(part)->mPart3Speed.z) = oldZ;
         Bgn3Bindings::cXyz_add(prev + 0x288, gabi::ea(&output), gabi::ea(&segment));
-        bgn3Word(bgn3Part(part)->mPart3Pos.x) = static_cast<u32>(bgn3Word(output.x));
-        f32 vx =
-            static_cast<f32>(bgn3Part(part)->mPart3Pos.x) - static_cast<f32>(bgn3Part(part)->mPart3Speed.x);
-        bgn3Word(bgn3Part(part)->mPart3Pos.y) = static_cast<u32>(bgn3Word(output.y));
-        bgn3Word(bgn3Part(part)->mPart3Pos.z) = static_cast<u32>(bgn3Word(output.z));
-        f32 vy =
-            static_cast<f32>(bgn3Part(part)->mPart3Pos.y) - static_cast<f32>(bgn3Part(part)->mPart3Speed.y);
-        f32 vz =
-            static_cast<f32>(bgn3Part(part)->mPart3Pos.z) - static_cast<f32>(bgn3Part(part)->mPart3Speed.z);
-        bgn3Part(part)->mPart3Speed.x = vx * stiffness;
-        bgn3Part(part)->mPart3Speed.y = vy * stiffness;
-        bgn3Part(part)->mPart3Speed.z = vz * stiffness;
+        joint.mPart3Pos.copy(output);
+        const float gain = stiffness / dt;
+        joint.mPart3Speed.x = (float(output.x)-pos.x)*gain;
+        joint.mPart3Speed.y = (float(output.y)-pos.y)*gain;
+        joint.mPart3Speed.z = (float(output.z)-pos.z)*gain;
+        if (mid) {
+            chain.half[i].read(joint.mPart3Pos);
+            chain.after[i].read(joint.mPart3Speed);
+        }
     }
     cLib_addCalc2(&i_this->mPartStiffness, static_cast<f32>(l_HIO.mPartStiffnessTarget), 1.0f, 0.002f);
     cLib_addCalc2(&i_this->mPartDistance, static_cast<f32>(l_HIO.mPartDistanceTarget), 1.0f, 0.5f);
@@ -403,9 +421,33 @@ void pos_move(u32 a) {
     MtxPosition(&v, &out);
     i_this->speed.x = out.x;
     i_this->speed.z = out.z;
-    PSVECAdd(&i_this->current.pos, &i_this->speed, &i_this->current.pos);
     f32 delta = REG0_F(3) - 5.0f;
-    i_this->speed.y = static_cast<f32>(i_this->speed.y) + delta;
+    if (!phantom60::pair()) {
+        PSVECAdd(&i_this->current.pos,&i_this->speed,&i_this->current.pos);
+        i_this->speed.y = static_cast<f32>(i_this->speed.y) + delta;
+        return;
+    }
+    auto& path = bgn3_t60::paths[a];
+    auto& p = i_this->current.pos;
+    if (i_this->mAction == 0 && phantom60::middle() && path.step == fork60::hit_clock::stamp() &&
+        path.id == i_this->mBsPcId) {
+        // Only the horizontal command is velocity-first. Ground and
+        // recoil use the separate position-first vertical integral.
+        p.x = float(p.x)+.125f*path.velocity.x+.375f*float(i_this->speed.x);
+        p.z = float(p.z)+.125f*path.velocity.z+.375f*float(i_this->speed.z);
+        i_this->speed.x = .5f*(path.velocity.x+float(i_this->speed.x));
+        i_this->speed.z = .5f*(path.velocity.z+float(i_this->speed.z));
+        path.half.read(p);
+    } else if (i_this->mAction == 0 && path.follows(i_this) && path.action == 0 &&
+               !path.hitWall && p.x == path.half.x && p.z == path.half.z &&
+               i_this->current.angle.y == path.yaw) {
+        p.x = path.start.x+float(i_this->speed.x);
+        p.z = path.start.z+float(i_this->speed.z);
+    } else {
+        p.x = float(p.x)+.5f*float(i_this->speed.x);
+        p.z = float(p.z)+.5f*float(i_this->speed.z);
+    }
+    phantom60::fall(p.y,i_this->speed.y,delta,.5f);
 }
 
 // Inlined move states in the HD move routine.
@@ -501,6 +543,25 @@ bool move0(u32 a) {
     auto* i_this = gabi::at<bgn3_class>(a);
     dComIfGp_ea();
     u32 bait = gabi::ea(esa);
+    const bool mid = phantom60::middle();
+    bgn3_t60::Path scratch{};
+    auto& path = phantom60::pair() ? bgn3_t60::paths[a] : scratch;
+    fopAc_ac_c* target = esa;
+    if (phantom60::pair() && !target)
+        target = gabi::at<fopAc_ac_c>(gabi::ea(bgn3GameInfo(dComIfGp_ea())->play.mPlayerInfo[0].mpPlayer));
+    const bool sameTurn = path.follows(i_this) && path.action == 0 && !path.hitWall &&
+        path.halfYaw == i_this->current.angle.y && path.bait == bait &&
+        path.half.x == i_this->current.pos.x && path.half.z == i_this->current.pos.z &&
+        (i_this->mCenterTimer || (target && path.target.same(target->current.pos)));
+    s16 prior = i_this->current.angle.y;
+    if (mid) {
+        path.open(i_this);
+        path.hitWall = false;
+        path.bait = bait;
+        if (target) path.target.read(target->current.pos);
+        path.action = 0;
+    }
+    const float saved = mid ? t60_set_dt(1.f) : t60::dt();
     s16 turn = 0;
     s16 center = 0;
     bool chase = false;
@@ -513,15 +574,17 @@ bool move0(u32 a) {
         s16 timer = static_cast<s16>(i_this->mChaseTimer);
         if (timer) {
             turn = static_cast<s16>(i_this->mTurnSpeed);
-            i_this->mChaseTimer = (s16)(timer - 1);
+            if (!mid) i_this->mChaseTimer = (s16)(timer - 1);
             center = static_cast<s16>(i_this->mCenterTimer);
             chase = true;
         } else {
             i_this->current.angle.y =
-                (s16)(static_cast<s16>(i_this->current.angle.y) + static_cast<s16>(i_this->mTurnSpeed));
+                (s16)(static_cast<s16>(i_this->current.angle.y) + phantom60::share(i_this->mTurnSpeed));
         }
     }
-    if (chase) {
+    if (mid && center) --center;
+    if (sameTurn) i_this->current.angle.y = path.yaw;
+    else if (chase) {
         s16 amount = turn < 0 ? (s16)(0u - (u32)turn) : turn;
         if (center) {
             s16 heading = centerAngle(a);
@@ -539,7 +602,7 @@ bool move0(u32 a) {
             s16 heading = Bgn3Bindings::fopAcM_searchActorAngleY(
                 a, gabi::ea(bgn3GameInfo(play)->play.mPlayerInfo[0].mpPlayer));
             s32 step = REG0_S(9) + 0x900;
-            s16 counter = static_cast<s16>(i_this->mFrameCounter);
+            s16 counter = (s16)(i_this->mFrameCounter + int(mid));
             f32 amplitude = singleAdd(REG_F(0, 18), 4000.0f);
             f32 sine = cM_ssin(counter * step);
             s16 wobble = (s16)gabi::ftoi(sine * amplitude);
@@ -551,7 +614,17 @@ bool move0(u32 a) {
                  : health == 2 ? static_cast<f32>(l_HIO.mSpeedHealth2)
                                : static_cast<f32>(l_HIO.mSpeedHealth1));
     cLib_addCalc2(&i_this->speedF, speed, 1.0f, 3.0f);
+    if (mid) {
+        t60_set_dt(saved);
+        path.speed = i_this->speedF;
+        path.yaw = i_this->current.angle.y;
+    } else if (sameTurn) i_this->speedF = path.speed;
     pos_move(a);
+    if (mid) {
+        i_this->current.angle.y = s16(prior + s16(path.yaw-prior)/2);
+        path.halfYaw = i_this->current.angle.y;
+        i_this->speedF = (path.speed+path.baseSpeed)*.5f;
+    }
     checkGround(a);
     bool struckWall = false;
     if (checkWall(a) && static_cast<s16>(i_this->mTimers[1]) == 0) {
@@ -560,6 +633,8 @@ bool move0(u32 a) {
         i_this->current.angle.y = heading;
         f32 stiffness = singleAdd(REG_F(0, 5), 0.9f);
         i_this->mTimers[1] = 20;
+        phantom60::started(i_this->mTimers[1],i_this->mBsPcId);
+        if (mid) path.hitWall = true;
         i_this->mPartStiffness = stiffness;
         struckWall = true;
         u32 play = dComIfGp_ea();
@@ -586,14 +661,14 @@ bool move0(u32 a) {
             i_this->mWallHitCount = count;
         }
     }
-    bool newTurn = struckWall;
-    if (static_cast<s16>(i_this->mTurnTimer) == 0) {
+    bool newTurn = struckWall || (path.follows(i_this) && path.hitWall);
+    if (!mid && static_cast<s16>(i_this->mTurnTimer) == 0) {
         f32 random = cM_rndF(50.0f);
         i_this->mTurnTimer = (s16)gabi::ftoi(singleAdd(random, 30.0f));
         health = static_cast<s8>(i_this->health);
         newTurn = true;
     }
-    if (newTurn) {
+    if (!mid && newTurn) {
         i_this->mTurnSpeed = (health == 3   ? static_cast<s16>(l_HIO.mTurnSpeedHealth3)
                           : health == 2 ? static_cast<s16>(l_HIO.mTurnSpeedHealth2)
                                         : static_cast<s16>(l_HIO.mTurnSpeedHealth1));
@@ -607,6 +682,7 @@ bool move0(u32 a) {
     i_this->mHeadSph.mObjAt.mSPrm = first | 1;
     i_this->current.angle.x = 0;
     if (static_cast<f32>(i_this->speedF) > 10.0f) {
+        if (mid) return true;
         splash(a, 0x840E, 0x840D, false);
         moveSound(a, 0x705D, 0);
         move_se_set(a);
@@ -631,8 +707,15 @@ void mahi(u32 a) {
             i_this->mMode = 0;
         }
     }
+    // Stun decelerates before travel. Split the command using the
+    // terminal speed so two half steps do not add 0.75 units per tick.
+    const bool mid = phantom60::middle();
+    const float speed = i_this->speedF;
+    const float dt = mid ? t60_set_dt(1.f) : t60::dt();
     cLib_addCalc0(&i_this->speedF, 1.0f, 3.0f);
+    if (mid) t60_set_dt(dt);
     pos_move(a);
+    if (mid) i_this->speedF = (speed+float(i_this->speedF))*.5f;
     i_this->current.angle.x = 0;
     checkGround(a);
     if (checkWall(a) && static_cast<s16>(i_this->mTimers[1]) == 0) {
@@ -677,8 +760,9 @@ void damage(u32 a) {
         if (checkGround(a)) {
             i_this->speed.y = 50.0f;
             i_this->mMode = 2;
-            f32 random = cM_rndF(65536.0f);
-            i_this->current.angle.y = (s16)gabi::ftoi(random);
+            f32 random = phantom60::middle() ? 0.f : cM_rndF(65536.f);
+            if (phantom60::middle()) wwhd_t60_latch_set(a+0x11e71, fork60::hit_clock::stamp() ^ u32(i_this->mBsPcId));
+            else i_this->current.angle.y = (s16)gabi::ftoi(random);
             i_this->mPartStiffness = 1.0f;
             moveShock(a, 5);
             drop_eff_set(a);
@@ -705,8 +789,22 @@ void end(u32 a) {
     u32 play = dComIfGp_ea();
     u32 player = gabi::ea(bgn3GameInfo(play)->play.mPlayerInfo[0].mpPlayer);
     u16 phase = static_cast<u16>(i_this->mMode);
+    if (phantom60::middle() && phase < 5) {
+        if (!phase) {
+            i_this->speed.y=150.f;
+            i_this->speedF=0.f;
+            wwhd_t60_latch_set(a+0x11e72, fork60::hit_clock::stamp() ^ u32(i_this->mBsPcId));
+        }
+        pos_move(a);
+        movementPitch(a);
+        checkGround(a);
+        cLib_addCalc2(&i_this->current.pos.x, -15.f,.05f,30.f);
+        cLib_addCalc2(&i_this->current.pos.z,375.17f,.05f,30.f);
+        return;
+    }
     if (phase == 0) {
-        i_this->speed.y = 150.0f;
+        if (!phantom60::pair() || !wwhd_t60_latch_pending(a+0x11e72,
+            (fork60::hit_clock::stamp()-1) ^ u32(i_this->mBsPcId))) i_this->speed.y = 150.f;
         i_this->speedF = 0.0f;
         i_this->mMode = 1;
         bgn->mCSMode = 20;
@@ -737,15 +835,15 @@ void end(u32 a) {
             i_this->mTurnSpeed = 0;
         }
     } else if (phase == 5) {
-        f32 rise = singleAdd(REG_F(0, 12), 5.5f);
+        f32 rise = singleAdd(REG_F(0,12),5.5f)*t60::dt();
         f32 speed = singleAdd(static_cast<f32>(i_this->speed.y), rise);
         i_this->speed.y = speed;
         if (speed > 0.0f)
             cLib_addCalc2(&i_this->mFogFade, 1.0f, 1.0f, 0.015f);
         i_this->current.angle.y =
-            (s16)(static_cast<s16>(i_this->current.angle.y) + static_cast<s16>(i_this->mTurnSpeed));
+            (s16)(static_cast<s16>(i_this->current.angle.y) + phantom60::share(i_this->mTurnSpeed));
         i_this->shape_angle.y =
-            (s16)(static_cast<s16>(i_this->shape_angle.y) + static_cast<s16>(i_this->mTurnSpeed));
+            (s16)(static_cast<s16>(i_this->shape_angle.y) + phantom60::share(i_this->mTurnSpeed));
         cLib_addCalcAngleS2(&i_this->mTurnSpeed, 5000, 4, 100);
         f32 target = singleAdd(REG_F(0, 6), 50.0f);
         cLib_addCalc2(&i_this->mPartDistance, target, 1.0f, 1.0f);
@@ -870,6 +968,7 @@ void damage_check(u32 a) {
         }
         if (static_cast<s16>(i_this->mAction) != 1) {
             i_this->mTimers[0] = duration;
+            phantom60::started(i_this->mTimers[0],i_this->mBsPcId);
             i_this->mAction = 1;
         }
         i_this->mMode = 0;
@@ -1080,9 +1179,18 @@ void setModels(u32 a, bool moving) {
     vector.y = 0.0f;
     vector.z = 0.0f;
     MtxPosition(&vector, &world);
+    // cCcS::Set chooses the attack list immediately, before Move.
+    if (phantom60::pair()) {
+        const u32 head = i_this->mHeadSph.mObjAt.mSPrm;
+        const u32 deku = i_this->mDekuSph.mObjAt.mSPrm;
+        i_this->mHeadSph.mObjAt.mSPrm = moving ? head|1u : head&~1u;
+        i_this->mDekuSph.mObjAt.mSPrm = moving ? deku|1u : deku&~1u;
+    }
     i_this->mDekuSph.SetC(&world);
     i_this->mDekuSph.SetR(singleAdd(REG_F(0, 1), 200.0f));
     Bgn3Bindings::cCcS_Set(dComIfGp_ea() + 0x26A4, s + 0x1AC);
+    const bool mid = phantom60::middle();
+    if (!mid) {
     bool effect;
     s16 timer;
     if (static_cast<s16>(i_this->mCoreHitFrame) == 23) {
@@ -1117,6 +1225,7 @@ void setModels(u32 a, bool moving) {
         retireEmitter(s + 0x24);
         retireEmitter(s + 0x28);
     }
+    }
     MtxPull();
     for (int i = 0; i < 40; ++i) {
         MtxPush();
@@ -1133,12 +1242,12 @@ void setModels(u32 a, bool moving) {
     }
     MtxTrans(0.0f, 0.0f, singleAdd(REG_F(0, 2), 250.0f), 1);
     s16 shake = static_cast<s16>(i_this->mShakeTimer);
-    if (shake) {
+    if (!mid && shake) {
         shake = (s16)(shake - 1);
         i_this->mShakeTimer = shake;
     }
     f32 magnitude = (f32)shake * singleAdd(REG_F(0, 14), 500.0f);
-    s16 count = static_cast<s16>(i_this->mFrameCounter);
+    float count = float(i_this->mFrameCounter)+(mid?.5f:0.f);
     f32 sine = tableSin(0x104A44F8, (s16)(count * 0x2100));
     s16 yaw = (s16)gabi::ftoi(sine * magnitude);
     f32 cosine = tableCos(0x104A44F8, (s16)(count * 0x2300));
@@ -1167,7 +1276,7 @@ void setModels(u32 a, bool moving) {
         singleAdd(static_cast<f32>(i_this->attention_info.position.y), eyeHeight);
     Bgn3Bindings::mDoExt_McaMorf_calc(static_cast<u32>(bgn3Word(i_this->mpMorf)));
     s16 hit = static_cast<s16>(i_this->mCoreHitFrame);
-    if (hit) {
+    if (!mid && hit) {
         hit = (s16)(hit + 1);
         i_this->mCoreHitFrame = hit > 100 ? 0 : hit;
     }
@@ -1226,6 +1335,7 @@ void setModels(u32 a, bool moving) {
                 MtxPull();
             }
         }
+        if (mid) continue;
         if (static_cast<s16>(i_this->mCoreHitFrame) == fl_check_d[i]) {
             bgn3Part(part)->mPart3ArrowHitFlashTimer = 50;
             bgn3Part(part)->mPart3ArrowHitEffectTimer = 100;
@@ -1307,6 +1417,10 @@ void move(u32 a) {
     auto* i_this = gabi::at<bgn3_class>(a);
     dComIfGp_ea();
     bool moving = false;
+    const bool mid = phantom60::middle();
+    if (phantom60::pair() && !mid && i_this->mAction == 2 &&
+        wwhd_t60_latch_pending(a+0x11e71,(fork60::hit_clock::stamp()-1)^u32(i_this->mBsPcId)))
+        i_this->current.angle.y = (s16)gabi::ftoi(cM_rndF(65536.f));
     if (static_cast<u8>(l_HIO.mNoMove) == 0) {
         switch (static_cast<u16>(i_this->mAction)) {
         case 0:
@@ -1325,9 +1439,15 @@ void move(u32 a) {
             break;
         }
     }
-    splash(a, 0x8443, 0x8407, true);
+    if (!mid) splash(a, 0x8443, 0x8407, true);
     dComIfGp_ea();
+    const int oldDamage = i_this->mDamageTimer, oldSound = i_this->mHitSeTimer;
     damage_check(a);
+    if (!oldDamage && i_this->mDamageTimer) {
+        phantom60::started(i_this->mDamageTimer,i_this->mBsPcId);
+        if (phantom60::pair()) moving = false;
+    }
+    if (!oldSound && i_this->mHitSeTimer) phantom60::started(i_this->mHitSeTimer,i_this->mBsPcId);
     part_control(a);
     setModels(a, moving);
 }
@@ -1343,12 +1463,8 @@ u32 ki_c_sub(u32 a, u32 ignored) {
 /* 02090680 */
 bool daBgn3_Execute(u32 a) {
     auto* i_this = gabi::at<bgn3_class>(a);
-    /* true60: the whole frame on the tick30 step (the whole-frame form rule; end at every return); daBgn3_Create's own
-     * call runs at dt 1 (bgn3_t60::createBegin / createEnd), where the Guard does nothing and the original runs */
-    t60w::Guard<bgn3_class> t60g(i_this, bgn3_t60::ops());
-    if (t60g.skip) /* a step before the tick30 step: the picture only (frame interpolation) */
-        return true;
-    t60g.model = true;
+    return phantom60::execute(i_this, bgn3_t60::ops(), [&]() -> bool {
+    const bool mid = phantom60::middle();
     dComIfGp_ea();
     u32 boss = Bgn3Bindings::fpcM_Search(gabi::guest_fn((const void*)&bgn_s_sub), a);
     bgn = gabi::at<Bgn3BossView>(boss);
@@ -1382,30 +1498,21 @@ bool daBgn3_Execute(u32 a) {
     i_this->attention_info.flags = 4;
     cLib_addCalc2(&i_this->mFogFade, 0.0f, 1.0f, 0.01f);
     s16 counter = static_cast<s16>(i_this->mFrameCounter);
-    i_this->mFrameCounter = counter + 1;
+    if (!mid) i_this->mFrameCounter = counter + 1;
     i_this->attention_info.distances[2] = 0x22;
     // HD retains the five-halfword timer sweep across the following timer fields.
     auto* timers = gabi::at<Bgn3TimerView>(gabi::ea(i_this->mTimers));
     for (int i = 0; i < 5; ++i) {
-        s16 n = timers->mTimers[i];
-        if (n)
-            timers->mTimers[i] = n - 1;
+        if (i < 2) phantom60::count(timers->mTimers[i],i_this->mBsPcId);
+        else if (!mid && timers->mTimers[i]) timers->mTimers[i] = timers->mTimers[i]-1;
     }
-    s16 t = static_cast<s16>(i_this->mDamageTimer);
-    if (t)
-        i_this->mDamageTimer = t - 1;
-    t = static_cast<s16>(i_this->mHitSeTimer);
-    s16 first = static_cast<s16>(i_this->mRippleSeTimer);
-    if (t)
-        i_this->mHitSeTimer = t - 1;
-    s16 second = static_cast<s16>(i_this->mArrowHitFlashTimer);
-    if (first)
-        i_this->mRippleSeTimer = first - 1;
-    if (second)
-        i_this->mArrowHitFlashTimer = second - 1;
+    phantom60::count(i_this->mDamageTimer,i_this->mBsPcId);
+    phantom60::count(i_this->mHitSeTimer,i_this->mBsPcId);
+    if (!mid && i_this->mRippleSeTimer) i_this->mRippleSeTimer = i_this->mRippleSeTimer-1;
+    if (!mid && i_this->mArrowHitFlashTimer) i_this->mArrowHitFlashTimer = i_this->mArrowHitFlashTimer-1;
     move(a);
     u32 count = static_cast<u32>(i_this->mKiSetCount);
-    if (count) {
+    if (!mid && count) {
         i_this->mKiSetCount = count - 1;
         ki_all_count = 0;
         Bgn3Bindings::fpcM_Search(gabi::guest_fn((const void*)&ki_c_sub), a);
@@ -1419,6 +1526,7 @@ bool daBgn3_Execute(u32 a) {
         }
     }
     return true;
+    });
 }
 
 /* 02090908 */
